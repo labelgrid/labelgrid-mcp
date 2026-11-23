@@ -3,10 +3,21 @@ name: CI
 on:
   push:
   pull_request:
+  # Daily check of the published API document against the tool catalog, so API
+  # drift surfaces even when nothing is pushed here. GitHub runs schedules on
+  # the default branch on a best-effort basis and disables them after 60 days
+  # without repository activity; a maintainer re-enables them from the Actions tab.
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-test:
     name: build & test (node ${{ matrix.node-version }})
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -27,9 +38,77 @@ jobs:
         run: npm test
       - name: Repository hygiene scan
         run: npm run leak-guard
-      - name: API coverage drift (live API document)
+      - name: API coverage and constraint drift (live API document)
         run: npm run check-coverage
       - name: README tool-table drift
         run: node scripts/gen-tool-docs.mjs --check
       - name: Tool-catalog token budget
         run: npm run measure-tokens
+
+  # One live comparison per scheduled or manual run. Exit 1 is drift and opens
+  # (or comments on) an issue; exit 2 means the document could not be read, and
+  # only fails the run.
+  contract-drift:
+    name: API contract drift (scheduled)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: contract-drift
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Build
+        run: npm run build
+      - name: Compare the live API document with the tool catalog
+        id: check
+        run: |
+          set +e
+          npm run --silent check-coverage 2> drift.log
+          rc=$?
+          set -e
+          cat drift.log
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          grep -E '^  ' drift.log | sort | sha256sum | cut -c1-12 > digest.txt
+          echo "digest=$(cat digest.txt)" >> "$GITHUB_OUTPUT"
+      - name: Report drift as an issue
+        if: >-
+          steps.check.outputs.rc == '1' &&
+          github.ref == 'refs/heads/main' &&
+          github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRIFT_DIGEST: ${{ steps.check.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="API contract drift ${DRIFT_DIGEST}"
+          {
+            echo "The daily comparison of the published API document with the tool catalog failed."
+            echo
+            echo "Run: ${RUN_URL} (commit ${GITHUB_SHA})"
+            echo
+            echo '```'
+            cat drift.log
+            echo '```'
+          } > body.md
+          gh label create api-drift --color B60205 --description "API contract drift" --force
+          existing=$(gh issue list --label api-drift --state open --search "\"${title}\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file body.md
+          else
+            gh issue create --title "$title" --label api-drift --body-file body.md
+          fi
+      - name: Fail the run unless the comparison was clean
+        if: steps.check.outputs.rc != '0'
+        env:
+          RC: ${{ steps.check.outputs.rc }}
+        run: |
+          echo "check-coverage exited ${RC} (1 = drift, 2 = API document unavailable)"
+          exit 1

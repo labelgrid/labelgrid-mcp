@@ -67,6 +67,20 @@ npm run lint      # biome over the repo
 The MCP server binary after a build: `node packages/mcp/dist/index.js` (or `npm start`).
 The CLI binary after a build: `node packages/cli/dist/index.js`.
 
+### API drift check
+
+`npm run check-coverage` (after a build) compares the published API document with the tool
+catalog. It fails when an endpoint is neither covered nor excluded, and when an enum or numeric
+or item-count bound on a covered operation's input differs from the tool schema. The bindings and
+reviewed exemptions live in `packages/mcp/src/coverage.ts`. `--report-unaccounted` lists inputs
+that have no entry yet. Exit status 1 means drift and 2 means the document could not be read.
+String constraints (length, pattern, format) and limits the document does not publish are not
+compared.
+
+CI runs the check on every push and pull request, and once a day on a schedule. A failing scheduled
+run opens an `api-drift` issue. GitHub disables scheduled workflows after 60 days without
+repository activity; re-enable it from the Actions tab.
+
 ## License
 
 [MIT](./LICENSE)

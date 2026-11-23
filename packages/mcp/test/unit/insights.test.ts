@@ -2,6 +2,7 @@ import { LabelGridClient } from '@labelgrid/core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../../src/config.js';
+import { CONSTRAINT_BINDINGS } from '../../src/coverage.js';
 import { insightsTools } from '../../src/tools/insights.js';
 import type { ToolContext, ToolDef } from '../../src/tools/types.js';
 
@@ -520,4 +521,45 @@ describe('query_artificial_streaming', () => {
     );
     expect('data' in r && r.data).toEqual(payload);
   });
+});
+
+describe('constraint bindings send each field under its wire key', () => {
+  const SENTINEL: Record<string, unknown> = {
+    metrics: ['downloads'],
+    platform: 'DEEZER',
+    ugc_platform: 'snapchat',
+    type: 'albums',
+    limit: 41,
+    release_id: 42,
+    label_id: 43,
+  };
+
+  for (const b of CONSTRAINT_BINDINGS.filter((x) => x.tool.startsWith('get_analytics'))) {
+    it(`${b.op} ${b.input} ← ${b.tool}.${b.field}`, async () => {
+      const path = b.op.slice(b.op.indexOf(' ') + 1);
+      const args: Record<string, unknown> = {
+        start_date: '2026-01-01',
+        end_date: '2026-01-31',
+        metrics: ['streams'],
+      };
+      if (b.tool === 'get_analytics_rankings') {
+        args.view = path.endsWith('/leaderboards') ? 'leaderboards' : 'placements';
+        args.type = 'tracks';
+      }
+      // Every bound field carries a distinct sentinel, so a binding that names
+      // the wrong field (or the wrong wire key) cannot match.
+      for (const [field, value] of Object.entries(SENTINEL)) {
+        if (field !== 'metrics' && field in byName(b.tool).inputShape) args[field] = value;
+      }
+      args[b.field] = SENTINEL[b.field];
+      const { fetchFn, ctx } = harness();
+      await byName(b.tool).handler(args, ctx);
+      const url = lastUrl(fetchFn);
+      expect(url).toContain(`/api/public${path}?`);
+      const sent = Array.isArray(SENTINEL[b.field])
+        ? (SENTINEL[b.field] as unknown[])[0]
+        : SENTINEL[b.field];
+      expect(url).toContain(`${b.wire}=${sent}`);
+    });
+  }
 });

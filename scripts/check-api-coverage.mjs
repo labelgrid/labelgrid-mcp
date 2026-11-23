@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 /**
- * API-coverage drift check.
+ * API-coverage and constraint drift check.
  *
- * Compares the public API document against this server's coverage manifest
- * (packages/mcp/src/coverage.ts → packages/mcp/dist/coverage.js).
- * It fails when the API grows an endpoint we neither expose as a tool nor
- * explicitly exclude — the signal to ship a tool (or an exclusion) in the same
- * cycle. It also flags manifest entries that no longer exist in the API
- * (stale coverage or stale exclusions).
+ * 1. Endpoint coverage: compares the public API document against this server's
+ *    coverage manifest (packages/mcp/src/coverage.ts → packages/mcp/dist/coverage.js).
+ *    It fails when the API grows an endpoint we neither expose as a tool nor
+ *    explicitly exclude, and flags manifest entries that no longer exist in
+ *    the API (stale coverage or stale exclusions).
+ * 2. Constraint drift: compares the enums and numeric / item-count bounds the
+ *    API document carries on the inputs of covered operations with the built
+ *    tool schemas, through the bindings in the same manifest
+ *    (scripts/lib/constraint-drift.mjs).
  *
  * The document is resolved at RUN TIME and is never vendored into this
  * repository:
@@ -16,16 +19,25 @@
  *   - OPENAPI_FIXTURE=<path> reads a local copy instead, for offline work. Keep
  *     any such copy OUT of the repository — `openapi.json` is gitignored.
  *
- * Run: `node scripts/check-api-coverage.mjs`
+ * Exit status: 0 clean · 1 drift found · 2 the document could not be read
+ * (a sample failure, not drift).
+ *
+ * Run: `node scripts/check-api-coverage.mjs` (after `npm run build`).
  */
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compareConstraints } from './lib/constraint-drift.mjs';
+import { loadToolSchemas } from './lib/load-tools.mjs';
 
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
 const DEFAULT_URL = 'https://api.labelgrid.com/docs/api.json';
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const FETCH_ATTEMPTS = 3;
+
+const EXIT_DRIFT = 1;
+const EXIT_UNAVAILABLE = 2;
 
 async function loadCoverage() {
   const distUrl = pathToFileURL(resolve(REPO_ROOT, 'packages/mcp/dist/coverage.js')).href;
@@ -35,23 +47,38 @@ async function loadCoverage() {
     console.error(
       'check-api-coverage: packages/mcp/dist/coverage.js not found — run `npm run build` first (this check reads the compiled manifest).',
     );
-    process.exit(1);
+    process.exit(EXIT_UNAVAILABLE);
   }
+}
+
+function unavailable(message) {
+  console.error(`check-api-coverage: UNAVAILABLE — ${message}`);
+  process.exit(EXIT_UNAVAILABLE);
 }
 
 async function loadSpec() {
   const localCopy = process.env.OPENAPI_FIXTURE;
   if (localCopy) {
     console.error(`check-api-coverage: reading the local API document at ${localCopy}.`);
-    return JSON.parse(readFileSync(resolve(localCopy), 'utf8'));
+    try {
+      return JSON.parse(readFileSync(resolve(localCopy), 'utf8'));
+    } catch (err) {
+      unavailable(`could not read ${localCopy}: ${err instanceof Error ? err.message : err}`);
+    }
   }
   const url = process.env.LABELGRID_OPENAPI_URL ?? DEFAULT_URL;
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
-  if (!res.ok) {
-    console.error(`check-api-coverage: fetch failed ${res.status} ${res.statusText} (${url})`);
-    process.exit(1);
+  let last = '';
+  for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      if (res.ok) return await res.json();
+      last = `${res.status} ${res.statusText}`;
+    } catch (err) {
+      last = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < FETCH_ATTEMPTS) await new Promise((r) => setTimeout(r, attempt * 2000));
   }
-  return res.json();
+  unavailable(`fetch failed after ${FETCH_ATTEMPTS} attempts: ${last} (${url})`);
 }
 
 function specEntries(spec) {
@@ -67,8 +94,12 @@ function specEntries(spec) {
 }
 
 async function main() {
-  const { COVERAGE, EXCLUDED, PENDING_DOCS } = await loadCoverage();
+  const coverage = await loadCoverage();
+  const { COVERAGE, EXCLUDED, PENDING_DOCS } = coverage;
   const spec = await loadSpec();
+  if (!spec || typeof spec.paths !== 'object' || Object.keys(spec.paths).length === 0) {
+    unavailable('the API document has no paths');
+  }
   const entries = specEntries(spec);
   const specSet = new Set(entries);
 
@@ -103,15 +134,38 @@ async function main() {
     }
   }
 
-  if (failed) process.exit(1);
+  const tools = await loadToolSchemas();
+  const drift = compareConstraints(spec, tools, coverage, {
+    bindings: coverage.CONSTRAINT_BINDINGS ?? [],
+    unpinned: coverage.CONSTRAINT_UNPINNED ?? {},
+    toolLocal: coverage.TOOL_LOCAL_FIELDS ?? {},
+  });
+  if (process.argv.includes('--report-unaccounted')) {
+    // Maintainer aid: one JSON line per constrained API input with no binding or
+    // exemption, carrying the digest to review. Each entry is still added
+    // to the manifest by hand, with its own reason.
+    for (const u of drift.unaccounted) console.log(JSON.stringify(u));
+  }
+  for (const d of drift.declared) {
+    console.error(`check-api-coverage: declared tool limit (not drift-checked): ${d}`);
+  }
+  if (drift.failures.length > 0) {
+    failed = true;
+    console.error('check-api-coverage: FAILED — constraint drift (packages/mcp/src/coverage.ts):');
+    for (const f of drift.failures) console.error(`  ${f}`);
+  }
+
+  if (failed) process.exit(EXIT_DRIFT);
 
   console.error(
     `check-api-coverage: clean — ${entries.length} endpoints, ` +
-      `${Object.keys(COVERAGE).length} covered, ${Object.keys(EXCLUDED).length} excluded.`,
+      `${Object.keys(COVERAGE).length} covered, ${Object.keys(EXCLUDED).length} excluded; ` +
+      `constraints: ${drift.compared} compared, ${drift.exempted} exempted, ` +
+      `${drift.declared.length} declared.`,
   );
 }
 
 main().catch((err) => {
   console.error(`check-api-coverage: error — ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  process.exit(EXIT_UNAVAILABLE);
 });
