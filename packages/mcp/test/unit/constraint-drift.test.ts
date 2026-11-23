@@ -200,7 +200,7 @@ describe('constraint drift: enum changes', () => {
 });
 
 describe('constraint drift: bounds', () => {
-  it('fails on a changed maximum alone (RED: tool 49, API 50)', () => {
+  it('fails on a changed maximum alone (tool 49, API 50)', () => {
     const r = run({
       props: { ...TOOL_PROPS, limit: { type: 'integer', exclusiveMinimum: 0, maximum: 49 } },
     });
@@ -371,22 +371,214 @@ describe('constraint drift: exemptions', () => {
     expect(r.failures.join('\n')).toContain('the API constraint changed since it was reviewed');
   });
 
-  it('fails a forwarded exemption whose tool field disappeared or changed', () => {
+  it('accepts a forwarded exemption as reviewed, and fails it when the tool field goes or changes', () => {
+    const reviewedProps = { ...TOOL_PROPS, label_id: { type: 'integer', exclusiveMinimum: 0 } };
     const forwarded = {
       'GET /analytics/summary query:filter[label_id]': {
         tool: 'get_analytics',
         field: 'label_id',
         mode: 'forwarded',
         reviewed: constraintDigest({ minimum: 1 }),
-        reviewedTool: constraintDigest({ minimum: 1 }),
+        reviewedTool: toolShapeDigest(tool(reviewedProps).inputSchema, 'label_id'),
         reason: 'forwarded',
       },
     };
+    const ok = run({ spec: s, props: reviewedProps, unpinned: forwarded });
+    expect(ok.failures).toEqual([]);
+    expect(ok.exempted).toBe(1);
     const gone = run({ spec: s, unpinned: forwarded });
     expect(gone.failures.join('\n')).toContain('tool field get_analytics.label_id does not exist');
     const props = { ...TOOL_PROPS, label_id: { type: 'integer', exclusiveMinimum: 0, maximum: 9 } };
     const changed = run({ spec: s, props, unpinned: forwarded });
     expect(changed.failures.join('\n')).toContain('the tool field changed since it was reviewed');
+  });
+});
+
+// ── forms the extractor must read, or refuse ────────────────────────────────
+
+const { operationInputs, toolShapeDigest } = drift as {
+  operationInputs: (spec: unknown, found: unknown) => Map<string, unknown>;
+  toolShapeDigest: (inputSchema: unknown, field: string) => string;
+};
+
+const bodyOp = (schema: unknown, extra: Record<string, unknown> = {}) => ({
+  paths: {
+    '/analytics/summary': {
+      get: summaryOp(),
+      post: { requestBody: { content: { 'application/json': { schema } } } },
+    },
+  },
+  ...extra,
+});
+const BOTH = {
+  COVERAGE: {
+    'GET /analytics/summary': 'get_analytics',
+    'POST /analytics/summary': 'get_analytics',
+  },
+  PENDING_DOCS: {},
+};
+
+describe('constraint drift: unsupported and composite forms fail loudly', () => {
+  it('fails a constraint nested inside a multi-branch oneOf (it cannot be compared)', () => {
+    const s = bodyOp({
+      oneOf: [
+        { type: 'object', properties: { m: { enum: ['a'] } } },
+        { type: 'object', properties: { k: { maximum: 3 } } },
+      ],
+    });
+    const r = run({ spec: s, coverage: BOTH });
+    expect(r.failures.join('\n')).toContain('a constraint inside a multi-branch oneOf');
+  });
+
+  it('fails numeric bounds on array items, and a root body array cap is discovered', () => {
+    const s = bodyOp({ type: 'array', maxItems: 5, items: { type: 'integer', maximum: 9 } });
+    const r = run({ spec: s, coverage: BOTH });
+    const text = r.failures.join('\n');
+    expect(text).toContain('numeric bounds on array items');
+    expect(r.unaccounted.map((u) => u.key)).toContain(
+      'POST /analytics/summary body(application/json):$',
+    );
+  });
+
+  it('reports a recursive body schema as drift instead of throwing', () => {
+    const s = bodyOp(
+      { $ref: '#/components/schemas/Node' },
+      {
+        components: {
+          schemas: {
+            Node: {
+              type: 'object',
+              properties: {
+                kind: { type: 'string', enum: ['a', 'b'] },
+                children: { type: 'array', items: { $ref: '#/components/schemas/Node' } },
+              },
+            },
+          },
+        },
+      },
+    );
+    const r = run({ spec: s, coverage: BOTH });
+    expect(r.unaccounted.map((u) => u.key)).toContain(
+      'POST /analytics/summary body(application/json):kind',
+    );
+  });
+
+  it('reports an unresolvable $ref against its input and keeps comparing', () => {
+    const s = bodyOp({ $ref: '#/components/schemas/Missing' });
+    const r = run({ spec: s, coverage: BOTH });
+    expect(r.failures.join('\n')).toContain('could not be read: unresolved $ref');
+    expect(r.compared).toBe(3);
+  });
+
+  it('intersects keywords beside a $ref, and repeated allOf properties, in either order', () => {
+    const root = { components: { schemas: { L: { type: 'integer', maximum: 50 } } } };
+    expect(
+      constraintsOf(root, { $ref: '#/components/schemas/L', maximum: 10 }).constraints.maximum,
+    ).toBe(10);
+    for (const allOf of [
+      [{ properties: { n: { maximum: 5 } } }, { properties: { n: { type: 'integer' } } }],
+      [{ properties: { n: { type: 'integer' } } }, { properties: { n: { maximum: 5 } } }],
+    ]) {
+      const inputs = operationInputs(bodyOp({ allOf }), {
+        item: {},
+        operation: { requestBody: { content: { 'application/json': { schema: { allOf } } } } },
+      });
+      const n = inputs.get('body(application/json):n');
+      expect(constraintsOf({}, n).constraints.maximum).toBe(5);
+    }
+  });
+
+  it('keeps the tighter of an inclusive and an exclusive bound', () => {
+    expect(
+      constraintsOf({}, { type: 'number', minimum: 10, exclusiveMinimum: 0 }).constraints,
+    ).toEqual({ minimum: 10 });
+    expect(
+      constraintsOf({}, { type: 'number', minimum: 0, exclusiveMinimum: 0 }).constraints,
+    ).toEqual({ exclusiveMinimum: 0 });
+    expect(
+      constraintsOf({}, { type: 'integer', minimum: 3, exclusiveMinimum: 5 }).constraints,
+    ).toEqual({ minimum: 6 });
+  });
+
+  it('distinguishes enum values by JSON type, so 1 and "1" differ', () => {
+    const num = constraintsOf({}, { enum: [0, 1] }).constraints;
+    const str = constraintsOf({}, { enum: ['0', '1'] }).constraints;
+    expect(constraintDigest(num)).not.toBe(constraintDigest(str));
+  });
+
+  it('reads parameters given as content, deepObject members, and operation overrides', () => {
+    const s = {
+      paths: {
+        '/analytics/summary': {
+          parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer', maximum: 9 } }],
+          get: {
+            parameters: [
+              ...summaryOp().parameters.filter((p) => (p as { name: string }).name !== 'limit'),
+              { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50 } },
+              {
+                name: 'q',
+                in: 'query',
+                content: { 'application/json': { schema: { type: 'string', enum: ['x'] } } },
+              },
+              {
+                name: 'filter',
+                in: 'query',
+                style: 'deepObject',
+                schema: {
+                  type: 'object',
+                  properties: { status: { type: 'string', enum: ['on'] } },
+                },
+              },
+              { name: 'X-Mode', in: 'header', schema: { type: 'string', enum: ['fast'] } },
+            ],
+          },
+        },
+      },
+    };
+    const r = run({ spec: s });
+    // The operation-level limit (max 50) overrides the path-item one (max 9).
+    expect(r.failures.join('\n')).not.toContain('maximum: API 9');
+    const keys = r.unaccounted.map((u) => u.key);
+    expect(keys).toEqual(
+      expect.arrayContaining([
+        'GET /analytics/summary query:q',
+        'GET /analytics/summary query:filter[status]',
+        'GET /analytics/summary header:X-Mode',
+      ]),
+    );
+  });
+
+  it('fails a tool field in a form it cannot compare, and discovers a tool exclusiveMaximum', () => {
+    const union = {
+      anyOf: [
+        { type: 'string', enum: ['a'] },
+        { type: 'integer', maximum: 3 },
+      ],
+    };
+    expect(run({ props: { ...TOOL_PROPS, mode: union } }).failures.join('\n')).toContain(
+      'get_analytics.mode: tool schema: unsupported form',
+    );
+    const ratio = { type: 'number', exclusiveMaximum: 0.5 };
+    expect(run({ props: { ...TOOL_PROPS, ratio } }).failures.join('\n')).toContain(
+      'get_analytics.ratio: constrained tool field has no binding',
+    );
+  });
+
+  it('fails a field listed as tool-local and also bound', () => {
+    const r = run({ toolLocal: { 'get_analytics.platform': 'selector' } });
+    expect(r.failures.join('\n')).toContain('is also bound or exempted');
+  });
+
+  it('pins the whole forwarded tool field shape, nested members included', () => {
+    const before = tool({ fields: { type: 'object', additionalProperties: {} } }).inputSchema;
+    const after = tool({
+      fields: { type: 'object', additionalProperties: { type: 'number', minimum: 99 } },
+    }).inputSchema;
+    expect(toolShapeDigest(before, 'fields')).not.toBe(toolShapeDigest(after, 'fields'));
+    const described = tool({
+      fields: { type: 'object', additionalProperties: {}, description: 'reworded' },
+    }).inputSchema;
+    expect(toolShapeDigest(described, 'fields')).toBe(toolShapeDigest(before, 'fields'));
   });
 });
 
@@ -415,6 +607,11 @@ describe.skipIf(!BUILT)('check-api-coverage exit status (built catalog)', () => 
   it('exits 2 (sample unavailable) for a document with no paths or unreadable JSON', () => {
     expect(cli({ paths: {} }).status).toBe(2);
     expect(cli('{ not json').status).toBe(2);
+  });
+
+  it('exits 2, not a false drift report, for a malformed paths map', () => {
+    expect(cli({ paths: ['bad'] }).status).toBe(2);
+    expect(cli({ paths: { '/x': 'not an object' } }).status).toBe(2);
   });
 
   it('exits 1 (drift) for a document with an endpoint no tool covers', () => {

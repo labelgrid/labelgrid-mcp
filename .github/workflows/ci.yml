@@ -94,12 +94,16 @@ jobs:
             echo
             echo "Run: ${RUN_URL} (commit ${GITHUB_SHA})"
             echo
-            echo '```'
-            cat drift.log
-            echo '```'
+            # A five-backtick fence: document text cannot close it early.
+            echo '`````'
+            # Kept well under the issue body limit; the full log is on the run.
+            head -c 60000 drift.log
+            echo
+            echo '`````'
           } > body.md
           gh label create api-drift --color B60205 --description "API contract drift" --force
-          existing=$(gh issue list --label api-drift --state open --search "\"${title}\" in:title" --json number --jq '.[0].number // empty')
+          # Matched by exact title from the label listing, not the search index, which lags.
+          existing=$(TITLE="$title" gh issue list --label api-drift --state open --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE)][0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body-file body.md
           else

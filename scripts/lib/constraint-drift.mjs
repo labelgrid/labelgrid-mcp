@@ -6,13 +6,17 @@
  * what it compared and every failure it found.
  *
  * A "constraint" is `enum` (on a value, or on an array's items), `minimum` /
- * `maximum` and `minItems` / `maxItems`. String constraints (length, pattern,
- * format) are out of scope.
+ * `maximum` (and their exclusive forms for non-integers) and `minItems` /
+ * `maxItems`. String constraints (length, pattern, format) are out of scope.
+ * A constrained form this module cannot compare (a multi-branch union holding a
+ * constraint, bounds on array items, an enum of whole arrays) is reported as a
+ * failure, never skipped.
  *
- * An input is named `<in>:<name>` for a query or path parameter
- * (`query:metrics[]`, `path:release`) and `body(<media type>):<property path>`
- * for a request-body property (`body(application/json):type`,
- * `body(multipart/form-data):files[].type`).
+ * An input is named `<in>:<name>` for a parameter (`query:metrics[]`,
+ * `path:release`, `query:filter[status]` for a deepObject member) and
+ * `body(<media type>):<property path>` for a request-body property
+ * (`body(application/json):type`, `body(multipart/form-data):files[].type`,
+ * `body(application/json):$` for the body root).
  */
 
 import { createHash } from 'node:crypto';
@@ -26,43 +30,56 @@ export const CONSTRAINT_KEYS = [
   'minItems',
   'maxItems',
 ];
-const TOOL_UPPER_KEYS = ['enum', 'maximum', 'maxItems'];
+const TOOL_UPPER_KEYS = ['enum', 'maximum', 'exclusiveMaximum', 'maxItems'];
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
+const LOWER = ['minimum', 'exclusiveMinimum', 'minItems'];
+const UPPER = ['maximum', 'exclusiveMaximum', 'maxItems'];
+const ANNOTATIONS = new Set(['description', 'title', 'examples', 'example', '$schema']);
 
 // ── schema helpers ──────────────────────────────────────────────────────────
 
-function deref(root, node, seen = new Set()) {
-  let cur = node;
-  while (cur && typeof cur === 'object' && typeof cur.$ref === 'string') {
-    if (seen.has(cur.$ref)) throw new Error(`circular $ref ${cur.$ref}`);
-    seen.add(cur.$ref);
-    if (!cur.$ref.startsWith('#/')) throw new Error(`unsupported $ref ${cur.$ref}`);
-    let target = root;
-    for (const part of cur.$ref.slice(2).split('/')) {
-      target = target?.[part.replace(/~1/g, '/').replace(/~0/g, '~')];
-    }
-    if (target === undefined) throw new Error(`unresolved $ref ${cur.$ref}`);
-    cur = target;
+function lookup(root, ref) {
+  if (!ref.startsWith('#/')) throw new Error(`unsupported $ref ${ref}`);
+  let target = root;
+  for (const part of ref.slice(2).split('/')) {
+    target = target?.[part.replace(/~1/g, '/').replace(/~0/g, '~')];
   }
-  return cur;
+  if (target === undefined) throw new Error(`unresolved $ref ${ref}`);
+  return target;
 }
 
-const LOWER = ['minimum', 'exclusiveMinimum', 'minItems'];
-const UPPER = ['maximum', 'exclusiveMaximum', 'maxItems'];
+/**
+ * Follow `$ref`. Keywords beside a `$ref` (allowed in OpenAPI 3.1) apply as
+ * well as the target, so they are intersected with it.
+ */
+function deref(root, node, seen = new Set()) {
+  if (!node || typeof node !== 'object' || typeof node.$ref !== 'string') return node;
+  if (seen.has(node.$ref)) throw new Error(`circular $ref ${node.$ref}`);
+  seen.add(node.$ref);
+  const { $ref, ...siblings } = node;
+  const target = deref(root, lookup(root, $ref), seen);
+  const constraining = Object.keys(siblings).filter((k) => !ANNOTATIONS.has(k));
+  return constraining.length ? { allOf: [target, siblings] } : target;
+}
 
 /**
  * Merge `allOf` branches as an intersection, independent of branch order:
- * enums are intersected, the tightest bound wins, and properties merge.
- * An empty enum intersection is kept as `enum: []` and reported by
- * `constraintsOf`.
+ * enums are intersected, the tightest bound wins, and a property named in more
+ * than one branch is intersected too. An empty enum intersection is kept as
+ * `enum: []` and reported by `constraintsOf`.
  */
-function mergeAllOf(root, s) {
+function mergeAllOf(root, s, stack) {
   const { allOf, ...merged } = s;
   for (const part of allOf) {
-    const r = resolveSchema(root, part) ?? {};
+    const r = resolveSchema(root, part, stack) ?? {};
     for (const [k, v] of Object.entries(r)) {
-      if (k === 'properties') merged.properties = { ...(merged.properties ?? {}), ...v };
-      else if (k === 'required') merged.required = [...(merged.required ?? []), ...v];
+      if (k === 'properties') {
+        const props = { ...(merged.properties ?? {}) };
+        for (const [name, schema] of Object.entries(v)) {
+          props[name] = name in props ? { allOf: [props[name], schema] } : schema;
+        }
+        merged.properties = props;
+      } else if (k === 'required') merged.required = [...(merged.required ?? []), ...v];
       else if (k === 'enum' && Array.isArray(v)) {
         merged.enum = Array.isArray(merged.enum)
           ? merged.enum.filter((x) => v.some((y) => JSON.stringify(y) === JSON.stringify(x)))
@@ -72,21 +89,31 @@ function mergeAllOf(root, s) {
       } else if (UPPER.includes(k) && typeof v === 'number') {
         merged[k] = typeof merged[k] === 'number' ? Math.min(merged[k], v) : v;
       } else if (k === 'items' && merged.items !== undefined) {
-        merged.items = mergeAllOf(root, { allOf: [merged.items, v] });
+        merged.items = { allOf: [merged.items, v] };
       } else if (!(k in merged)) merged[k] = v;
     }
   }
   return merged;
 }
 
-/** Resolve `$ref`, intersect `allOf`, and unwrap a single non-null `anyOf`/`oneOf` branch. */
-export function resolveSchema(root, node) {
+/**
+ * Resolve `$ref`, intersect `allOf`, and unwrap a single non-null `anyOf` /
+ * `oneOf` branch. `stack` holds the schemas on the current path; a schema that
+ * refers back to one of them resolves to an empty schema (a recursive shape is
+ * walked once, not forever).
+ */
+export function resolveSchema(root, node, stack = new Set()) {
+  if (!node || typeof node !== 'object') return node;
+  if (stack.has(node)) return {};
+  const inner = new Set(stack).add(node);
   let s = deref(root, node);
   if (!s || typeof s !== 'object') return s;
-  if (Array.isArray(s.allOf)) s = mergeAllOf(root, s);
+  if (Array.isArray(s.allOf)) s = mergeAllOf(root, s, inner);
   for (const key of ['anyOf', 'oneOf']) {
     if (Array.isArray(s[key])) {
-      const branches = s[key].map((b) => resolveSchema(root, b)).filter((b) => b?.type !== 'null');
+      const branches = s[key]
+        .map((b) => resolveSchema(root, b, inner))
+        .filter((b) => b?.type !== 'null');
       if (branches.length === 1) {
         const { [key]: _, ...rest } = s;
         s = { ...branches[0], ...rest };
@@ -100,62 +127,111 @@ function isInteger(s) {
   return s?.type === 'integer' || (Array.isArray(s?.type) && s.type.includes('integer'));
 }
 
+/** True when a schema, or anything nested in it, carries a constraint. */
+function holdsConstraint(root, node, stack = new Set()) {
+  if (!node || typeof node !== 'object' || stack.has(node)) return false;
+  const inner = new Set(stack).add(node);
+  const s = resolveSchema(root, node, stack);
+  if (!s || typeof s !== 'object') return false;
+  if (
+    Array.isArray(s.enum) ||
+    [...LOWER, ...UPPER].some((k) => typeof s[k] === 'number' || s[k] === true)
+  ) {
+    return true;
+  }
+  const children = [
+    ...Object.values(s.properties ?? {}),
+    ...(s.items ? [s.items] : []),
+    ...(s.anyOf ?? []),
+    ...(s.oneOf ?? []),
+    ...(s.additionalProperties && typeof s.additionalProperties === 'object'
+      ? [s.additionalProperties]
+      : []),
+  ];
+  return children.some((c) => holdsConstraint(root, c, inner));
+}
+
+/** Canonical form of one enum value: its JSON text, so `1` and `"1"` differ. */
+const canon = (v) => JSON.stringify(v);
+/** Display form: a string enum value without its quotes. */
+const show = (c) => {
+  const v = JSON.parse(c);
+  return typeof v === 'string' ? v : c;
+};
+
+/** The effective bound from an inclusive and an exclusive keyword. */
+function effectiveBound(s, inclusive, exclusive, int, lower) {
+  const candidates = [];
+  if (typeof s[inclusive] === 'number') {
+    const boolExclusive = s[exclusive] === true;
+    candidates.push({ value: s[inclusive], exclusive: boolExclusive });
+  }
+  if (typeof s[exclusive] === 'number') candidates.push({ value: s[exclusive], exclusive: true });
+  if (candidates.length === 0) return undefined;
+  if (int) {
+    // Integers: every bound becomes inclusive, and the tightest wins.
+    const values = candidates.map((c) => (c.exclusive ? c.value + (lower ? 1 : -1) : c.value));
+    return { key: inclusive, value: lower ? Math.max(...values) : Math.min(...values) };
+  }
+  // Non-integers: the tightest bound wins; an exclusive bound beats an equal inclusive one.
+  candidates.sort((a, b) =>
+    a.value === b.value ? (a.exclusive ? -1 : 1) : lower ? b.value - a.value : a.value - b.value,
+  );
+  const best = candidates[0];
+  return { key: best.exclusive ? exclusive : inclusive, value: best.value };
+}
+
 /**
  * The constraints a resolved schema carries. Integer exclusive bounds are
  * normalised to inclusive ones (`exclusiveMinimum: 0` → `minimum: 1`), in both
  * the numeric (2020-12) and the boolean (draft-4 / OpenAPI 3.0) forms.
- * Returns `{ constraints, problems }`.
+ * Enum values are kept in canonical JSON form. Returns `{ constraints, problems }`.
  */
 export function constraintsOf(root, node) {
-  const s = resolveSchema(root, node);
   const out = {};
   const problems = [];
+  const s = resolveSchema(root, node);
   if (!s || typeof s !== 'object') return { constraints: out, problems };
   for (const key of ['anyOf', 'oneOf']) {
-    if (Array.isArray(s[key]) && s[key].some((b) => hasAny(constraintsOf(root, b).constraints))) {
-      problems.push(`unsupported form: constraints inside a multi-branch ${key}`);
+    if (Array.isArray(s[key]) && s[key].some((b) => holdsConstraint(root, b))) {
+      problems.push(`unsupported form: a constraint inside a multi-branch ${key}`);
     }
   }
   const items = s.items !== undefined ? resolveSchema(root, s.items) : undefined;
 
   let own = Array.isArray(s.enum) ? s.enum : undefined;
-  if (own?.some((v) => Array.isArray(v) || (v !== null && typeof v === 'object'))) {
+  if (own?.some((v) => v !== null && typeof v === 'object')) {
     problems.push('unsupported form: an enum of whole arrays or objects');
     own = undefined;
   }
   const inner = Array.isArray(items?.enum) ? items.enum : undefined;
-  if (own && inner && !sameSet(own, inner)) {
+  if (own && inner && !sameSet(own.map(canon), inner.map(canon))) {
     problems.push('the array and its items carry different enums');
   }
   const values = inner ?? own;
   if (values) {
     if (values.length === 0) problems.push('the enum is empty (an allOf with no common value)');
-    out.enum = [...new Set(values.map(String))].sort();
+    out.enum = [...new Set(values.map(canon))].sort();
   }
 
-  const numeric = items && s.type === 'array' ? undefined : s;
+  if (items && typeof items === 'object') {
+    if ([...LOWER, ...UPPER].some((k) => typeof items[k] === 'number' || items[k] === true)) {
+      problems.push('unsupported form: numeric bounds on array items');
+    }
+    if (items.type === 'array' || items.items !== undefined) {
+      if (holdsConstraint(root, items.items)) {
+        problems.push('unsupported form: a constraint inside nested arrays');
+      }
+    }
+  }
+
+  const numeric = s.type === 'array' || items ? undefined : s;
   if (numeric) {
     const int = isInteger(numeric);
-    const lows = [];
-    const highs = [];
-    if (typeof numeric.minimum === 'number') {
-      lows.push(numeric.exclusiveMinimum === true && int ? numeric.minimum + 1 : numeric.minimum);
-      if (numeric.exclusiveMinimum === true && !int) out.exclusiveMinimum = numeric.minimum;
-    }
-    if (typeof numeric.exclusiveMinimum === 'number') {
-      if (int) lows.push(numeric.exclusiveMinimum + 1);
-      else out.exclusiveMinimum = numeric.exclusiveMinimum;
-    }
-    if (typeof numeric.maximum === 'number') {
-      highs.push(numeric.exclusiveMaximum === true && int ? numeric.maximum - 1 : numeric.maximum);
-      if (numeric.exclusiveMaximum === true && !int) out.exclusiveMaximum = numeric.maximum;
-    }
-    if (typeof numeric.exclusiveMaximum === 'number') {
-      if (int) highs.push(numeric.exclusiveMaximum - 1);
-      else out.exclusiveMaximum = numeric.exclusiveMaximum;
-    }
-    if (lows.length && !('exclusiveMinimum' in out && !int)) out.minimum = Math.max(...lows);
-    if (highs.length && !('exclusiveMaximum' in out && !int)) out.maximum = Math.min(...highs);
+    const low = effectiveBound(numeric, 'minimum', 'exclusiveMinimum', int, true);
+    const high = effectiveBound(numeric, 'maximum', 'exclusiveMaximum', int, false);
+    if (low) out[low.key] = low.value;
+    if (high) out[high.key] = high.value;
   }
   if (typeof s.minItems === 'number') out.minItems = s.minItems;
   if (typeof s.maxItems === 'number') out.maxItems = s.maxItems;
@@ -163,8 +239,8 @@ export function constraintsOf(root, node) {
 }
 
 function sameSet(a, b) {
-  const sa = new Set(a.map(String));
-  const sb = new Set(b.map(String));
+  const sa = new Set(a);
+  const sb = new Set(b);
   return sa.size === sb.size && [...sa].every((v) => sb.has(v));
 }
 
@@ -180,25 +256,28 @@ export function findOperation(spec, op) {
   const method = op.slice(0, space).toLowerCase();
   const path = op.slice(space + 1);
   const item = spec.paths?.[path];
-  if (!item || !HTTP_METHODS.has(method)) return undefined;
-  return item[method] ? { item, operation: item[method] } : undefined;
+  if (!item || typeof item !== 'object' || !HTTP_METHODS.has(method)) return undefined;
+  const operation = item[method];
+  return operation && typeof operation === 'object' ? { item, operation } : undefined;
 }
 
-function walkBody(root, schema, prefix, mediaType, out) {
-  const s = resolveSchema(root, schema);
+/**
+ * Walk a schema, recording every reachable property under `name(prefix)`.
+ * `join(prefix, key)` builds a child name; array items use `prefix[]`.
+ */
+function walkSchema(root, schema, prefix, record, join, stack = new Set()) {
+  if (!schema || typeof schema !== 'object' || stack.has(schema)) return;
+  const inner = new Set(stack).add(schema);
+  const s = resolveSchema(root, schema, stack);
   if (!s || typeof s !== 'object') return;
-  if (prefix) out.set(`body(${mediaType}):${prefix}`, s);
-  if (s.properties) {
-    for (const [k, v] of Object.entries(s.properties)) {
-      walkBody(root, v, prefix ? `${prefix}.${k}` : k, mediaType, out);
-    }
+  record(prefix, s);
+  for (const [k, v] of Object.entries(s.properties ?? {})) {
+    walkSchema(root, v, join(prefix, k), record, join, inner);
   }
   if (s.items) {
-    const items = resolveSchema(root, s.items);
-    if (items?.properties) {
-      for (const [k, v] of Object.entries(items.properties)) {
-        walkBody(root, v, prefix ? `${prefix}[].${k}` : `[].${k}`, mediaType, out);
-      }
+    const items = resolveSchema(root, s.items, inner);
+    for (const [k, v] of Object.entries(items?.properties ?? {})) {
+      walkSchema(root, v, join(`${prefix}[]`, k), record, join, inner);
     }
   }
 }
@@ -206,15 +285,37 @@ function walkBody(root, schema, prefix, mediaType, out) {
 /** Every input of an operation: Map<inputName, schema>. */
 export function operationInputs(spec, found) {
   const out = new Map();
-  const params = [...(found.item.parameters ?? []), ...(found.operation.parameters ?? [])];
-  for (const p of params) {
+  // Operation-level parameters override path-item ones with the same name and location.
+  const params = new Map();
+  for (const p of [...(found.item.parameters ?? []), ...(found.operation.parameters ?? [])]) {
     const param = deref(spec, p);
     if (!param?.name || !param.in) continue;
-    out.set(`${param.in}:${param.name}`, param.schema ?? {});
+    params.set(`${param.in}:${param.name}`, param);
+  }
+  for (const [key, param] of params) {
+    const contentSchema = Object.values(param.content ?? {}).find((m) => m?.schema)?.schema;
+    const schema = param.schema ?? contentSchema ?? {};
+    const deep = param.style === 'deepObject';
+    walkSchema(
+      spec,
+      schema,
+      key,
+      (name, s) => out.set(name, s),
+      (prefix, k) => (deep ? `${prefix}[${k}]` : `${prefix}.${k}`),
+    );
+    if (!out.has(key)) out.set(key, schema);
   }
   const body = found.operation.requestBody ? deref(spec, found.operation.requestBody) : undefined;
   for (const [mediaType, media] of Object.entries(body?.content ?? {})) {
-    if (media?.schema) walkBody(spec, media.schema, '', mediaType, out);
+    if (!media?.schema) continue;
+    const base = `body(${mediaType}):`;
+    walkSchema(
+      spec,
+      media.schema,
+      '',
+      (name, s) => out.set(`${base}${name === '' ? '$' : name}`, s),
+      (prefix, k) => (prefix === '' ? k : prefix === '[]' ? `[].${k}` : `${prefix}.${k}`),
+    );
   }
   return out;
 }
@@ -240,26 +341,47 @@ export function toolField(inputSchema, field) {
   return cur;
 }
 
-/** Every tool field carrying an enum, maximum or maxItems: Array<{ tool, field }>. */
-export function toolUpperBoundFields(tools) {
+/**
+ * Every tool field carrying an upper bound or an enum, and every tool field in
+ * a form `constraintsOf` cannot compare: Array<{ tool, field, problems }>.
+ */
+export function toolConstrainedFields(tools) {
   const out = [];
   for (const t of tools) {
-    const walk = (schema, path) => {
-      const s = resolveSchema(t.inputSchema, schema);
-      if (!s || typeof s !== 'object') return;
-      if (path) {
-        const { constraints } = constraintsOf(t.inputSchema, s);
-        if (TOOL_UPPER_KEYS.some((k) => k in constraints)) out.push({ tool: t.name, field: path });
-      }
-      for (const [k, v] of Object.entries(s.properties ?? {})) walk(v, path ? `${path}.${k}` : k);
-      const items = s.items ? resolveSchema(t.inputSchema, s.items) : undefined;
-      for (const [k, v] of Object.entries(items?.properties ?? {})) {
-        walk(v, path ? `${path}[].${k}` : `[].${k}`);
-      }
-    };
-    walk(t.inputSchema, '');
+    walkSchema(
+      t.inputSchema,
+      t.inputSchema,
+      '',
+      (path, s) => {
+        if (!path) return;
+        const { constraints, problems } = constraintsOf(t.inputSchema, s);
+        if (problems.length || TOOL_UPPER_KEYS.some((k) => k in constraints)) {
+          out.push({ tool: t.name, field: path, problems });
+        }
+      },
+      (prefix, k) => (prefix === '' ? k : prefix === '[]' ? `[].${k}` : `${prefix}.${k}`),
+    );
   }
   return out;
+}
+
+/**
+ * A digest of a tool field's whole schema shape (annotations removed, keys
+ * sorted), so any tool-side change, nested ones included, reopens the review
+ * of a forwarded exemption.
+ */
+export function toolShapeDigest(inputSchema, field) {
+  const strip = (v, stack = new Set()) => {
+    if (Array.isArray(v)) return v.map((x) => strip(x, stack));
+    if (!v || typeof v !== 'object') return v;
+    if (stack.has(v)) return '[cycle]';
+    const inner = new Set(stack).add(v);
+    const o = {};
+    for (const k of Object.keys(v).sort()) if (!ANNOTATIONS.has(k)) o[k] = strip(v[k], inner);
+    return o;
+  };
+  const schema = toolField(inputSchema, field);
+  return digestOf(strip(schema ?? null));
 }
 
 // ── comparison ──────────────────────────────────────────────────────────────
@@ -272,19 +394,36 @@ export function toolUpperBoundFields(tools) {
  */
 export function compareConstraints(spec, tools, coverage, manifest) {
   const failures = [];
-
   const declared = [];
   const unaccounted = [];
+  const exemptionDigests = {};
   let compared = 0;
   let exempted = 0;
   const fail = (where, msg) => failures.push(`${where}: ${msg}`);
+  // A schema this module cannot read is drift to look at, not a reason to stop:
+  // it is reported against its input and the comparison carries on.
+  const guard = (where, fn) => {
+    try {
+      return fn();
+    } catch (err) {
+      fail(where, `could not be read: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  };
 
-  if (!spec || typeof spec.paths !== 'object' || Object.keys(spec.paths).length === 0) {
+  if (
+    !spec ||
+    typeof spec.paths !== 'object' ||
+    spec.paths === null ||
+    Array.isArray(spec.paths) ||
+    Object.keys(spec.paths).length === 0
+  ) {
     return {
       compared,
       exempted,
       declared,
-      unaccounted: [],
+      unaccounted,
+      exemptionDigests: {},
       failures: ['the API document has no paths'],
     };
   }
@@ -308,14 +447,17 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       fail(where, `operation ${op} is not in the API document`);
       return {};
     }
-    const schema = operationInputs(spec, found).get(input);
+    const inputs = guard(where, () => operationInputs(spec, found));
+    if (!inputs) return {};
+    const schema = inputs.get(input);
     if (schema === undefined) {
       fail(where, `input ${input} is not in the API document`);
       return {};
     }
-    const { constraints, problems } = constraintsOf(spec, schema);
-    for (const p of problems) fail(where, `API document: ${p}`);
-    return { constraints };
+    const result = guard(where, () => constraintsOf(spec, schema));
+    if (!result) return {};
+    for (const p of result.problems) fail(where, `API document: ${p}`);
+    return { constraints: result.constraints };
   };
 
   const resolveTool = (op, tool, field, where) => {
@@ -336,7 +478,9 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       fail(where, `tool field ${tool}.${field} does not exist`);
       return undefined;
     }
-    return constraintsOf(t.inputSchema, schema).constraints;
+    const { constraints, problems } = constraintsOf(t.inputSchema, schema);
+    for (const p of problems) fail(where, `tool schema: ${p}`);
+    return { constraints, inputSchema: t.inputSchema };
   };
 
   // 1. Bindings.
@@ -355,8 +499,9 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     }
     const doc = docInput(b.op, b.input, where);
     if (!doc.constraints) continue;
-    const tool = resolveTool(b.op, b.tool, b.field, where);
-    if (!tool) continue;
+    const resolved = resolveTool(b.op, b.tool, b.field, where);
+    if (!resolved) continue;
+    const tool = resolved.constraints;
     const toolLimits = b.toolLimits ?? {};
 
     for (const k of expect) {
@@ -380,21 +525,27 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     }
 
     if (expect.has('enum') && doc.constraints.enum && tool.enum) {
-      const toolOnly = new Set((b.toolOnly ?? []).map(String));
+      const toolOnly = new Set((b.toolOnly ?? []).map(canon));
       for (const v of toolOnly) {
         if (doc.constraints.enum.includes(v)) {
-          fail(where, `toolOnly value ${v} is now in the API enum; remove it from toolOnly`);
+          fail(where, `toolOnly value ${show(v)} is now in the API enum; remove it from toolOnly`);
         }
-        if (!tool.enum.includes(v))
-          fail(where, `toolOnly value ${v} is no longer offered by the tool`);
+        if (!tool.enum.includes(v)) {
+          fail(where, `toolOnly value ${show(v)} is no longer offered by the tool`);
+        }
       }
       const t = tool.enum.filter((v) => !toolOnly.has(v));
       const missing = doc.constraints.enum.filter((v) => !t.includes(v));
       const extra = t.filter((v) => !doc.constraints.enum.includes(v));
-      if (missing.length)
-        fail(where, `the API accepts values the tool does not: ${missing.join(', ')}`);
-      if (extra.length)
-        fail(where, `the tool offers values the API does not accept: ${extra.join(', ')}`);
+      if (missing.length) {
+        fail(where, `the API accepts values the tool does not: ${missing.map(show).join(', ')}`);
+      }
+      if (extra.length) {
+        fail(
+          where,
+          `the tool offers values the API does not accept: ${extra.map(show).join(', ')}`,
+        );
+      }
     }
     for (const k of CONSTRAINT_KEYS) {
       if (k === 'enum') continue;
@@ -405,9 +556,9 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     compared++;
   }
 
-  // 2. Exemptions: an input the tool deliberately does not pin. Both the API
-  // constraint and the tool-side shape are recorded as reviewed; a change on
-  // either side reopens the review.
+  // 2. Exemptions: an input the tool deliberately does not pin. The API
+  // constraint and the tool field's whole schema shape are pinned as reviewed;
+  // a change on either side reopens the review.
   for (const [key, e] of Object.entries(unpinned)) {
     const space = key.indexOf(' ', key.indexOf(' ') + 1);
     const op = key.slice(0, space);
@@ -418,20 +569,23 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     if (e.mode !== 'forwarded' && e.mode !== 'not-sent') fail(where, `unknown mode ${e.mode}`);
     const doc = docInput(op, input, where);
     if (!doc.constraints) continue;
+    const current = { reviewed: constraintDigest(doc.constraints) };
+    let ok = true;
     if (e.mode === 'forwarded') {
       if (!e.field) {
         fail(where, 'a forwarded exemption must name its tool field');
         continue;
       }
-      const tool = resolveTool(op, e.tool, e.field, where);
-      if (tool === undefined) continue;
+      const resolved = resolveTool(op, e.tool, e.field, where);
+      if (resolved === undefined) continue;
       accountedFields.add(`${e.tool}.${e.field}`);
-      if (e.reviewedTool !== constraintDigest(tool)) {
+      current.reviewedTool = toolShapeDigest(resolved.inputSchema, e.field);
+      if (e.reviewedTool !== current.reviewedTool) {
+        ok = false;
         fail(
           where,
-          `the tool field changed since it was reviewed: reviewedTool is now ${constraintDigest(tool)} ${summarise(tool)}`,
+          `the tool field changed since it was reviewed: reviewedTool is now ${current.reviewedTool} ${summarise(resolved.constraints)}`,
         );
-        continue;
       }
     } else {
       if (e.field) fail(where, 'a not-sent exemption names no tool field');
@@ -443,14 +597,15 @@ export function compareConstraints(spec, tools, coverage, manifest) {
         continue;
       }
     }
-    if (e.reviewed !== constraintDigest(doc.constraints)) {
+    exemptionDigests[key] = current;
+    if (e.reviewed !== current.reviewed) {
+      ok = false;
       fail(
         where,
-        `the API constraint changed since it was reviewed: reviewed is now ${constraintDigest(doc.constraints)} ${summarise(doc.constraints)}`,
+        `the API constraint changed since it was reviewed: reviewed is now ${current.reviewed} ${summarise(doc.constraints)}`,
       );
-      continue;
     }
-    exempted++;
+    if (ok) exempted++;
   }
 
   // 3. Tool-local fields.
@@ -465,6 +620,7 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     }
     const schema = toolField(tool.inputSchema, key.slice(dot + 1));
     if (schema === undefined) fail(where, 'field does not exist');
+    if (accountedFields.has(key)) fail(where, 'is also bound or exempted; remove one');
     accountedFields.add(key);
   }
 
@@ -472,26 +628,34 @@ export function compareConstraints(spec, tools, coverage, manifest) {
   for (const op of Object.keys(coverage.COVERAGE)) {
     const found = findOperation(spec, op);
     if (!found) continue;
-    for (const [input, schema] of operationInputs(spec, found)) {
-      const { constraints, problems } = constraintsOf(spec, schema);
-      for (const p of problems) fail(`${op} ${input}`, `API document: ${p}`);
-      if (hasAny(constraints) && !accountedInputs.has(`${op} ${input}`)) {
+    const inputs = guard(op, () => operationInputs(spec, found));
+    if (!inputs) continue;
+    for (const [input, schema] of inputs) {
+      const where = `${op} ${input}`;
+      const result = guard(where, () => constraintsOf(spec, schema));
+      if (!result) continue;
+      if (!accountedInputs.has(where)) {
+        for (const p of result.problems) fail(where, `API document: ${p}`);
+      }
+      if (hasAny(result.constraints) && !accountedInputs.has(where)) {
         unaccounted.push({
-          key: `${op} ${input}`,
+          key: where,
           tool: coverage.COVERAGE[op],
-          reviewed: constraintDigest(constraints),
-          constraints: summarise(constraints),
+          reviewed: constraintDigest(result.constraints),
+          constraints: summarise(result.constraints),
         });
         fail(
-          `${op} ${input}`,
-          `constrained input (${Object.keys(constraints).join(', ')}) has no binding or exemption`,
+          where,
+          `constrained input (${Object.keys(result.constraints).join(', ')}) has no binding or exemption`,
         );
       }
     }
   }
 
-  // 5. Discovery, tool side: every tool field with an enum, maximum or maxItems.
-  for (const { tool, field } of toolUpperBoundFields(tools)) {
+  // 5. Discovery, tool side: every tool field with an upper bound or enum, or
+  // in a form that cannot be compared.
+  for (const { tool, field, problems } of toolConstrainedFields(tools)) {
+    for (const p of problems) fail(`${tool}.${field}`, `tool schema: ${p}`);
     if (!accountedFields.has(`${tool}.${field}`)) {
       fail(
         `${tool}.${field}`,
@@ -501,21 +665,26 @@ export function compareConstraints(spec, tools, coverage, manifest) {
   }
 
   if (compared === 0) failures.push('no binding was compared');
-  return { compared, exempted, declared, unaccounted, failures };
+  return { compared, exempted, declared, unaccounted, exemptionDigests, failures };
+}
+
+function digestOf(value) {
+  return `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16)}`;
 }
 
 /**
- * A short, stable digest of a constraint set: sha256 over its canonical
- * JSON (keys sorted, enum values de-duplicated and sorted). An exemption pins
- * the digest it was reviewed against, so a change on either side reopens
- * the review without storing every enum value in the manifest.
+ * A short, stable digest of a constraint set: sha256 over its canonical JSON
+ * (keys sorted; enum values in canonical JSON form, de-duplicated and sorted,
+ * so `1` and `"1"` differ). An exemption pins the digest it was reviewed
+ * against, so a change reopens the review without storing every enum value in
+ * the manifest.
  */
 export function constraintDigest(c) {
   const n = {};
   for (const k of Object.keys(c).sort()) {
-    n[k] = k === 'enum' ? [...new Set(c[k].map(String))].sort() : c[k];
+    n[k] = k === 'enum' ? [...new Set(c[k])].sort() : c[k];
   }
-  return `sha256:${createHash('sha256').update(JSON.stringify(n)).digest('hex').slice(0, 16)}`;
+  return digestOf(n);
 }
 
 function summarise(c) {
@@ -523,7 +692,7 @@ function summarise(c) {
     .sort()
     .map((k) => {
       if (k !== 'enum') return `${k}=${c[k]}`;
-      const v = c[k];
+      const v = c[k].map(show);
       return `enum(${v.length})=[${v.slice(0, 6).join(', ')}${v.length > 6 ? ', …' : ''}]`;
     });
   return `{ ${parts.join('; ')} }`;

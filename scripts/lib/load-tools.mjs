@@ -7,11 +7,12 @@
  */
 
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
-const PACKAGES = resolve(new URL('.', import.meta.url).pathname, '../../packages');
+// fileURLToPath decodes the URL, so a checkout path with spaces resolves correctly.
+const PACKAGES = fileURLToPath(new URL('../../packages/', import.meta.url));
 
 export async function importDist(pkg, rel) {
   const url = pathToFileURL(resolve(PACKAGES, pkg, 'dist', rel)).href;

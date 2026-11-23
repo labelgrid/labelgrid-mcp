@@ -97,8 +97,16 @@ async function main() {
   const coverage = await loadCoverage();
   const { COVERAGE, EXCLUDED, PENDING_DOCS } = coverage;
   const spec = await loadSpec();
-  if (!spec || typeof spec.paths !== 'object' || Object.keys(spec.paths).length === 0) {
+  // A malformed sample is not drift: without a paths map of operation objects,
+  // every covered endpoint would look removed.
+  const paths = spec?.paths;
+  if (!paths || typeof paths !== 'object' || Array.isArray(paths) || !Object.keys(paths).length) {
     unavailable('the API document has no paths');
+  }
+  for (const [path, item] of Object.entries(paths)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      unavailable(`the API document's path ${path} is not an object`);
+    }
   }
   const entries = specEntries(spec);
   const specSet = new Set(entries);
@@ -145,6 +153,13 @@ async function main() {
     // exemption, carrying the digest to review. Each entry is still added
     // to the manifest by hand, with its own reason.
     for (const u of drift.unaccounted) console.log(JSON.stringify(u));
+  }
+  if (process.argv.includes('--report-exemptions')) {
+    // Maintainer aid: the current digests of every exemption, to copy into the
+    // manifest after re-reviewing an exemption the check reports as changed.
+    for (const [key, d] of Object.entries(drift.exemptionDigests)) {
+      console.log(JSON.stringify({ key, ...d }));
+    }
   }
   for (const d of drift.declared) {
     console.error(`check-api-coverage: declared tool limit (not drift-checked): ${d}`);

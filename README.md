@@ -73,13 +73,15 @@ The CLI binary after a build: `node packages/cli/dist/index.js`.
 catalog. It fails when an endpoint is neither covered nor excluded, and when an enum or numeric
 or item-count bound on a covered operation's input differs from the tool schema. The bindings and
 reviewed exemptions live in `packages/mcp/src/coverage.ts`. `--report-unaccounted` lists inputs
-that have no entry yet. Exit status 1 means drift and 2 means the document could not be read.
-String constraints (length, pattern, format) and limits the document does not publish are not
-compared.
+that have no entry yet, and `--report-exemptions` prints each exemption's current digests for
+re-pinning after a review. Exit status 1 means drift (including a schema form the check cannot
+compare) and 2 means the document could not be read. String constraints (length, pattern,
+format) and limits the document does not publish are not compared.
 
 CI runs the check on every push and pull request, and once a day on a schedule. A failing scheduled
-run opens an `api-drift` issue. GitHub disables scheduled workflows after 60 days without
-repository activity; re-enable it from the Actions tab.
+run on `main` opens an `api-drift` issue, or comments on the open one with the same title. Only a
+first attempt reports, so a manual re-run does not post again. GitHub disables scheduled
+workflows after 60 days without repository activity; re-enable it from the Actions tab.
 
 ## License
 
