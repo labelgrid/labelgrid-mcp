@@ -63,6 +63,21 @@ function deref(root, node, seen = new Set()) {
 }
 
 /**
+ * Follow a `$ref` to a parameter or request-body object. These are not
+ * schemas: siblings such as `summary` describe the reference and must not turn
+ * the object into an `allOf` (which would lose its `name`, `in` or `content`).
+ */
+function follow(root, node, seen = new Set()) {
+  let cur = node;
+  while (cur && typeof cur === 'object' && typeof cur.$ref === 'string') {
+    if (seen.has(cur.$ref)) throw new Error(`circular $ref ${cur.$ref}`);
+    seen.add(cur.$ref);
+    cur = lookup(root, cur.$ref);
+  }
+  return cur;
+}
+
+/**
  * Merge `allOf` branches as an intersection, independent of branch order:
  * enums are intersected, the tightest bound wins, and a property named in more
  * than one branch is intersected too. An empty enum intersection is kept as
@@ -214,9 +229,21 @@ export function constraintsOf(root, node) {
     out.enum = [...new Set(values.map(canon))].sort();
   }
 
+  if (
+    s.additionalProperties &&
+    typeof s.additionalProperties === 'object' &&
+    holdsConstraint(root, s.additionalProperties)
+  ) {
+    problems.push('unsupported form: a constraint under additionalProperties');
+  }
   if (items && typeof items === 'object') {
     if ([...LOWER, ...UPPER].some((k) => typeof items[k] === 'number' || items[k] === true)) {
       problems.push('unsupported form: numeric bounds on array items');
+    }
+    for (const key of ['anyOf', 'oneOf']) {
+      if (Array.isArray(items[key]) && items[key].some((b) => holdsConstraint(root, b))) {
+        problems.push(`unsupported form: a constraint inside a multi-branch ${key} in array items`);
+      }
     }
     if (items.type === 'array' || items.items !== undefined) {
       if (holdsConstraint(root, items.items)) {
@@ -288,8 +315,9 @@ export function operationInputs(spec, found) {
   // Operation-level parameters override path-item ones with the same name and location.
   const params = new Map();
   for (const p of [...(found.item.parameters ?? []), ...(found.operation.parameters ?? [])]) {
-    const param = deref(spec, p);
-    if (!param?.name || !param.in) continue;
+    const param = follow(spec, p);
+    // A parameter that cannot be named cannot be accounted for: refuse it, never skip it.
+    if (!param?.name || !param.in) throw new Error('a parameter has no name or in');
     params.set(`${param.in}:${param.name}`, param);
   }
   for (const [key, param] of params) {
@@ -305,7 +333,7 @@ export function operationInputs(spec, found) {
     );
     if (!out.has(key)) out.set(key, schema);
   }
-  const body = found.operation.requestBody ? deref(spec, found.operation.requestBody) : undefined;
+  const body = found.operation.requestBody ? follow(spec, found.operation.requestBody) : undefined;
   for (const [mediaType, media] of Object.entries(body?.content ?? {})) {
     if (!media?.schema) continue;
     const base = `body(${mediaType}):`;
@@ -371,13 +399,18 @@ export function toolConstrainedFields(tools) {
  * of a forwarded exemption.
  */
 export function toolShapeDigest(inputSchema, field) {
-  const strip = (v, stack = new Set()) => {
+  // `inMap` marks a `properties` map: its keys are field names (a field may be
+  // called `title` or `description`), so they are kept, not stripped.
+  const strip = (v, stack = new Set(), inMap = false) => {
     if (Array.isArray(v)) return v.map((x) => strip(x, stack));
     if (!v || typeof v !== 'object') return v;
     if (stack.has(v)) return '[cycle]';
     const inner = new Set(stack).add(v);
     const o = {};
-    for (const k of Object.keys(v).sort()) if (!ANNOTATIONS.has(k)) o[k] = strip(v[k], inner);
+    for (const k of Object.keys(v).sort()) {
+      if (!inMap && ANNOTATIONS.has(k)) continue;
+      o[k] = strip(v[k], inner, !inMap && (k === 'properties' || k === 'patternProperties'));
+    }
     return o;
   };
   const schema = toolField(inputSchema, field);
@@ -473,14 +506,15 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       fail(where, `tool ${tool} is not in the built catalog`);
       return undefined;
     }
-    const schema = toolField(t.inputSchema, field);
+    const schema = guard(where, () => toolField(t.inputSchema, field));
     if (schema === undefined) {
       fail(where, `tool field ${tool}.${field} does not exist`);
       return undefined;
     }
-    const { constraints, problems } = constraintsOf(t.inputSchema, schema);
-    for (const p of problems) fail(where, `tool schema: ${p}`);
-    return { constraints, inputSchema: t.inputSchema };
+    const result = guard(where, () => constraintsOf(t.inputSchema, schema));
+    if (!result) return undefined;
+    for (const p of result.problems) fail(where, `tool schema: ${p}`);
+    return { constraints: result.constraints, inputSchema: t.inputSchema };
   };
 
   // 1. Bindings.
@@ -654,7 +688,9 @@ export function compareConstraints(spec, tools, coverage, manifest) {
 
   // 5. Discovery, tool side: every tool field with an upper bound or enum, or
   // in a form that cannot be compared.
-  for (const { tool, field, problems } of toolConstrainedFields(tools)) {
+  for (const { tool, field, problems } of guard('tool catalog', () =>
+    toolConstrainedFields(tools),
+  ) ?? []) {
     for (const p of problems) fail(`${tool}.${field}`, `tool schema: ${p}`);
     if (!accountedFields.has(`${tool}.${field}`)) {
       fail(

@@ -418,6 +418,92 @@ const BOTH = {
   PENDING_DOCS: {},
 };
 
+describe('constraint drift: references to parameters and bodies, maps and item unions', () => {
+  it('follows a parameter $ref with a summary beside it, keeping its name', () => {
+    const s = {
+      paths: {
+        '/analytics/summary': {
+          get: {
+            parameters: [
+              ...summaryOp().parameters,
+              { $ref: '#/components/parameters/Mode', summary: 'the read mode' },
+            ],
+          },
+        },
+      },
+      components: {
+        parameters: {
+          Mode: { name: 'mode', in: 'query', schema: { type: 'string', enum: ['a'] } },
+        },
+      },
+    };
+    expect(run({ spec: s }).unaccounted.map((u) => u.key)).toContain(
+      'GET /analytics/summary query:mode',
+    );
+  });
+
+  it('follows a request-body $ref with a description beside it, keeping its content', () => {
+    const s = {
+      paths: {
+        '/analytics/summary': {
+          get: summaryOp(),
+          post: { requestBody: { $ref: '#/components/requestBodies/B', description: 'x' } },
+        },
+      },
+      components: {
+        requestBodies: {
+          B: {
+            content: {
+              'application/json': {
+                schema: { type: 'object', properties: { k: { type: 'string', enum: ['a'] } } },
+              },
+            },
+          },
+        },
+      },
+    };
+    expect(run({ spec: s, coverage: BOTH }).unaccounted.map((u) => u.key)).toContain(
+      'POST /analytics/summary body(application/json):k',
+    );
+  });
+
+  it('refuses a parameter with no name instead of skipping it', () => {
+    const s = spec({
+      parameters: [...summaryOp().parameters, { in: 'query', schema: { enum: ['a'] } }],
+    });
+    expect(run({ spec: s }).failures.join('\n')).toContain('a parameter has no name or in');
+  });
+
+  it('fails a constraint under additionalProperties and a union inside array items', () => {
+    const map = bodyOp({ type: 'object', additionalProperties: { enum: ['a'] } });
+    expect(run({ spec: map, coverage: BOTH }).failures.join('\n')).toContain(
+      'a constraint under additionalProperties',
+    );
+    const items = bodyOp({
+      type: 'object',
+      properties: {
+        list: {
+          type: 'array',
+          items: { oneOf: [{ enum: ['a'] }, { type: 'integer', maximum: 3 }] },
+        },
+      },
+    });
+    expect(run({ spec: items, coverage: BOTH }).failures.join('\n')).toContain(
+      'multi-branch oneOf in array items',
+    );
+  });
+
+  it('keeps a tool property named title or description in the shape digest', () => {
+    const a = tool({
+      fields: { type: 'object', properties: { title: { type: 'string', enum: ['a'] } } },
+    }).inputSchema;
+    const b = tool({
+      fields: { type: 'object', properties: { title: { type: 'string', enum: ['b'] } } },
+    }).inputSchema;
+    expect(toolShapeDigest(a, 'fields')).not.toBe(toolShapeDigest(b, 'fields'));
+  });
+});
+
 describe('constraint drift: unsupported and composite forms fail loudly', () => {
   it('fails a constraint nested inside a multi-branch oneOf (it cannot be compared)', () => {
     const s = bodyOp({
