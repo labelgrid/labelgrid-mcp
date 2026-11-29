@@ -418,6 +418,65 @@ const BOTH = {
   PENDING_DOCS: {},
 };
 
+describe('constraint drift: tool-side bounds a binding or tool-local entry declares', () => {
+  const ids = { type: 'array', items: { type: 'integer', minimum: 1 }, maxItems: 200 };
+  const s = spec(
+    summaryOp({
+      extraParams: [{ name: 'ids[]', in: 'query', schema: { type: 'array', maxItems: 200 } }],
+    }),
+  );
+  const idsBinding = {
+    op: 'GET /analytics/summary',
+    input: 'query:ids[]',
+    tool: 'get_analytics',
+    field: 'ids',
+    wire: 'ids[]',
+    expect: ['maxItems'],
+  };
+
+  it('fails tool item bounds a binding does not declare', () => {
+    const r = run({ spec: s, props: { ...TOOL_PROPS, ids }, bindings: [...BINDINGS, idsBinding] });
+    expect(r.failures.join('\n')).toContain('numeric bounds on array items');
+  });
+
+  it('lists tool item bounds declared as toolLimits.items, and fails a stale declaration', () => {
+    const declaredItems = { ...idsBinding, toolLimits: { items: 'ids are positive' } };
+    const ok = run({
+      spec: s,
+      props: { ...TOOL_PROPS, ids },
+      bindings: [...BINDINGS, declaredItems],
+    });
+    expect(ok.failures).toEqual([]);
+    expect(ok.declared.join('\n')).toContain('get_analytics.ids item bounds (ids are positive)');
+    const plain = { ...ids, items: { type: 'integer' } };
+    const stale = run({
+      spec: s,
+      props: { ...TOOL_PROPS, ids: plain },
+      bindings: [...BINDINGS, declaredItems],
+    });
+    expect(stale.failures.join('\n')).toContain('the tool sets no bounds on array items');
+  });
+
+  it('lists an uncomparable tool shape on a tool-local field, and fails it on an unlisted one', () => {
+    const union = {
+      anyOf: [
+        { type: 'string', pattern: '^[0-9]+$' },
+        { type: 'integer', minimum: 1, maximum: 9 },
+      ],
+    };
+    const local = run({
+      props: { ...TOOL_PROPS, ref: union },
+      toolLocal: { 'get_analytics.ref': 'validated locally' },
+    });
+    expect(local.failures).toEqual([]);
+    expect(local.declared.join('\n')).toContain('get_analytics.ref');
+    const unlisted = run({ props: { ...TOOL_PROPS, ref: union } });
+    expect(unlisted.failures.join('\n')).toContain(
+      'get_analytics.ref: tool schema: unsupported form',
+    );
+  });
+});
+
 describe('constraint drift: references to parameters and bodies, maps and item unions', () => {
   it('follows a parameter $ref with a summary beside it, keeping its name', () => {
     const s = {

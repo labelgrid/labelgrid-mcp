@@ -467,6 +467,8 @@ export function compareConstraints(spec, tools, coverage, manifest) {
   const toolLocal = manifest.toolLocal ?? {};
   const accountedInputs = new Set();
   const accountedFields = new Set();
+  // Tool fields whose schema problems a binding or exemption already reported.
+  const reportedFields = new Set();
 
   const docInput = (op, input, where) => {
     if (op in pending) {
@@ -513,9 +515,15 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     }
     const result = guard(where, () => constraintsOf(t.inputSchema, schema));
     if (!result) return undefined;
-    for (const p of result.problems) fail(where, `tool schema: ${p}`);
-    return { constraints: result.constraints, inputSchema: t.inputSchema };
+    // Problems are returned, not failed here: a binding may declare item-level
+    // bounds the tool applies on its own (toolLimits.items).
+    return {
+      constraints: result.constraints,
+      inputSchema: t.inputSchema,
+      problems: result.problems,
+    };
   };
+  const ITEM_BOUNDS = 'unsupported form: numeric bounds on array items';
 
   // 1. Bindings.
   for (const b of bindings) {
@@ -537,6 +545,17 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     if (!resolved) continue;
     const tool = resolved.constraints;
     const toolLimits = b.toolLimits ?? {};
+    reportedFields.add(`${b.tool}.${b.field}`);
+    for (const p of resolved.problems) {
+      if (p === ITEM_BOUNDS && 'items' in toolLimits) {
+        declared.push(`${b.tool}.${b.field} item bounds (${toolLimits.items})`);
+      } else {
+        fail(where, `tool schema: ${p}`);
+      }
+    }
+    if ('items' in toolLimits && !resolved.problems.includes(ITEM_BOUNDS)) {
+      fail(where, 'declared tool limit items, but the tool sets no bounds on array items');
+    }
 
     for (const k of expect) {
       if (!(k in doc.constraints)) fail(where, `expected ${k} is missing from the API document`);
@@ -555,7 +574,9 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       }
     }
     for (const k of Object.keys(toolLimits)) {
-      if (!(k in tool)) fail(where, `declared tool limit ${k} is not set on the tool`);
+      if (k !== 'items' && !(k in tool)) {
+        fail(where, `declared tool limit ${k} is not set on the tool`);
+      }
     }
 
     if (expect.has('enum') && doc.constraints.enum && tool.enum) {
@@ -613,6 +634,8 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       const resolved = resolveTool(op, e.tool, e.field, where);
       if (resolved === undefined) continue;
       accountedFields.add(`${e.tool}.${e.field}`);
+      reportedFields.add(`${e.tool}.${e.field}`);
+      for (const p of resolved.problems) fail(where, `tool schema: ${p}`);
       current.reviewedTool = toolShapeDigest(resolved.inputSchema, e.field);
       if (e.reviewedTool !== current.reviewedTool) {
         ok = false;
@@ -691,8 +714,15 @@ export function compareConstraints(spec, tools, coverage, manifest) {
   for (const { tool, field, problems } of guard('tool catalog', () =>
     toolConstrainedFields(tools),
   ) ?? []) {
-    for (const p of problems) fail(`${tool}.${field}`, `tool schema: ${p}`);
-    if (!accountedFields.has(`${tool}.${field}`)) {
+    const key = `${tool}.${field}`;
+    for (const p of problems) {
+      // A tool-local field owns its validation; an uncomparable shape there is
+      // listed with the entry's reason, not failed. Bound fields report their
+      // problems through the binding above.
+      if (key in toolLocal) declared.push(`${key} ${p} (tool-local: ${toolLocal[key]})`);
+      else if (!reportedFields.has(key)) fail(key, `tool schema: ${p}`);
+    }
+    if (!accountedFields.has(key)) {
       fail(
         `${tool}.${field}`,
         'constrained tool field has no binding, exemption or tool-local entry',

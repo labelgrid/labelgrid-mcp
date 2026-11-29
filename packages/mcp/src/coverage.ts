@@ -327,6 +327,26 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     wire: 'beatport_genres',
     expect: ['minItems'],
   },
+  {
+    op: 'POST /releases/{release}/review-documents',
+    input: 'body(multipart/form-data):type',
+    tool: 'upload_review_document',
+    field: 'type',
+    wire: 'type',
+    expect: ['enum'],
+  },
+  {
+    op: 'POST /releases/{release}/review-documents',
+    input: 'body(multipart/form-data):track_ids',
+    tool: 'upload_review_document',
+    field: 'track_ids',
+    wire: 'track_ids',
+    expect: ['maxItems'],
+    toolLimits: {
+      minItems: 'an empty list is refused locally; omit track_ids instead',
+      items: 'track ids are positive integers',
+    },
+  },
 ];
 
 /**
@@ -1050,4 +1070,6 @@ export const TOOL_LOCAL_FIELDS: Record<string, string> = {
   'list_webhooks.view': 'selects which webhook read to run',
   'manage_webhook.action': 'selects the request method',
   'manage_track_license.action': 'selects the request method',
+  'upload_review_document.review_issue_id':
+    'a decimal string or a safe integer, sent as a string; the API sets no range on it',
 };
