@@ -181,8 +181,16 @@ export const PENDING_DOCS: Record<string, string> = {
  * `body(<media type>):<property path>`; `wire` repeats the API input name the
  * tool's handler sends. `toolOnly` lists values the tool accepts that the API
  * normalises before validating. `toolLimits` declares a tool-side bound the API
- * document does not carry (listed, not drift-checked).
+ * document does not carry, with the value it was reviewed at: the check lists
+ * it while the tool still sets that value and fails when the value changes. For
+ * `items`, the value is the constraint set of the array items
+ * (`{ minimum: 1 }`).
  */
+export interface ToolLimit {
+  value: number | Record<string, unknown>;
+  reason: string;
+}
+
 export interface ConstraintBinding {
   op: string;
   input: string;
@@ -199,7 +207,7 @@ export interface ConstraintBinding {
     | 'maxItems'
   >;
   toolOnly?: string[];
-  toolLimits?: Record<string, string>;
+  toolLimits?: Record<string, ToolLimit>;
 }
 
 /** `APPLE_MUSIC` is accepted as an alias and normalised to `ITUNES` before validation. */
@@ -234,8 +242,11 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     wire: 'metrics[]',
     expect: ['enum'],
     toolLimits: {
-      minItems: 'at least one section is required',
-      maxItems: 'one entry per section key, the whole catalog in one request',
+      minItems: { value: 1, reason: 'at least one section is required' },
+      maxItems: {
+        value: 49,
+        reason: 'one entry per section key, the whole catalog in one request',
+      },
     },
   },
   ...analyticsFilters('GET /analytics/summary', 'get_analytics'),
@@ -343,19 +354,21 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     wire: 'track_ids',
     expect: ['maxItems'],
     toolLimits: {
-      minItems: 'an empty list is refused locally; omit track_ids instead',
-      items: 'track ids are positive integers',
+      minItems: { value: 1, reason: 'an empty list is refused locally; omit track_ids instead' },
+      items: { value: { minimum: 1 }, reason: 'track ids are positive integers' },
     },
   },
 ];
 
 /**
  * API inputs with a constraint that no tool field pins, keyed `<op> <input>`.
- * `reviewed` is a digest of the API constraint as last reviewed and
- * `reviewedTool` the tool-side constraint (forwarded mode); a change on either
- * side fails the check, which prints the new digest, until the entry is
- * reviewed again. `node scripts/check-api-coverage.mjs --report-unaccounted`
- * lists the inputs that have no entry yet.
+ * `reviewed` is a digest of the API constraint as last reviewed. `reviewedTool`
+ * is a digest of the tool side: the forwarded field's whole schema shape, or,
+ * for a `not-sent` input, the tool's sorted top-level field names (a new field
+ * may start sending it). A change on either side fails the check, which prints
+ * the new digest, until the entry is reviewed again.
+ * `node scripts/check-api-coverage.mjs --report-unaccounted` lists the inputs
+ * that have no entry yet.
  */
 export const CONSTRAINT_UNPINNED: Record<
   string,
@@ -364,7 +377,7 @@ export const CONSTRAINT_UNPINNED: Record<
     field?: string;
     mode: 'forwarded' | 'not-sent';
     reviewed: string;
-    reviewedTool?: string;
+    reviewedTool: string;
     reason: string;
   }
 > = {
@@ -380,6 +393,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'get_analytics',
     mode: 'not-sent',
     reviewed: 'sha256:2eef2910a3ce1244',
+    reviewedTool: 'sha256:448443575a4ebaba',
     reason: 'the summary tool sends no label filter',
   },
   'GET /tracks/{track}/files/{fileType} path:fileType': {
@@ -1042,9 +1056,13 @@ export const CONSTRAINT_UNPINNED: Record<
 
 /**
  * Tool fields whose enum or upper bound is the tool's own (a mode selector, a
- * routing choice, an output format), keyed `<tool>.<field>`.
+ * routing choice, an output format), keyed `<tool>.<field>`. A field in a form
+ * the check cannot compare (a union, for instance) also pins `reviewedTool`, a
+ * digest of its whole schema shape, so a later change to it fails the check.
  */
-export const TOOL_LOCAL_FIELDS: Record<string, string> = {
+export type ToolLocalEntry = string | { reason: string; reviewedTool: string };
+
+export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'get_account.view': 'selects which account read to run',
   'list_reference_data.type': 'selects which reference list to read',
   'search_catalog.entity': 'selects the catalog endpoint',
@@ -1070,6 +1088,8 @@ export const TOOL_LOCAL_FIELDS: Record<string, string> = {
   'list_webhooks.view': 'selects which webhook read to run',
   'manage_webhook.action': 'selects the request method',
   'manage_track_license.action': 'selects the request method',
-  'upload_review_document.review_issue_id':
-    'a decimal string or a safe integer, sent as a string; the API sets no range on it',
+  'upload_review_document.review_issue_id': {
+    reason: 'a decimal string or a safe integer, sent as a string; the API sets no range on it',
+    reviewedTool: 'sha256:c1c42907a6704a30',
+  },
 };

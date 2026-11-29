@@ -74,14 +74,19 @@ catalog. It fails when an endpoint is neither covered nor excluded, and when an 
 or item-count bound on a covered operation's input differs from the tool schema. The bindings and
 reviewed exemptions live in `packages/mcp/src/coverage.ts`. `--report-unaccounted` lists inputs
 that have no entry yet, and `--report-exemptions` prints each exemption's current digests for
-re-pinning after a review. Exit status 1 means drift (including a schema form the check cannot
-compare) and 2 means the document could not be read. String constraints (length, pattern,
-format) and limits the document does not publish are not compared.
+re-pinning after a review. Exit status 0 means clean, 1 means drift (including a schema form or
+keyword the check cannot compare), 2 means the document could not be read (the fetch failed or
+the response is not a readable document), and 3 means an internal error (a missing build, or a
+tool catalog that cannot be loaded). String constraints (length, pattern, format) and limits the
+document does not publish are not compared.
 
-CI runs the check on every push and pull request, and once a day on a schedule. A failing scheduled
-run on `main` opens an `api-drift` issue, or comments on the open one with the same title. Only a
-first attempt reports, so a manual re-run does not post again. GitHub disables scheduled
-workflows after 60 days without repository activity; re-enable it from the Actions tab.
+CI runs the check on every push and pull request, and once a day on a schedule. A scheduled run on
+`main` that finds drift opens an `api-drift` issue, or comments on the open one with the same
+title. A run that cannot complete (exit 2 or 3, or exit 1 with no failure listed) opens or comments
+on one issue titled "API contract check cannot run", with the same label. A clean scheduled run
+closes the open `api-drift` issues with a link to the run. Only a first attempt reports, so a
+manual re-run does not post again. GitHub disables scheduled workflows after 60 days without
+repository activity; re-enable it from the Actions tab.
 
 ## License
 

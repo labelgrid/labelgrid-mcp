@@ -19,8 +19,16 @@
  *   - OPENAPI_FIXTURE=<path> reads a local copy instead, for offline work. Keep
  *     any such copy OUT of the repository — `openapi.json` is gitignored.
  *
- * Exit status: 0 clean · 1 drift found · 2 the document could not be read
- * (a sample failure, not drift).
+ * Exit status:
+ *   0  clean
+ *   1  drift found (an endpoint or constraint difference, including a schema
+ *      form the check cannot compare)
+ *   2  the document could not be read: the fetch failed, or the response is
+ *      not a readable document (a sample failure, not drift)
+ *   3  internal error: anything else, such as a missing build or a tool
+ *      catalog that cannot be loaded
+ * Node itself exits 1 when this file cannot even be loaded, so a caller treats
+ * exit 1 as drift only when the output carries a FAILED section.
  *
  * Run: `node scripts/check-api-coverage.mjs` (after `npm run build`).
  */
@@ -28,26 +36,26 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { compareConstraints } from './lib/constraint-drift.mjs';
-import { loadToolSchemas } from './lib/load-tools.mjs';
 
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
 const DEFAULT_URL = 'https://api.labelgrid.com/docs/api.json';
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const FETCH_ATTEMPTS = 3;
+const FETCH_TIMEOUT_MS = 30000;
 
 const EXIT_DRIFT = 1;
 const EXIT_UNAVAILABLE = 2;
+const EXIT_INTERNAL = 3;
 
 async function loadCoverage() {
   const distUrl = pathToFileURL(resolve(REPO_ROOT, 'packages/mcp/dist/coverage.js')).href;
   try {
     return await import(distUrl);
-  } catch {
+  } catch (err) {
     console.error(
-      'check-api-coverage: packages/mcp/dist/coverage.js not found — run `npm run build` first (this check reads the compiled manifest).',
+      `check-api-coverage: error — packages/mcp/dist/coverage.js could not be loaded; run \`npm run build\` first (this check reads the compiled manifest): ${err instanceof Error ? err.message : String(err)}`,
     );
-    process.exit(EXIT_UNAVAILABLE);
+    process.exit(EXIT_INTERNAL);
   }
 }
 
@@ -70,7 +78,10 @@ async function loadSpec() {
   let last = '';
   for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++) {
     try {
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
       if (res.ok) return await res.json();
       last = `${res.status} ${res.statusText}`;
     } catch (err) {
@@ -94,11 +105,16 @@ function specEntries(spec) {
 }
 
 async function main() {
+  // Loaded here, not statically, so a library that cannot be loaded is an
+  // internal error (exit 3) rather than Node's own exit 1, which reads as drift.
+  const { compareConstraints } = await import('./lib/constraint-drift.mjs');
+  const { loadToolSchemas } = await import('./lib/load-tools.mjs');
   const coverage = await loadCoverage();
   const { COVERAGE, EXCLUDED, PENDING_DOCS } = coverage;
   const spec = await loadSpec();
   // A malformed sample is not drift: without a paths map of operation objects,
-  // every covered endpoint would look removed.
+  // every covered endpoint would look removed, and a method whose operation is
+  // not an object would look like a new endpoint.
   const paths = spec?.paths;
   if (!paths || typeof paths !== 'object' || Array.isArray(paths) || !Object.keys(paths).length) {
     unavailable('the API document has no paths');
@@ -106,6 +122,14 @@ async function main() {
   for (const [path, item] of Object.entries(paths)) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       unavailable(`the API document's path ${path} is not an object`);
+    }
+    for (const [method, operation] of Object.entries(item)) {
+      if (!HTTP_METHODS.has(method.toLowerCase())) continue;
+      if (!operation || typeof operation !== 'object' || Array.isArray(operation)) {
+        unavailable(
+          `the API document's ${method.toUpperCase()} ${path} is not an operation object`,
+        );
+      }
     }
   }
   const entries = specEntries(spec);
@@ -182,5 +206,5 @@ async function main() {
 
 main().catch((err) => {
   console.error(`check-api-coverage: error — ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(EXIT_UNAVAILABLE);
+  process.exit(EXIT_INTERNAL);
 });

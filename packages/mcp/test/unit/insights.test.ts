@@ -583,14 +583,15 @@ describe('constraint bindings send each field under its wire key', () => {
     });
   }
 
-  it('fails a binding whose field is swapped with another field of the same tool', async () => {
+  it('the per-binding check fails a binding whose field is swapped with another field', async () => {
     const b = insightsBindings.find(
       (x) => x.tool === 'get_analytics_rankings' && x.field === 'release_id',
     );
     if (!b) throw new Error('release_id binding not found');
-    const url = await sentParams(b);
-    // Under a swapped binding the wire key would carry label_id's sentinel; it carries release_id's.
-    expect(url.searchParams.getAll(b.wire)).not.toEqual(expected('label_id'));
-    expect(url.searchParams.getAll(b.wire)).toEqual(expected('release_id'));
+    const swapped = { ...b, field: 'label_id' };
+    const url = await sentParams(swapped);
+    // The wire key carries release_id's sentinel, not the swapped field's.
+    expect(url.searchParams.getAll(swapped.wire)).not.toEqual(expected(swapped.field));
+    expect(url.searchParams.getAll(swapped.wire)).toEqual(expected('release_id'));
   });
 });

@@ -45,13 +45,18 @@ jobs:
       - name: Tool-catalog token budget
         run: npm run measure-tokens
 
-  # One live comparison per scheduled or manual run. Exit 1 is drift and opens
-  # (or comments on) an issue; exit 2 means the document could not be read, and
-  # only fails the run.
+  # One live comparison per scheduled or manual run. Drift (exit 1 with a
+  # FAILED section) opens or comments on an issue per failure set. A check that
+  # cannot run (exit 2: the document could not be read; exit 3, or exit 1 with
+  # no FAILED section: an internal error) opens or comments on one fixed-title
+  # issue. A clean scheduled run closes the open issues.
   contract-drift:
     name: API contract drift (scheduled)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.repository == 'labelgrid/labelgrid-mcp' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     concurrency:
       group: contract-drift
       cancel-in-progress: false
@@ -69,38 +74,63 @@ jobs:
         run: npm run build
       - name: Compare the live API document with the tool catalog
         id: check
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set +e
           npm run --silent check-coverage 2> drift.log
           rc=$?
           set -e
           cat drift.log
+          # Failure lines: the indented lines under a FAILED heading. Node exits 1
+          # on its own when the script cannot load, so exit 1 is drift only when
+          # the log holds at least one of them.
+          awk '/^check-api-coverage: FAILED/ { f = 1; next } /^check-api-coverage:/ { f = 0 } f && /^  / { print }' drift.log > failures.txt
+          case "$rc" in
+            0) outcome=clean ;;
+            1) if [ -s failures.txt ]; then outcome=drift; else outcome=internal; fi ;;
+            2) outcome=unavailable ;;
+            *) outcome=internal ;;
+          esac
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
-          grep -E '^  ' drift.log | sort | sha256sum | cut -c1-12 > digest.txt
-          echo "digest=$(cat digest.txt)" >> "$GITHUB_OUTPUT"
-      - name: Report drift as an issue
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sort failures.txt | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          # Kept well under the issue body limit; the full log is on the run.
+          head -c 60000 drift.log > excerpt.log
+          # A fence longer than any backtick run in the excerpt, so log text cannot close it.
+          longest=$(grep -oE '`+' excerpt.log | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
+          width=$((longest + 1))
+          if [ "$width" -lt 3 ]; then width=3; fi
+          fence=$(printf "%${width}s" '' | tr ' ' '`')
+          {
+            case "$outcome" in
+              drift) echo "The daily comparison of the published API document with the tool catalog found drift." ;;
+              unavailable) echo "The daily comparison could not run: the API document could not be read (exit ${rc})." ;;
+              *) echo "The daily comparison could not run: the check failed with an internal error (exit ${rc})." ;;
+            esac
+            echo
+            echo "Run: ${RUN_URL} (commit ${GITHUB_SHA})"
+            echo
+            echo "$fence"
+            cat excerpt.log
+            echo
+            echo "$fence"
+          } > body.md
+      - name: Report drift, or a check that cannot run, as an issue
         if: >-
-          steps.check.outputs.rc == '1' &&
+          steps.check.outputs.outcome != 'clean' &&
           github.ref == 'refs/heads/main' &&
           github.run_attempt == 1
         env:
           GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.check.outputs.outcome }}
           DRIFT_DIGEST: ${{ steps.check.outputs.digest }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="API contract drift ${DRIFT_DIGEST}"
-          {
-            echo "The daily comparison of the published API document with the tool catalog failed."
-            echo
-            echo "Run: ${RUN_URL} (commit ${GITHUB_SHA})"
-            echo
-            # A five-backtick fence: document text cannot close it early.
-            echo '`````'
-            # Kept well under the issue body limit; the full log is on the run.
-            head -c 60000 drift.log
-            echo
-            echo '`````'
-          } > body.md
+          if [ "$OUTCOME" = drift ]; then
+            title="API contract drift ${DRIFT_DIGEST}"
+          else
+            title="API contract check cannot run"
+          fi
           gh label create api-drift --color B60205 --description "API contract drift" --force
           # Matched by exact title from the label listing, not the search index, which lags.
           existing=$(TITLE="$title" gh issue list --label api-drift --state open --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE)][0].number // empty')
@@ -109,10 +139,24 @@ jobs:
           else
             gh issue create --title "$title" --label api-drift --body-file body.md
           fi
+      - name: Close open issues after a clean scheduled run
+        if: >-
+          steps.check.outputs.outcome == 'clean' &&
+          github.ref == 'refs/heads/main' &&
+          github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create api-drift --color B60205 --description "API contract drift" --force
+          for n in $(gh issue list --label api-drift --state open --limit 100 --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "A clean scheduled comparison found no drift: ${RUN_URL}"
+          done
       - name: Fail the run unless the comparison was clean
-        if: steps.check.outputs.rc != '0'
+        if: steps.check.outputs.outcome != 'clean'
         env:
           RC: ${{ steps.check.outputs.rc }}
+          OUTCOME: ${{ steps.check.outputs.outcome }}
         run: |
-          echo "check-coverage exited ${RC} (1 = drift, 2 = API document unavailable)"
+          echo "check-coverage exited ${RC}: ${OUTCOME} (1 = drift, 2 = API document unavailable, 3 = internal error)"
           exit 1

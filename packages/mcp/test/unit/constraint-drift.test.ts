@@ -1,10 +1,21 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 // @ts-expect-error — plain ESM script without type declarations.
 import * as drift from '../../../../scripts/lib/constraint-drift.mjs';
+import { CONSTRAINT_BINDINGS } from '../../src/coverage.js';
 
 const { compareConstraints, constraintDigest, constraintsOf } = drift as {
   compareConstraints: (
@@ -24,6 +35,11 @@ const { compareConstraints, constraintDigest, constraintsOf } = drift as {
     root: unknown,
     node: unknown,
   ) => { constraints: Record<string, unknown>; problems: string[] };
+};
+const { operationInputs, toolShapeDigest, toolPropertiesDigest } = drift as {
+  operationInputs: (spec: unknown, found: unknown) => Map<string, unknown>;
+  toolShapeDigest: (inputSchema: unknown, field: string) => string;
+  toolPropertiesDigest: (inputSchema: unknown) => string;
 };
 
 // ── fixtures shaped like the generated API document ─────────────────────────
@@ -75,7 +91,10 @@ const BINDINGS = [
     field: 'metrics',
     wire: 'metrics[]',
     expect: ['enum'],
-    toolLimits: { minItems: 'one or more', maxItems: 'every section' },
+    toolLimits: {
+      minItems: { value: 1, reason: 'one or more' },
+      maxItems: { value: SECTIONS.length, reason: 'every section' },
+    },
   },
   {
     op: 'GET /analytics/summary',
@@ -101,7 +120,7 @@ function run(opts: {
   props?: Record<string, unknown>;
   bindings?: unknown[];
   unpinned?: Record<string, unknown>;
-  toolLocal?: Record<string, string>;
+  toolLocal?: Record<string, unknown>;
   coverage?: unknown;
 }) {
   return compareConstraints(
@@ -226,7 +245,10 @@ describe('constraint drift: bounds', () => {
 
   it('fails when the tool sets a bound with no API counterpart and no declaration', () => {
     const r = run({
-      bindings: [{ ...BINDINGS[0], toolLimits: { minItems: 'one or more' } }, ...BINDINGS.slice(1)],
+      bindings: [
+        { ...BINDINGS[0], toolLimits: { minItems: { value: 1, reason: 'one or more' } } },
+        ...BINDINGS.slice(1),
+      ],
     });
     expect(r.failures.join('\n')).toContain('the tool sets maxItems with no API counterpart');
   });
@@ -349,6 +371,7 @@ describe('constraint drift: exemptions', () => {
       tool: 'get_analytics',
       mode: 'not-sent',
       reviewed: constraintDigest({ minimum: 1 }),
+      reviewedTool: toolPropertiesDigest(tool(TOOL_PROPS).inputSchema),
       reason: 'not sent',
     },
   };
@@ -396,11 +419,6 @@ describe('constraint drift: exemptions', () => {
 
 // ── forms the extractor must read, or refuse ────────────────────────────────
 
-const { operationInputs, toolShapeDigest } = drift as {
-  operationInputs: (spec: unknown, found: unknown) => Map<string, unknown>;
-  toolShapeDigest: (inputSchema: unknown, field: string) => string;
-};
-
 const bodyOp = (schema: unknown, extra: Record<string, unknown> = {}) => ({
   paths: {
     '/analytics/summary': {
@@ -440,14 +458,19 @@ describe('constraint drift: tool-side bounds a binding or tool-local entry decla
   });
 
   it('lists tool item bounds declared as toolLimits.items, and fails a stale declaration', () => {
-    const declaredItems = { ...idsBinding, toolLimits: { items: 'ids are positive' } };
+    const declaredItems = {
+      ...idsBinding,
+      toolLimits: { items: { value: { minimum: 1 }, reason: 'ids are positive' } },
+    };
     const ok = run({
       spec: s,
       props: { ...TOOL_PROPS, ids },
       bindings: [...BINDINGS, declaredItems],
     });
     expect(ok.failures).toEqual([]);
-    expect(ok.declared.join('\n')).toContain('get_analytics.ids item bounds (ids are positive)');
+    expect(ok.declared.join('\n')).toContain(
+      'get_analytics.ids item bounds { minimum=1 } (ids are positive)',
+    );
     const plain = { ...ids, items: { type: 'integer' } };
     const stale = run({
       spec: s,
@@ -464,15 +487,118 @@ describe('constraint drift: tool-side bounds a binding or tool-local entry decla
         { type: 'integer', minimum: 1, maximum: 9 },
       ],
     };
-    const local = run({
-      props: { ...TOOL_PROPS, ref: union },
-      toolLocal: { 'get_analytics.ref': 'validated locally' },
-    });
+    const props = { ...TOOL_PROPS, ref: union };
+    const pinned = {
+      'get_analytics.ref': {
+        reason: 'validated locally',
+        reviewedTool: toolShapeDigest(tool(props).inputSchema, 'ref'),
+      },
+    };
+    const local = run({ props, toolLocal: pinned });
     expect(local.failures).toEqual([]);
     expect(local.declared.join('\n')).toContain('get_analytics.ref');
-    const unlisted = run({ props: { ...TOOL_PROPS, ref: union } });
+    const unlisted = run({ props });
     expect(unlisted.failures.join('\n')).toContain(
       'get_analytics.ref: tool schema: unsupported form',
+    );
+  });
+
+  it('fails a tool-local entry on an uncomparable field unless it pins the reviewed shape', () => {
+    const union = {
+      anyOf: [
+        { type: 'string', pattern: '^[0-9]+$' },
+        { type: 'integer', minimum: 1, maximum: 9 },
+      ],
+    };
+    const props = { ...TOOL_PROPS, ref: union };
+    const plain = run({ props, toolLocal: { 'get_analytics.ref': 'validated locally' } });
+    expect(plain.failures.join('\n')).toContain(
+      'a tool-local entry on a field in this form takes { reason, reviewedTool }',
+    );
+    const pinned = {
+      'get_analytics.ref': {
+        reason: 'validated locally',
+        reviewedTool: toolShapeDigest(tool(props).inputSchema, 'ref'),
+      },
+    };
+    const widened = {
+      ...TOOL_PROPS,
+      ref: { anyOf: [...union.anyOf, { type: 'string', enum: ['latest'] }] },
+    };
+    const changed = run({ props: widened, toolLocal: pinned });
+    expect(changed.failures.join('\n')).toContain(
+      'tool-local get_analytics.ref: the tool field changed since it was reviewed',
+    );
+  });
+
+  it('leaves every other item problem failing when item bounds are declared', () => {
+    const mixed = {
+      type: 'array',
+      maxItems: 200,
+      items: { minimum: 1, anyOf: [{ type: 'integer' }, { type: 'string', enum: ['x'] }] },
+    };
+    const r = run({
+      spec: s,
+      props: { ...TOOL_PROPS, ids: mixed },
+      bindings: [
+        ...BINDINGS,
+        { ...idsBinding, toolLimits: { items: { value: { minimum: 1 }, reason: 'positive' } } },
+      ],
+    });
+    expect(r.failures.join('\n')).toContain(
+      'tool schema: unsupported form: a constraint inside a multi-branch anyOf in array items',
+    );
+  });
+
+  it('fails a forwarded exemption on a field with item bounds', () => {
+    const props = { ...TOOL_PROPS, ids };
+    const forwarded = {
+      'GET /analytics/summary query:ids[]': {
+        tool: 'get_analytics',
+        field: 'ids',
+        mode: 'forwarded',
+        reviewed: constraintDigest({ maxItems: 200 }),
+        reviewedTool: toolShapeDigest(tool(props).inputSchema, 'ids'),
+        reason: 'forwarded',
+      },
+    };
+    const r = run({ spec: s, props, unpinned: forwarded });
+    expect(r.failures.join('\n')).toContain(
+      'exemption GET /analytics/summary query:ids[]: tool schema: unsupported form: numeric bounds on array items',
+    );
+  });
+
+  it('compares a declared tool limit with its reviewed value', () => {
+    const fewer = { ...TOOL_PROPS, metrics: { ...TOOL_PROPS.metrics, maxItems: 2 } };
+    expect(run({ props: fewer }).failures.join('\n')).toContain(
+      'declared tool limit maxItems: reviewed 3, tool 2',
+    );
+    const loose = run({
+      bindings: [
+        {
+          ...BINDINGS[0],
+          toolLimits: { minItems: 'one or more', maxItems: { value: 3, reason: 'all' } },
+        },
+        ...BINDINGS.slice(1),
+      ],
+    });
+    expect(loose.failures.join('\n')).toContain(
+      'declared tool limit minItems must be { value, reason }',
+    );
+  });
+
+  it('fails declared item bounds that gain a maximum', () => {
+    const capped = { ...ids, items: { type: 'integer', minimum: 1, maximum: 1000 } };
+    const r = run({
+      spec: s,
+      props: { ...TOOL_PROPS, ids: capped },
+      bindings: [
+        ...BINDINGS,
+        { ...idsBinding, toolLimits: { items: { value: { minimum: 1 }, reason: 'positive' } } },
+      ],
+    });
+    expect(r.failures.join('\n')).toContain(
+      'declared tool limit items: reviewed { minimum=1 }, tool { maximum=1000; minimum=1 }',
     );
   });
 });
@@ -727,6 +853,202 @@ describe('constraint drift: unsupported and composite forms fail loudly', () => 
   });
 });
 
+describe('constraint drift: a keyword the comparator does not read fails (default-deny)', () => {
+  const field = (schema: unknown) =>
+    run({
+      spec: bodyOp({ type: 'object', properties: { f: schema } }),
+      coverage: BOTH,
+    }).failures.join('\n');
+
+  it('reads const as a one-value enum', () => {
+    expect(constraintsOf({}, { type: 'string', const: 'a' }).constraints).toEqual({
+      enum: ['"a"'],
+    });
+    expect(field({ type: 'string', const: 'a' })).toContain(
+      'body(application/json):f: constrained input (enum)',
+    );
+  });
+
+  it('fails patternProperties, prefixItems, if/then and not', () => {
+    expect(field({ type: 'object', patternProperties: { '^a': { enum: ['z'] } } })).toContain(
+      'unsupported form: keyword patternProperties',
+    );
+    expect(field({ type: 'array', prefixItems: [{ enum: ['z'] }] })).toContain(
+      'unsupported form: keyword prefixItems',
+    );
+    const conditional = field({
+      type: 'string',
+      if: { const: 'x' },
+      // biome-ignore lint/suspicious/noThenProperty: a JSON Schema keyword, not a thenable.
+      then: { enum: ['x'] },
+      not: { enum: ['q'] },
+    });
+    for (const k of ['if', 'then', 'not']) {
+      expect(conditional).toContain(`unsupported form: keyword ${k}`);
+    }
+  });
+
+  it('fails a cap published under then on a covered request body', () => {
+    const s = bodyOp({
+      type: 'object',
+      properties: { amount: { type: 'integer' } },
+      if: { required: ['amount'] },
+      // biome-ignore lint/suspicious/noThenProperty: a JSON Schema keyword, not a thenable.
+      then: { properties: { amount: { maximum: 10 } } },
+    });
+    expect(run({ spec: s, coverage: BOTH }).failures.join('\n')).toContain(
+      'POST /analytics/summary body(application/json):$: API document: unsupported form: keyword then',
+    );
+  });
+
+  it('fails a constraint under additionalProperties in array items', () => {
+    expect(
+      field({ type: 'array', items: { type: 'object', additionalProperties: { enum: ['z'] } } }),
+    ).toContain('unsupported form: a constraint under additionalProperties in array items');
+  });
+
+  it('fails allOf branches that carry different anyOf, in either order', () => {
+    const a = { anyOf: [{ type: 'string' }, { type: 'integer' }] };
+    const b = { anyOf: [{ enum: ['z'] }, { type: 'boolean' }] };
+    for (const allOf of [
+      [a, b],
+      [b, a],
+    ]) {
+      expect(constraintsOf({}, { allOf }).problems.join('\n')).toContain(
+        'unsupported form: allOf branches carry different anyOf',
+      );
+    }
+  });
+
+  it('fails allOf branches that carry different additionalProperties, in either order', () => {
+    const open = { type: 'object', additionalProperties: {} };
+    const valued = { type: 'object', additionalProperties: { enum: ['v'] } };
+    for (const allOf of [
+      [open, valued],
+      [valued, open],
+    ]) {
+      expect(run({ spec: bodyOp({ allOf }), coverage: BOTH }).failures.join('\n')).toContain(
+        'unsupported form: allOf branches carry different additionalProperties',
+      );
+    }
+  });
+
+  it('accepts the keywords reviewed as carrying no enum and no bound', () => {
+    const plain = {
+      type: 'string',
+      format: 'date',
+      pattern: '^x',
+      minLength: 1,
+      maxLength: 9,
+      description: 'd',
+      title: 't',
+      default: 'x',
+      examples: ['x'],
+      deprecated: true,
+      nullable: true,
+      readOnly: false,
+      writeOnly: false,
+      contentMediaType: 'image/png',
+    };
+    expect(constraintsOf({}, plain).problems).toEqual([]);
+  });
+});
+
+describe('constraint drift: unions, integer bounds and where an enum applies', () => {
+  it('intersects a nullable anyOf branch with the keywords beside it', () => {
+    for (const s of [
+      { anyOf: [{ type: 'integer', maximum: 10 }, { type: 'null' }], maximum: 50 },
+      { anyOf: [{ type: 'integer', maximum: 50 }, { type: 'null' }], maximum: 10 },
+    ]) {
+      expect(constraintsOf({}, s).constraints.maximum).toBe(10);
+    }
+  });
+
+  it('rounds integer bounds to the values they admit', () => {
+    expect(constraintsOf({}, { type: 'integer', exclusiveMaximum: 5.5 }).constraints).toEqual({
+      maximum: 5,
+    });
+    expect(constraintsOf({}, { type: 'integer', exclusiveMinimum: 0.5 }).constraints).toEqual({
+      minimum: 1,
+    });
+    expect(constraintsOf({}, { type: 'integer', minimum: 1.5, maximum: 9.5 }).constraints).toEqual({
+      minimum: 2,
+      maximum: 9,
+    });
+    expect(constraintsOf({}, { type: 'integer', exclusiveMaximum: 5 }).constraints).toEqual({
+      maximum: 4,
+    });
+  });
+
+  it('fails a binding whose API enum moves from the array items to the value', () => {
+    const r = run({ spec: withSpecParam('metrics[]', { type: 'string', enum: SECTIONS }) });
+    expect(r.failures.join('\n')).toContain(
+      'the enum applies to the value in the API document but to each array item in the tool schema',
+    );
+  });
+
+  it('gives an item enum and a value enum different review digests', () => {
+    const digestOf = (schema: unknown) =>
+      run({
+        spec: spec(summaryOp({ extraParams: [{ name: 'x', in: 'query', schema }] })),
+      }).unaccounted.find((u) => u.key === 'GET /analytics/summary query:x')?.reviewed;
+    const value = digestOf({ type: 'string', enum: ['a'] });
+    const items = digestOf({ type: 'array', items: { type: 'string', enum: ['a'] } });
+    expect(value).toBeDefined();
+    expect(items).toBeDefined();
+    expect(items).not.toBe(value);
+  });
+
+  it('follows a nested $ref when digesting a tool field, and stops at a cycle', () => {
+    const shape = (min: number) => ({
+      type: 'object',
+      properties: { g: { type: 'object', properties: { n: { $ref: '#/$defs/N' } } } },
+      $defs: { N: { type: 'integer', minimum: min } },
+    });
+    expect(toolShapeDigest(shape(1), 'g')).not.toBe(toolShapeDigest(shape(3), 'g'));
+    const loop = {
+      type: 'object',
+      properties: { g: { $ref: '#/$defs/T' } },
+      $defs: { T: { type: 'object', properties: { next: { $ref: '#/$defs/T' } } } },
+    };
+    expect(toolShapeDigest(loop, 'g')).toMatch(/^sha256:/);
+  });
+});
+
+describe('constraint drift: a not-sent exemption pins the tool fields', () => {
+  const s = spec(
+    summaryOp({
+      extraParams: [
+        { name: 'filter[label_id]', in: 'query', schema: { type: 'integer', minimum: 1 } },
+      ],
+    }),
+  );
+  const key = 'GET /analytics/summary query:filter[label_id]';
+  const entry = {
+    tool: 'get_analytics',
+    mode: 'not-sent',
+    reviewed: constraintDigest({ minimum: 1 }),
+    reviewedTool: toolPropertiesDigest(tool(TOOL_PROPS).inputSchema),
+    reason: 'not sent',
+  };
+
+  it('fails when the tool gains a field', () => {
+    const props = { ...TOOL_PROPS, label_id: { type: 'integer', exclusiveMinimum: 0 } };
+    const r = run({ spec: s, props, unpinned: { [key]: entry } });
+    expect(r.failures.join('\n')).toContain(
+      `exemption ${key}: the tool's fields changed since it was reviewed`,
+    );
+  });
+
+  it('fails when the entry pins no tool fields', () => {
+    const { reviewedTool: _, ...bare } = entry;
+    const r = run({ spec: s, unpinned: { [key]: bare } });
+    expect(r.failures.join('\n')).toContain(
+      `exemption ${key}: the tool's fields changed since it was reviewed`,
+    );
+  });
+});
+
 // ── the CLI entry point: exit status ────────────────────────────────────────
 
 const ROOT = resolve(__dirname, '../../../..');
@@ -739,16 +1061,74 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-function cli(doc: unknown) {
+function cli(doc: unknown, script = SCRIPT) {
   const p = join(dir, `doc-${Math.random().toString(36).slice(2)}.json`);
   writeFileSync(p, typeof doc === 'string' ? doc : JSON.stringify(doc));
-  return spawnSync(process.execPath, [SCRIPT], {
+  return spawnSync(process.execPath, [script], {
     env: { ...process.env, OPENAPI_FIXTURE: p },
     encoding: 'utf8',
   });
 }
 
-describe.skipIf(!BUILT)('check-api-coverage exit status (built catalog)', () => {
+/**
+ * A copy of the repository layout around the check script: the scripts are
+ * copied, the built packages are linked, and `packages/mcp/dist/coverage.js` is
+ * the given manifest. Without `tools`, the built tool catalog is left out.
+ * Returns the path of the copied script.
+ */
+function fixtureTree(coverageSource: string, opts: { tools?: boolean } = {}) {
+  const root = mkdtempSync(join(dir, 'tree-'));
+  writeFileSync(join(root, 'package.json'), '{ "type": "module" }\n');
+  mkdirSync(join(root, 'scripts/lib'), { recursive: true });
+  for (const f of ['check-api-coverage.mjs', 'lib/constraint-drift.mjs', 'lib/load-tools.mjs']) {
+    copyFileSync(join(ROOT, 'scripts', f), join(root, 'scripts', f));
+  }
+  symlinkSync(join(ROOT, 'node_modules'), join(root, 'node_modules'));
+  mkdirSync(join(root, 'packages/mcp/dist'), { recursive: true });
+  symlinkSync(join(ROOT, 'packages/core'), join(root, 'packages/core'));
+  for (const entry of readdirSync(join(ROOT, 'packages/mcp/dist'))) {
+    if (entry.startsWith('coverage.')) continue;
+    if (entry === 'tools' && opts.tools === false) continue;
+    symlinkSync(join(ROOT, 'packages/mcp/dist', entry), join(root, 'packages/mcp/dist', entry));
+  }
+  writeFileSync(join(root, 'packages/mcp/dist/coverage.js'), coverageSource);
+  return join(root, 'scripts/check-api-coverage.mjs');
+}
+
+/** The built catalog's constrained fields, read in a child process. */
+function catalogFields(): {
+  fields: Array<{ key: string; problems: string[]; digest: string }>;
+  platform: { enum: string[] };
+} {
+  const lib = (f: string) => JSON.stringify(pathToFileURL(join(ROOT, 'scripts/lib', f)).href);
+  const source = [
+    `const d = await import(${lib('constraint-drift.mjs')});`,
+    `const { loadToolSchemas } = await import(${lib('load-tools.mjs')});`,
+    'const tools = await loadToolSchemas();',
+    'const byName = new Map(tools.map((t) => [t.name, t]));',
+    'const fields = d.toolConstrainedFields(tools).map((f) => ({',
+    '  key: `${f.tool}.${f.field}`,',
+    '  problems: f.problems,',
+    '  digest: d.toolShapeDigest(byName.get(f.tool).inputSchema, f.field),',
+    '}));',
+    "const platform = d.toolField(byName.get('get_analytics').inputSchema, 'platform');",
+    'console.log(JSON.stringify({ fields, platform }));',
+  ].join('\n');
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+    encoding: 'utf8',
+  });
+  if (r.status !== 0) throw new Error(`could not read the built catalog: ${r.stderr}`);
+  return JSON.parse(r.stdout);
+}
+
+describe('check-api-coverage exit status (built catalog)', () => {
+  beforeAll(() => {
+    // Fail, never skip: a missing build would otherwise report these as green.
+    if (!BUILT) {
+      throw new Error('packages/mcp/dist/coverage.js is missing: run `npm run build` first');
+    }
+  });
+
   it('exits 2 (sample unavailable) for a document with no paths or unreadable JSON', () => {
     expect(cli({ paths: {} }).status).toBe(2);
     expect(cli('{ not json').status).toBe(2);
@@ -759,9 +1139,89 @@ describe.skipIf(!BUILT)('check-api-coverage exit status (built catalog)', () => 
     expect(cli({ paths: { '/x': 'not an object' } }).status).toBe(2);
   });
 
+  it('exits 2, not a new endpoint, for an operation that is null or an array', () => {
+    for (const get of [null, []]) {
+      const r = cli({ paths: { '/x': { get } } });
+      expect(r.status).toBe(2);
+      expect(r.stderr).not.toContain('not covered by a tool');
+    }
+  });
+
   it('exits 1 (drift) for a document with an endpoint no tool covers', () => {
     const r = cli({ paths: { '/brand-new': { get: {} } } });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('GET /brand-new');
+  });
+
+  describe('against a one-operation manifest over the built catalog', () => {
+    const op = 'GET /analytics/summary';
+    let script: string;
+    let source: string;
+    let apiPlatforms: string[];
+    const doc = (platforms: string[]) => ({
+      openapi: '3.1.0',
+      paths: {
+        '/analytics/summary': {
+          get: {
+            parameters: [
+              {
+                name: 'filter[platform]',
+                in: 'query',
+                schema: { type: 'string', enum: platforms },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    beforeAll(() => {
+      const binding = CONSTRAINT_BINDINGS.find(
+        (b) => b.op === op && b.input === 'query:filter[platform]',
+      );
+      if (!binding) throw new Error('the summary platform binding is missing');
+      const { fields, platform } = catalogFields();
+      const toolOnly = new Set(binding.toolOnly ?? []);
+      apiPlatforms = platform.enum.filter((v) => !toolOnly.has(v));
+      const toolLocal: Record<string, unknown> = {};
+      for (const f of fields) {
+        if (f.key === `${binding.tool}.${binding.field}`) continue;
+        toolLocal[f.key] = f.problems.length
+          ? { reason: 'fixture', reviewedTool: f.digest }
+          : 'fixture';
+      }
+      const manifest = {
+        COVERAGE: { [op]: binding.tool },
+        EXCLUDED: {},
+        PENDING_DOCS: {},
+        CONSTRAINT_BINDINGS: [binding],
+        CONSTRAINT_UNPINNED: {},
+        TOOL_LOCAL_FIELDS: toolLocal,
+      };
+      source = Object.entries(manifest)
+        .map(([k, v]) => `export const ${k} = ${JSON.stringify(v)};`)
+        .join('\n');
+      script = fixtureTree(source);
+    });
+
+    it('exits 0 when the document and the tools agree', () => {
+      const r = cli(doc(apiPlatforms), script);
+      expect(r.stderr).toContain('check-api-coverage: clean — 1 endpoints');
+      expect(r.status).toBe(0);
+    });
+
+    it('exits 1, naming the value, when the only fault is constraint drift', () => {
+      const r = cli(doc([...apiPlatforms, 'NEW_STORE']), script);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('the API accepts values the tool does not: NEW_STORE');
+      expect(r.stderr).not.toContain('not covered by a tool');
+      expect(r.stderr).not.toContain('no longer in the API document');
+    });
+
+    it('exits 3 (internal error), not 1 or 2, when the tool catalog cannot be loaded', () => {
+      const r = cli(doc(apiPlatforms), fixtureTree(source, { tools: false }));
+      expect(r.stderr).toContain('check-api-coverage: error');
+      expect(r.status).toBe(3);
+    });
   });
 });
