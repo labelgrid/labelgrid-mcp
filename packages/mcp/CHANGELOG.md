@@ -12,9 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - No tool changes. Released alongside `@labelgrid/cli` 0.5.0, which adds the
-  review-document commands. The bundled API coverage manifest no longer lists
-  the review-document endpoints as pending and records the input constraints
-  the scheduled API drift check compares.
+  review-document commands.
 
 ## [0.10.0] - 2026-11-29
 
