@@ -82,26 +82,16 @@ jobs:
           rc=$?
           set -e
           cat drift.log
-          # Failure lines: the indented lines under a FAILED heading. Node exits 1
-          # on its own when the script cannot load, so exit 1 is drift only when
-          # the log holds at least one of them.
-          awk '/^check-api-coverage: FAILED/ { f = 1; next } /^check-api-coverage:/ { f = 0 } f && /^  / { print }' drift.log > failures.txt
-          case "$rc" in
-            0) outcome=clean ;;
-            1) if [ -s failures.txt ]; then outcome=drift; else outcome=internal; fi ;;
-            2) outcome=unavailable ;;
-            *) outcome=internal ;;
-          esac
+          # Exit 1 is drift only when the log lists a failure (Node exits 1 on
+          # its own when the script cannot load); see the script header.
+          bash scripts/ci/classify-drift-log.sh "$rc" drift.log > classified.txt
+          cat classified.txt >> "$GITHUB_OUTPUT"
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
-          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
-          echo "digest=$(sort failures.txt | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          outcome=$(sed -n 's/^outcome=//p' classified.txt)
           # Kept well under the issue body limit; the full log is on the run.
           head -c 60000 drift.log > excerpt.log
           # A fence longer than any backtick run in the excerpt, so log text cannot close it.
-          longest=$(grep -oE '`+' excerpt.log | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
-          width=$((longest + 1))
-          if [ "$width" -lt 3 ]; then width=3; fi
-          fence=$(printf "%${width}s" '' | tr ' ' '`')
+          fence=$(bash scripts/ci/log-fence.sh excerpt.log)
           {
             case "$outcome" in
               drift) echo "The daily comparison of the published API document with the tool catalog found drift." ;;

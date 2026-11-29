@@ -949,8 +949,146 @@ describe('constraint drift: a keyword the comparator does not read fails (defaul
       readOnly: false,
       writeOnly: false,
       contentMediaType: 'image/png',
+      externalDocs: { url: 'https://example.invalid' },
+      xml: { name: 'x' },
+      $comment: 'c',
+      'x-enum-descriptions': { a: 'the a value' },
     };
     expect(constraintsOf({}, plain).problems).toEqual([]);
+  });
+});
+
+describe('constraint drift: final round', () => {
+  it('reports a known constraint keyword whose value has the wrong type', () => {
+    expect(constraintsOf({}, { type: 'integer', maximum: '10' }).problems).toContain(
+      'unsupported form: maximum is not a number',
+    );
+    expect(
+      constraintsOf({}, { type: 'array', items: { type: 'string' }, maxItems: '10' }).problems,
+    ).toContain('unsupported form: maxItems is not a number');
+    expect(constraintsOf({}, { type: 'string', enum: { a: 1 } }).problems).toContain(
+      'unsupported form: enum is not an array',
+    );
+    expect(
+      constraintsOf({}, { type: 'array', items: { type: 'integer', maximum: '9' } }).problems,
+    ).toContain('unsupported form: maximum is not a number in array items');
+    const s = spec(
+      summaryOp({
+        extraParams: [{ name: 'n', in: 'query', schema: { type: 'integer', maximum: '10' } }],
+      }),
+    );
+    expect(run({ spec: s }).failures.join('\n')).toContain(
+      'GET /analytics/summary query:n: API document: unsupported form: maximum is not a number',
+    );
+    // Inside a union branch the same shape counts as a constraint.
+    const union = { anyOf: [{ type: 'integer', maximum: '3' }, { type: 'string' }] };
+    expect(constraintsOf({}, union).problems).toContain(
+      'unsupported form: a constraint inside a multi-branch anyOf',
+    );
+  });
+
+  it('keeps a bound input with a vendor extension clean', () => {
+    const r = run({
+      spec: withSpecParam('filter[platform]', {
+        type: 'string',
+        enum: PLATFORMS,
+        'x-enum-descriptions': { SPOTIFY: 's' },
+      }),
+    });
+    expect(r.failures).toEqual([]);
+  });
+
+  it('pins nested tool field paths on a not-sent exemption', () => {
+    const s = spec(
+      summaryOp({
+        extraParams: [
+          { name: 'filter[label_id]', in: 'query', schema: { type: 'integer', minimum: 1 } },
+        ],
+      }),
+    );
+    const props = {
+      ...TOOL_PROPS,
+      filters: { type: 'object', properties: { x: { type: 'string' } } },
+    };
+    const key = 'GET /analytics/summary query:filter[label_id]';
+    const entry = {
+      tool: 'get_analytics',
+      mode: 'not-sent',
+      reviewed: constraintDigest({ minimum: 1 }),
+      reviewedTool: toolPropertiesDigest(tool(props).inputSchema),
+      reason: 'not sent',
+    };
+    expect(run({ spec: s, props, unpinned: { [key]: entry } }).failures).toEqual([]);
+    const nested = {
+      ...props,
+      filters: {
+        type: 'object',
+        properties: { x: { type: 'string' }, label_id: { type: 'integer' } },
+      },
+    };
+    expect(
+      run({ spec: s, props: nested, unpinned: { [key]: entry } }).failures.join('\n'),
+    ).toContain("the tool's fields changed since it was reviewed");
+  });
+
+  it('fails a declared tool limit that is also expected from the API', () => {
+    const s = withSpecParam('metrics[]', {
+      type: 'array',
+      maxItems: 3,
+      items: { type: 'string', enum: SECTIONS },
+    });
+    const r = run({
+      spec: s,
+      bindings: [
+        {
+          ...BINDINGS[0],
+          expect: ['enum', 'maxItems'],
+          toolLimits: {
+            minItems: { value: 1, reason: 'one or more' },
+            maxItems: { value: 999, reason: 'stale' },
+          },
+        },
+        ...BINDINGS.slice(1),
+      ],
+    });
+    expect(r.failures.join('\n')).toContain(
+      'declared tool limit maxItems is also expected from the API; remove one',
+    );
+  });
+
+  it('applies the keyword checks to the tool schema root', () => {
+    const t = {
+      name: 'get_analytics',
+      inputSchema: {
+        type: 'object',
+        properties: TOOL_PROPS,
+        anyOf: [
+          { properties: { q: { type: 'integer', maximum: 5 } } },
+          { properties: { r: { enum: ['x'] } } },
+        ],
+      },
+    };
+    const r = compareConstraints(spec(), [t], COVERAGE, {
+      bindings: BINDINGS,
+      unpinned: {},
+      toolLocal: {},
+    });
+    expect(r.failures.join('\n')).toContain(
+      'get_analytics.$: tool schema: unsupported form: a constraint inside a multi-branch anyOf',
+    );
+  });
+
+  it('keeps a draft-4 exclusive flag on the bound of its own allOf branch', () => {
+    const merged = {
+      allOf: [{ type: 'integer', maximum: 20, exclusiveMaximum: true }, { maximum: 10 }],
+    };
+    expect(constraintsOf({}, merged).constraints).toEqual({ maximum: 10 });
+    expect(
+      constraintsOf({}, { type: 'integer', maximum: 5, exclusiveMaximum: true }).constraints,
+    ).toEqual({ maximum: 4 });
+    expect(
+      constraintsOf({}, { type: 'integer', minimum: 1, exclusiveMinimum: false }).constraints,
+    ).toEqual({ minimum: 1 });
   });
 });
 
@@ -1076,13 +1214,16 @@ function cli(doc: unknown, script = SCRIPT) {
  * the given manifest. Without `tools`, the built tool catalog is left out.
  * Returns the path of the copied script.
  */
-function fixtureTree(coverageSource: string, opts: { tools?: boolean } = {}) {
+function fixtureTree(coverageSource: string, opts: { tools?: boolean; brokenLib?: boolean } = {}) {
   const root = mkdtempSync(join(dir, 'tree-'));
   writeFileSync(join(root, 'package.json'), '{ "type": "module" }\n');
   mkdirSync(join(root, 'scripts/lib'), { recursive: true });
   for (const f of ['check-api-coverage.mjs', 'lib/constraint-drift.mjs', 'lib/load-tools.mjs']) {
     copyFileSync(join(ROOT, 'scripts', f), join(root, 'scripts', f));
   }
+  // A library that does not parse: with static imports Node itself exits 1.
+  if (opts.brokenLib)
+    writeFileSync(join(root, 'scripts/lib/constraint-drift.mjs'), 'export const x = ;\n');
   symlinkSync(join(ROOT, 'node_modules'), join(root, 'node_modules'));
   mkdirSync(join(root, 'packages/mcp/dist'), { recursive: true });
   symlinkSync(join(ROOT, 'packages/core'), join(root, 'packages/core'));
@@ -1223,5 +1364,57 @@ describe('check-api-coverage exit status (built catalog)', () => {
       expect(r.stderr).toContain('check-api-coverage: error');
       expect(r.status).toBe(3);
     });
+
+    it('exits 3, not Node’s own 1, when a library does not load', () => {
+      const r = cli(doc(apiPlatforms), fixtureTree(source, { brokenLib: true }));
+      expect(r.stderr).toContain('check-api-coverage: error');
+      expect(r.status).toBe(3);
+    });
+  });
+});
+
+// ── the scheduled job's shell helpers ──────────────────────────────────────
+
+describe('scheduled drift job helpers', () => {
+  const sh = (script: string, args: string[]) =>
+    spawnSync('bash', [join(ROOT, 'scripts/ci', script), ...args], { encoding: 'utf8' });
+  const log = (text: string | Buffer) => {
+    const p = join(dir, `log-${Math.random().toString(36).slice(2)}.txt`);
+    writeFileSync(p, text);
+    return p;
+  };
+  const outcome = (rc: string, text: string) =>
+    /^outcome=(.*)$/m.exec(sh('classify-drift-log.sh', [rc, log(text)]).stdout)?.[1];
+
+  const DRIFT = [
+    'check-api-coverage: declared tool limit (not drift-checked): x',
+    'check-api-coverage: FAILED — constraint drift (packages/mcp/src/coverage.ts):',
+    '  GET /a query:b: the API accepts values the tool does not: z',
+    '',
+  ].join('\n');
+  const CRASH = [
+    "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@modelcontextprotocol/sdk'",
+    '    at finalizeResolution (node:internal/modules/esm/resolve:283:11)',
+    '',
+  ].join('\n');
+
+  it('classifies drift, a crash with exit 1, an unreadable document and a clean run', () => {
+    expect(outcome('1', DRIFT)).toBe('drift');
+    expect(outcome('1', CRASH)).toBe('internal');
+    expect(outcome('3', CRASH)).toBe('internal');
+    expect(outcome('2', CRASH)).toBe('unavailable');
+    expect(outcome('0', 'check-api-coverage: clean — 1 endpoints\n')).toBe('clean');
+  });
+
+  it('gives drift a digest of its failure lines', () => {
+    const r = sh('classify-drift-log.sh', ['1', log(DRIFT)]);
+    expect(r.stdout).toMatch(/^digest=[0-9a-f]{12}$/m);
+  });
+
+  it('sizes the fence past the longest backtick run, even in a log with a NUL byte', () => {
+    const fence = (text: string | Buffer) => sh('log-fence.sh', [log(text)]).stdout.trim();
+    expect(fence('no backticks\n')).toBe('```');
+    expect(fence('a ````` b\n')).toBe('``````');
+    expect(fence(Buffer.from('a\u0000b\n````\nc\n'))).toBe('`````');
   });
 });

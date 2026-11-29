@@ -37,7 +37,16 @@ const TOOL_UPPER_KEYS = ['enum', 'maximum', 'exclusiveMaximum', 'maxItems'];
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
 const LOWER = ['minimum', 'exclusiveMinimum', 'minItems'];
 const UPPER = ['maximum', 'exclusiveMaximum', 'maxItems'];
-const ANNOTATIONS = new Set(['description', 'title', 'examples', 'example', '$schema']);
+const ANNOTATIONS = new Set([
+  'description',
+  'title',
+  'examples',
+  'example',
+  '$schema',
+  '$comment',
+  'externalDocs',
+  'xml',
+]);
 /**
  * Keywords this module reads, and keywords reviewed as carrying no enum and no
  * numeric or item-count bound. Any other keyword on an input is reported as a
@@ -88,8 +97,45 @@ function stable(v) {
 }
 const same = (a, b) => JSON.stringify(stable(a)) === JSON.stringify(stable(b));
 
+/** Unknown keywords; a vendor extension (`x-...`) is an annotation and is not one. */
 function unknownKeywords(s) {
-  return Object.keys(s).filter((k) => !KNOWN_KEYWORDS.has(k));
+  return Object.keys(s).filter((k) => !KNOWN_KEYWORDS.has(k) && !k.startsWith('x-'));
+}
+
+/** A known constraint keyword whose value has the wrong type is reported, never ignored. */
+function wrongTypes(s) {
+  const out = [];
+  for (const k of [...LOWER, ...UPPER]) {
+    if (Object.hasOwn(s, k) && typeof s[k] !== 'number') {
+      out.push(`unsupported form: ${k} is not a number`);
+    }
+  }
+  if (Object.hasOwn(s, 'enum') && !Array.isArray(s.enum)) {
+    out.push('unsupported form: enum is not an array');
+  }
+  return out;
+}
+
+/**
+ * The draft-4 / OpenAPI 3.0 boolean form (`maximum: 20, exclusiveMaximum:
+ * true`) as the numeric form (`exclusiveMaximum: 20`), on each schema before
+ * allOf branches are merged, so a flag stays with the bound it qualifies.
+ */
+function numericExclusive(s) {
+  let out = s;
+  for (const [inclusive, exclusive] of [
+    ['minimum', 'exclusiveMinimum'],
+    ['maximum', 'exclusiveMaximum'],
+  ]) {
+    if (out[exclusive] === false) {
+      const { [exclusive]: _, ...rest } = out;
+      out = rest;
+    } else if (out[exclusive] === true && typeof out[inclusive] === 'number') {
+      const { [inclusive]: bound, [exclusive]: _, ...rest } = out;
+      out = { ...rest, [exclusive]: bound };
+    }
+  }
+  return out;
 }
 
 /** `const: x` is `enum: [x]`; beside an `enum`, the two are intersected. */
@@ -193,7 +239,7 @@ export function resolveSchema(root, node, stack = new Set()) {
   const inner = new Set(stack).add(node);
   let s = deref(root, node);
   if (!s || typeof s !== 'object') return s;
-  s = constAsEnum(s);
+  s = numericExclusive(constAsEnum(s));
   if (Array.isArray(s.allOf)) s = mergeAllOf(root, s, inner);
   for (const key of ['anyOf', 'oneOf']) {
     if (Array.isArray(s[key])) {
@@ -223,8 +269,8 @@ function holdsConstraint(root, node, stack = new Set()) {
   const s = resolveSchema(root, node, stack);
   if (!s || typeof s !== 'object') return false;
   if (
-    Array.isArray(s.enum) ||
-    [...LOWER, ...UPPER].some((k) => typeof s[k] === 'number' || s[k] === true) ||
+    [...LOWER, ...UPPER].some((k) => Object.hasOwn(s, k)) ||
+    Object.hasOwn(s, 'enum') ||
     s[PROBLEMS]?.length ||
     unknownKeywords(s).length
   ) {
@@ -253,10 +299,8 @@ const show = (c) => {
 /** The effective bound from an inclusive and an exclusive keyword. */
 function effectiveBound(s, inclusive, exclusive, int, lower) {
   const candidates = [];
-  if (typeof s[inclusive] === 'number') {
-    const boolExclusive = s[exclusive] === true;
-    candidates.push({ value: s[inclusive], exclusive: boolExclusive });
-  }
+  // The boolean exclusive form is already numeric here (numericExclusive).
+  if (typeof s[inclusive] === 'number') candidates.push({ value: s[inclusive], exclusive: false });
   if (typeof s[exclusive] === 'number') candidates.push({ value: s[exclusive], exclusive: true });
   if (candidates.length === 0) return undefined;
   if (int) {
@@ -279,7 +323,8 @@ function effectiveBound(s, inclusive, exclusive, int, lower) {
 /**
  * The constraints a resolved schema carries. Integer exclusive bounds are
  * normalised to inclusive ones (`exclusiveMinimum: 0` → `minimum: 1`), in both
- * the numeric (2020-12) and the boolean (draft-4 / OpenAPI 3.0) forms.
+ * the numeric (2020-12) and the boolean (draft-4 / OpenAPI 3.0) forms. A bound
+ * that is not a number, or an enum that is not an array, is a problem.
  * Enum values are kept in canonical JSON form. Returns `{ constraints, problems,
  * enumOn }`, where `enumOn` says whether an enum applies to the value itself
  * (`'value'`) or to each array item (`'items'`).
@@ -290,7 +335,7 @@ export function constraintsOf(root, node) {
   let enumOn;
   const s = resolveSchema(root, node);
   if (!s || typeof s !== 'object') return { constraints: out, problems, enumOn };
-  problems.push(...(s[PROBLEMS] ?? []));
+  problems.push(...(s[PROBLEMS] ?? []), ...wrongTypes(s));
   for (const k of unknownKeywords(s)) problems.push(`unsupported form: keyword ${k}`);
   for (const key of ['anyOf', 'oneOf']) {
     if (Array.isArray(s[key]) && s[key].some((b) => holdsConstraint(root, b))) {
@@ -323,7 +368,9 @@ export function constraintsOf(root, node) {
     problems.push('unsupported form: a constraint under additionalProperties');
   }
   if (items && typeof items === 'object') {
-    for (const p of items[PROBLEMS] ?? []) problems.push(`${p} in array items`);
+    for (const p of [...(items[PROBLEMS] ?? []), ...wrongTypes(items)]) {
+      problems.push(`${p} in array items`);
+    }
     for (const k of unknownKeywords(items)) {
       problems.push(`unsupported form: keyword ${k} in array items`);
     }
@@ -334,7 +381,7 @@ export function constraintsOf(root, node) {
     ) {
       problems.push('unsupported form: a constraint under additionalProperties in array items');
     }
-    if ([...LOWER, ...UPPER].some((k) => typeof items[k] === 'number' || items[k] === true)) {
+    if ([...LOWER, ...UPPER].some((k) => typeof items[k] === 'number')) {
       problems.push('unsupported form: numeric bounds on array items');
     }
     for (const key of ['anyOf', 'oneOf']) {
@@ -480,8 +527,13 @@ export function toolConstrainedFields(tools) {
       t.inputSchema,
       '',
       (path, s) => {
-        if (!path) return;
         const { constraints, problems } = constraintsOf(t.inputSchema, s);
+        if (!path) {
+          // The root is no field, but a form there (a union, an unknown
+          // keyword) can hold fields the walk never reaches; it is reported as `$`.
+          if (problems.length) out.push({ tool: t.name, field: '$', problems, root: true });
+          return;
+        }
         if (problems.length || TOOL_UPPER_KEYS.some((k) => k in constraints)) {
           out.push({ tool: t.name, field: path, problems });
         }
@@ -523,12 +575,32 @@ export function toolShapeDigest(inputSchema, field) {
 }
 
 /**
- * A digest of a tool's sorted top-level field names, so adding or removing a
- * field reopens the review of a `not-sent` exemption.
+ * Every field path of a tool schema (`filters`, `filters.status`, `files[]`,
+ * `files[].type`), nested objects, array items and union branches included.
+ */
+export function toolFieldPaths(inputSchema) {
+  const paths = new Set();
+  const join = (prefix, k) => (prefix ? `${prefix}.${k}` : k);
+  const visit = (node, prefix, stack) => {
+    if (!node || typeof node !== 'object' || stack.has(node)) return;
+    const inner = new Set(stack).add(node);
+    const s = resolveSchema(inputSchema, node, stack);
+    if (!s || typeof s !== 'object') return;
+    if (prefix) paths.add(prefix);
+    for (const [k, v] of Object.entries(s.properties ?? {})) visit(v, join(prefix, k), inner);
+    if (s.items && typeof s.items === 'object') visit(s.items, `${prefix}[]`, inner);
+    for (const b of [...(s.anyOf ?? []), ...(s.oneOf ?? [])]) visit(b, prefix, inner);
+  };
+  visit(inputSchema, '', new Set());
+  return [...paths].sort();
+}
+
+/**
+ * A digest of every field path of a tool (sorted), so adding or removing a
+ * field at any depth reopens the review of a `not-sent` exemption.
  */
 export function toolPropertiesDigest(inputSchema) {
-  const s = resolveSchema(inputSchema, inputSchema);
-  return digestOf(Object.keys(s?.properties ?? {}).sort());
+  return digestOf(toolFieldPaths(inputSchema));
 }
 
 // ── comparison ──────────────────────────────────────────────────────────────
@@ -670,6 +742,10 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     };
     for (const k of Object.keys(toolLimits)) {
       if (!limit(k)) fail(where, `declared tool limit ${k} must be { value, reason }`);
+      // An expected key is compared with the API; a declaration beside it is never read.
+      if (k !== 'items' && expect.has(k)) {
+        fail(where, `declared tool limit ${k} is also expected from the API; remove one`);
+      }
     }
     reportedFields.add(`${b.tool}.${b.field}`);
     for (const p of resolved.problems) {
@@ -890,10 +966,15 @@ export function compareConstraints(spec, tools, coverage, manifest) {
 
   // 5. Discovery, tool side: every tool field with an upper bound or enum, or
   // in a form that cannot be compared.
-  for (const { tool, field, problems } of guard('tool catalog', () =>
+  for (const { tool, field, problems, root } of guard('tool catalog', () =>
     toolConstrainedFields(tools),
   ) ?? []) {
     const key = `${tool}.${field}`;
+    if (root) {
+      // No manifest entry accounts for a tool schema root: its problems always fail.
+      for (const p of problems) fail(key, `tool schema: ${p}`);
+      continue;
+    }
     if (problems.length && key in toolLocal) {
       // A tool-local field owns its validation; an uncomparable shape there is
       // listed with the entry's reason once its reviewed shape is pinned (3), so

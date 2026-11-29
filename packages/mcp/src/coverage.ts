@@ -364,8 +364,8 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
  * API inputs with a constraint that no tool field pins, keyed `<op> <input>`.
  * `reviewed` is a digest of the API constraint as last reviewed. `reviewedTool`
  * is a digest of the tool side: the forwarded field's whole schema shape, or,
- * for a `not-sent` input, the tool's sorted top-level field names (a new field
- * may start sending it). A change on either side fails the check, which prints
+ * for a `not-sent` input, the tool's sorted field paths at every depth (a new
+ * field may start sending it). A change on either side fails the check, which prints
  * the new digest, until the entry is reviewed again.
  * `node scripts/check-api-coverage.mjs --report-unaccounted` lists the inputs
  * that have no entry yet.
@@ -393,7 +393,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'get_analytics',
     mode: 'not-sent',
     reviewed: 'sha256:2eef2910a3ce1244',
-    reviewedTool: 'sha256:448443575a4ebaba',
+    reviewedTool: 'sha256:ec639a773fb855e8',
     reason: 'the summary tool sends no label filter',
   },
   'GET /tracks/{track}/files/{fileType} path:fileType': {
