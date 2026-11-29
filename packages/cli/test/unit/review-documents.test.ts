@@ -11,9 +11,10 @@ import {
   truncateSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { defaultResendSignal } from '../../src/context.js';
 import { buildProgram } from '../../src/program.js';
 import { TEST_TOKEN, makeStubClient, run, runReal } from '../helpers.js';
 
@@ -564,11 +565,17 @@ describe('review upload-document', () => {
         await withPrivateTmp(async (tmp) => {
           const before = SIGNALS.map((s) => process.listeners(s));
           const resent: NodeJS.Signals[] = [];
+          let countsAtResend: number[] = [];
           let added = 0;
           let afterHandler: string[] = ['not run'];
           const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
             env: ENV,
-            resendSignal: (s) => resent.push(s),
+            resendSignal: (s) => {
+              // The re-sent signal must take its default action: no handler of
+              // ours may still be registered at this moment.
+              countsAtResend = SIGNALS.map((x) => process.listeners(x).length);
+              resent.push(s);
+            },
             readLine: async () => {
               const mine = process
                 .listeners(signal)
@@ -583,6 +590,7 @@ describe('review upload-document', () => {
           expect(added).toBe(1);
           expect(afterHandler).toEqual([]);
           expect(resent).toEqual([signal]);
+          expect(countsAtResend).toEqual(before.map((l) => l.length));
           expect(r.fetches).toHaveLength(0);
           // Every handler is gone once the command ends.
           SIGNALS.forEach((s, i) => expect(process.listeners(s)).toEqual(before[i]));
@@ -600,27 +608,91 @@ describe('review upload-document', () => {
       expect(SIGNALS.map((s) => process.listeners(s).length)).toEqual(before);
     });
 
-    it('a copy that cannot be removed is reported on stderr and keeps the real outcome', async () => {
-      await withPrivateTmp(async (tmp) => {
-        try {
-          const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
-            env: ENV,
-            readLine: async () => {
-              chmodSync(tmp, 0o500); // the private directory can no longer be removed
-              return 'y';
-            },
-            fetch: () => json(created, 201),
-          });
-          expect(r.code).toBe(0);
-          expect(r.fetches).toHaveLength(1);
-          expect(r.stderr).toContain('could not remove the private copy at');
-          expect(r.stderr).toContain('remove it by hand');
-          expect(r.stderr).not.toContain('UNEXPECTED_ERROR');
-        } finally {
-          chmodSync(tmp, 0o700);
-        }
+    for (const [platform, kill, signal] of [
+      ['win32', 'not called', 'SIGHUP'],
+      ['darwin', 'throws', 'SIGINT'],
+      ['linux', 'returns', 'SIGTERM'],
+    ] as const) {
+      it(`the default re-send exits 128 + the signal number on ${platform} when kill ${kill}`, () => {
+        const kills: string[] = [];
+        const exits: number[] = [];
+        defaultResendSignal(signal, {
+          platform,
+          kill: (_pid, s) => {
+            kills.push(String(s));
+            if (kill === 'throws')
+              throw Object.assign(new Error('kill ENOSYS'), { code: 'ENOSYS' });
+            return true;
+          },
+          exit: (code) => {
+            exits.push(code);
+          },
+        });
+        expect(kills).toEqual(kill === 'not called' ? [] : [signal]);
+        expect(exits).toEqual([128 + osConstants.signals[signal]]);
       });
+    }
+
+    it('an unreadable --file names the file escaped in the error', async () => {
+      const name = 'pi\npe‮\u001b[2K.pdf';
+      const fifo = join(dir, name);
+      execFileSync('mkfifo', [fifo]);
+      const r = await runReal(['--yes', ...base, fifo, '--type', 'rights_proof'], {
+        env: ENV,
+        fetch: () => json(created, 201),
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('FILE_NOT_FOUND');
+      expect(r.stderr).toContain('pi\\x0ape\\u{202e}\\x1b[2K.pdf');
+      expect(r.stderr).not.toContain('‮');
+      expect(r.stderr).not.toContain('\u001b');
+      expect(r.stderr).not.toContain('pi\npe');
     });
+
+    it('a temp-copy failure escapes the names in its reason', async () => {
+      const saved = process.env.TMPDIR;
+      process.env.TMPDIR = join(dir, 'no-such‮tmp\n');
+      try {
+        const r = await runReal(['--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+          env: ENV,
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('TEMP_COPY_FAILED');
+        expect(r.stderr).toContain('no-such\\u{202e}tmp');
+        expect(r.stderr).not.toContain('‮');
+        expect(r.stderr.trimEnd().split('\n')).toHaveLength(1);
+      } finally {
+        if (saved === undefined) Reflect.deleteProperty(process.env, 'TMPDIR');
+        else process.env.TMPDIR = saved;
+      }
+    });
+
+    // As root the directory mode does not stop the removal, so the case cannot be set up.
+    it.skipIf(process.getuid?.() === 0)(
+      'a copy that cannot be removed is reported on stderr and keeps the real outcome',
+      async () => {
+        await withPrivateTmp(async (tmp) => {
+          try {
+            const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
+              env: ENV,
+              readLine: async () => {
+                chmodSync(tmp, 0o500); // the private directory can no longer be removed
+                return 'y';
+              },
+              fetch: () => json(created, 201),
+            });
+            expect(r.code).toBe(0);
+            expect(r.fetches).toHaveLength(1);
+            expect(r.stderr).toContain('could not remove the private copy at');
+            expect(r.stderr).toContain('remove it by hand');
+            expect(r.stderr).not.toContain('UNEXPECTED_ERROR');
+          } finally {
+            chmodSync(tmp, 0o700);
+          }
+        });
+      },
+    );
 
     it('a FIFO with an allowed name is refused without hanging', async () => {
       const fifo = join(dir, 'pipe.pdf');

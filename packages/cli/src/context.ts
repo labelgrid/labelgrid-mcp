@@ -10,6 +10,7 @@
  *   3. the --token flag (for CI)
  */
 
+import { constants as osConstants } from 'node:os';
 import { LabelGridClient, parseTimeoutMs } from '@labelgrid/core';
 import type { TokenStore } from './credentials.js';
 import { defaultTokenStore } from './credentials.js';
@@ -107,6 +108,35 @@ function defaultReadLine(): Promise<string> {
   });
 }
 
+/**
+ * Ends the process for a signal whose cleanup is done. On POSIX the signal is
+ * re-sent, which ends the process inside the call with the signal's own
+ * status. Windows supports re-sending only some signals (not SIGHUP), and a
+ * `kill` that throws or returns would otherwise leave the command running, so
+ * those cases exit with the conventional `128 + signal number`.
+ */
+export function defaultResendSignal(
+  signal: NodeJS.Signals,
+  sys: {
+    platform: NodeJS.Platform;
+    kill: (pid: number, signal: NodeJS.Signals) => boolean;
+    exit: (code: number) => void;
+  } = {
+    platform: process.platform,
+    kill: (pid, s) => process.kill(pid, s),
+    exit: (code) => process.exit(code),
+  },
+): void {
+  if (sys.platform !== 'win32') {
+    try {
+      sys.kill(process.pid, signal);
+    } catch {
+      // fall through to the exit below
+    }
+  }
+  sys.exit(128 + (osConstants.signals[signal] ?? 1));
+}
+
 /** Fills every optional dependency with its real default. */
 export function resolveDeps(deps: CliDeps): Resolved {
   const env = deps.env ?? process.env;
@@ -130,11 +160,7 @@ export function resolveDeps(deps: CliDeps): Resolved {
     readLine: deps.readLine ?? defaultReadLine,
     stdinIsTTY: deps.stdinIsTTY ?? process.stdin.isTTY === true,
     readSecret: deps.readSecret ?? defaultReadSecret,
-    resendSignal:
-      deps.resendSignal ??
-      ((signal: NodeJS.Signals): void => {
-        process.kill(process.pid, signal);
-      }),
+    resendSignal: deps.resendSignal ?? ((signal: NodeJS.Signals) => defaultResendSignal(signal)),
   };
 }
 

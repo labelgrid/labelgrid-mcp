@@ -207,7 +207,9 @@ function reasonOf(err: unknown): string {
 function tempCopyFailed(reason: string): ApiError {
   return {
     code: 'TEMP_COPY_FAILED',
-    message: `Could not make a private copy in ${tmpdir()}: ${reason}`,
+    // The directory and Node's reason (which names the path) are escaped like
+    // every other filename shown to a person.
+    message: `Could not make a private copy in ${displayName(tmpdir())}: ${displayName(reason)}`,
     status: 0,
   };
 }
@@ -263,7 +265,7 @@ const CLEANUP_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 function unreadable(path: string, reason: string): ApiError {
   return {
     code: 'FILE_NOT_FOUND',
-    message: `Could not read file at ${path}: ${reason}`,
+    message: `Could not read file at ${displayName(path)}: ${displayName(reason)}`,
     status: 0,
   };
 }
