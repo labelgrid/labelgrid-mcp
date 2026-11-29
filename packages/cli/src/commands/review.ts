@@ -8,8 +8,10 @@
  *                                    requests an upload can answer
  *   upload-document --release <id> --file <path> --type <type>
  *                  [--issue <id>] [--tracks <ids>] [--idempotency-key <key>]
- *                                  — upload a review document (confirmed); the
- *                                    idempotency key is printed before the send
+ *                                  — upload a review document (confirmed); a
+ *                                    private copy taken before the prompt is
+ *                                    what is sent, and the idempotency key is
+ *                                    printed before the send
  *   download-document --release <id> --document <id> [--out <path>] [--force]
  *                                  — the temporary link, or the file saved to
  *                                    --out without printing the link
@@ -17,9 +19,19 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { type BigIntStats, existsSync, statSync } from 'node:fs';
-import { basename } from 'node:path';
-import { assertAllowedExtension } from '@labelgrid/core';
+import {
+  type BigIntStats,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  constants as fsConstants,
+  mkdtempSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { type ApiError, assertAllowedExtension } from '@labelgrid/core';
 import type { Command } from 'commander';
 import { confirmOrAbort } from '../confirm.js';
 import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
@@ -27,8 +39,8 @@ import { buildContext } from '../context.js';
 import { fileExistsError, validateOutPath } from '../downloads.js';
 import type { Output } from '../output.js';
 import { printData, renderTable, scrubSecrets } from '../output.js';
-import { failWith, runApi } from '../run.js';
-import { saveSignedDownload } from './download.js';
+import { DECIMAL_ID, failWith, requireId, runApi } from '../run.js';
+import { downloadUrlInvalid, saveSignedDownload, usableDownloadUrl } from './download.js';
 
 /** The document types the API accepts for a review document. */
 const REVIEW_DOCUMENT_TYPES = [
@@ -41,15 +53,15 @@ const REVIEW_DOCUMENT_TYPES = [
 const REVIEW_DOCUMENT_EXTS = ['.pdf', '.jpg', '.jpeg', '.png'];
 const REVIEW_DOCUMENT_MAX_BYTES = 20 * 1024 * 1024;
 const MAX_TRACK_IDS = 200;
-const DECIMAL_ID = /^[1-9][0-9]*$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
-/** A positive decimal id, or a usage error. */
-function requireId(cmd: Command, flag: string, value: string): string {
-  if (!DECIMAL_ID.test(value)) {
-    cmd.error(`${flag} must be a positive whole number (received "${value}").`);
-  }
-  return value;
+/**
+ * A filename as shown to a person: every control character (C0, DEL, C1)
+ * becomes a visible `\xNN` escape, so a name cannot add lines or move the
+ * cursor in a table or a prompt. The name sent to the API is never changed.
+ */
+function displayName(name: string): string {
+  return name.replace(/\p{Cc}/gu, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
 
 /**
@@ -111,7 +123,10 @@ function renderReviewDocuments(out: Output, payload: unknown): void {
     id: d.id,
     type: d.type,
     review_issue_id: d.review_issue_id,
-    file: d.original_filename,
+    file:
+      typeof d.original_filename === 'string'
+        ? displayName(d.original_filename)
+        : d.original_filename,
     size_bytes: d.size_bytes,
     scope: d.whole_release === true ? 'whole release' : (idList(d.tracks) ?? []).join(', '),
     uploaded_at: d.uploaded_at,
@@ -132,13 +147,20 @@ function renderReviewDocuments(out: Output, payload: unknown): void {
       const max = typeof upload.max_documents === 'number' ? ` of ${upload.max_documents}` : '';
       lines.push(`  documents this round: ${upload.documents_this_round}${max}`);
     }
+    if (typeof upload.max_file_bytes === 'number') {
+      lines.push(`  max file size: ${upload.max_file_bytes} bytes`);
+    }
     const issues = Array.isArray(upload.answerable_issues)
       ? upload.answerable_issues.filter(isRecord)
       : [];
     if (issues.length === 0) {
       lines.push('  answerable requests: none');
     } else {
-      lines.push('  answerable requests:');
+      lines.push(
+        upload.can_upload === false
+          ? '  answerable requests (an upload with --issue <id> is accepted now, even though can_upload is false):'
+          : '  answerable requests:',
+      );
       for (const issue of issues) {
         const label =
           typeof issue.code === 'string'
@@ -158,20 +180,20 @@ function renderReviewDocuments(out: Output, payload: unknown): void {
   out.stdout.write(`${scrubSecrets(lines.join('\n'), out.secrets)}\n`);
 }
 
-/** True when the file at the path is no longer the one that was checked. */
-function fileChanged(before: BigIntStats, path: string): boolean {
-  let after: BigIntStats;
-  try {
-    after = statSync(path, { bigint: true });
-  } catch {
-    return true;
-  }
-  return (
-    after.dev !== before.dev ||
-    after.ino !== before.ino ||
-    after.size !== before.size ||
-    after.mtimeNs !== before.mtimeNs
-  );
+function fileTooLarge(size: bigint): ApiError {
+  return {
+    code: 'FILE_TOO_LARGE',
+    message: `The file is ${size} bytes; a review document can be at most 20 MiB (${REVIEW_DOCUMENT_MAX_BYTES} bytes).`,
+    status: 0,
+  };
+}
+
+function unreadable(path: string, reason: string): ApiError {
+  return {
+    code: 'FILE_NOT_FOUND',
+    message: `Could not read file at ${path}: ${reason}`,
+    status: 0,
+  };
 }
 
 type UploadOpts = {
@@ -183,6 +205,14 @@ type UploadOpts = {
   idempotencyKey?: string;
 };
 
+/**
+ * Uploads a private copy of the file, so the bytes sent are the bytes the user
+ * confirmed: the copy is taken before the prompt into a fresh 0700 directory
+ * under its original basename (the multipart filename), the size and identity
+ * come from the copy, and core is told to send only that file. A change to the
+ * user's file while the prompt is open changes nothing. The directory is
+ * removed on every outcome.
+ */
 async function uploadReviewDocument(
   ctx: CommandContext,
   release: string,
@@ -193,62 +223,66 @@ async function uploadReviewDocument(
 ): Promise<void> {
   const ext = assertAllowedExtension(opts.file, REVIEW_DOCUMENT_EXTS);
   if ('error' in ext) failWith(ctx, ext.error);
-  let before: BigIntStats;
+  // Early refusals on the user's file, before anything is copied: a FIFO would
+  // block the copy, and a file already over the limit need not be copied.
+  let original: BigIntStats;
   try {
-    before = statSync(ext.realPath, { bigint: true });
+    original = statSync(ext.realPath, { bigint: true });
   } catch (err) {
-    failWith(ctx, {
-      code: 'FILE_NOT_FOUND',
-      message: `Could not read file at ${ext.realPath}: ${err instanceof Error ? err.message : 'unknown error'}`,
-      status: 0,
-    });
+    failWith(ctx, unreadable(ext.realPath, err instanceof Error ? err.message : 'unknown error'));
   }
-  if (before.size > BigInt(REVIEW_DOCUMENT_MAX_BYTES)) {
-    failWith(ctx, {
-      code: 'FILE_TOO_LARGE',
-      message: `The file is ${before.size} bytes; a review document can be at most 20 MiB (${REVIEW_DOCUMENT_MAX_BYTES} bytes).`,
-      status: 0,
-    });
-  }
+  if (!original.isFile()) failWith(ctx, unreadable(ext.realPath, 'not a regular file.'));
+  if (original.size > BigInt(REVIEW_DOCUMENT_MAX_BYTES)) failWith(ctx, fileTooLarge(original.size));
   const name = basename(ext.realPath);
-  await confirmOrAbort(
-    ctx.out,
-    `upload ${name} (${formatSize(before.size)}) as a ${opts.type} review document to release ${release}, ` +
-      `${issue !== undefined ? `answering review issue ${issue}` : 'as a general upload'}, ` +
-      `${tracks !== undefined ? `for tracks ${tracks.join(', ')}` : 'for the whole release'}`,
-    ctx.yes,
-    ctx.readLine,
-  );
-  if (fileChanged(before, ext.realPath)) {
-    failWith(ctx, {
-      code: 'FILE_CHANGED',
-      message: `${name} changed after it was checked, so nothing was sent. Run the command again.`,
-      status: 0,
-    });
+  const privateDir = mkdtempSync(join(tmpdir(), 'labelgrid-review-upload-'));
+  try {
+    chmodSync(privateDir, 0o700);
+    const copy = join(privateDir, name);
+    let snapshot: BigIntStats;
+    try {
+      copyFileSync(ext.realPath, copy, fsConstants.COPYFILE_EXCL);
+      chmodSync(copy, 0o600);
+      snapshot = statSync(copy, { bigint: true });
+    } catch (err) {
+      failWith(ctx, unreadable(ext.realPath, err instanceof Error ? err.message : 'unknown error'));
+    }
+    if (snapshot.size > BigInt(REVIEW_DOCUMENT_MAX_BYTES)) {
+      failWith(ctx, fileTooLarge(snapshot.size));
+    }
+    await confirmOrAbort(
+      ctx.out,
+      `upload ${displayName(name)} (${formatSize(snapshot.size)}) as a ${opts.type} review document to release ${release}, ` +
+        `${issue !== undefined ? `answering review issue ${issue}` : 'as a general upload'}, ` +
+        `${tracks !== undefined ? `for tracks ${tracks.join(', ')}` : 'for the whole release'}`,
+      ctx.yes,
+      ctx.readLine,
+    );
+    ctx.out.stderr.write(
+      scrubSecrets(
+        `idempotency key: ${key}. If this upload's outcome is unclear, retry right away with the same --idempotency-key, the same token, file and arguments. If the retry window may have passed, check \`labelgrid review documents\` first. A 409 \`idempotency_key_processing\` means the first attempt is still running: wait and retry with the same key, or check \`labelgrid review documents\`. A new upload, such as one answering a later send-back, needs a new key.\n`,
+        ctx.out.secrets,
+      ),
+    );
+    const extras: Record<string, string | string[]> = { type: opts.type };
+    if (issue !== undefined) extras.review_issue_id = issue;
+    if (tracks !== undefined) extras.track_ids = tracks;
+    await runApi(
+      ctx,
+      ctx.client.postMultipart(
+        `/releases/${encodeURIComponent(release)}/review-documents`,
+        copy,
+        'file',
+        extras,
+        {
+          idempotencyKey: key,
+          maxBytes: REVIEW_DOCUMENT_MAX_BYTES,
+          expectIdentity: { dev: snapshot.dev, ino: snapshot.ino },
+        },
+      ),
+    );
+  } finally {
+    rmSync(privateDir, { recursive: true, force: true });
   }
-  ctx.out.stderr.write(
-    scrubSecrets(
-      `idempotency key: ${key}. If this upload's outcome is unclear, retry right away with the same --idempotency-key, the same token, file and arguments. If the retry window may have passed, check \`labelgrid review documents\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
-      ctx.out.secrets,
-    ),
-  );
-  const extras: Record<string, string | string[]> = { type: opts.type };
-  if (issue !== undefined) extras.review_issue_id = issue;
-  if (tracks !== undefined) extras.track_ids = tracks;
-  await runApi(
-    ctx,
-    ctx.client.postMultipart(
-      `/releases/${encodeURIComponent(release)}/review-documents`,
-      ext.realPath,
-      'file',
-      extras,
-      {
-        idempotencyKey: key,
-        maxBytes: REVIEW_DOCUMENT_MAX_BYTES,
-        expectIdentity: { dev: before.dev, ino: before.ino },
-      },
-    ),
-  );
 }
 
 async function downloadReviewDocument(
@@ -260,6 +294,8 @@ async function downloadReviewDocument(
   if (out === undefined) {
     const minted = await ctx.client.get(path);
     if ('error' in minted) failWith(ctx, minted.error);
+    // A 204 or a body without an http(s) link is an error, never `null`.
+    if (usableDownloadUrl(minted.data) === undefined) failWith(ctx, downloadUrlInvalid());
     printData({ ...ctx.out, json: true }, minted.data);
     return;
   }
@@ -269,16 +305,10 @@ async function downloadReviewDocument(
   // Refuse before asking for the link; the final move stays exclusive too.
   if (!force && existsSync(outPath)) failWith(ctx, fileExistsError(outPath));
   // Read the link without printing it: the signed URL is a credential.
-  const minted = await ctx.client.get<{ download_url?: unknown }>(path);
+  const minted = await ctx.client.get(path);
   if ('error' in minted) failWith(ctx, minted.error);
-  const url = minted.data?.download_url;
-  if (typeof url !== 'string') {
-    failWith(ctx, {
-      code: 'DOWNLOAD_URL_INVALID',
-      message: 'The download response did not contain a usable download_url.',
-      status: 0,
-    });
-  }
+  const url = usableDownloadUrl(minted.data);
+  if (url === undefined) failWith(ctx, downloadUrlInvalid());
   await saveSignedDownload(ctx, url, outPath, force);
 }
 
@@ -292,8 +322,9 @@ export function registerReview(program: Command, resolved: Resolved): void {
     .description('List the review issues raised against a release')
     .requiredOption('--release <id>', 'the release id')
     .action(async (opts: { release: string }, cmd: Command) => {
+      const release = requireId(cmd, '--release', opts.release);
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
-      await runApi(ctx, ctx.client.get('/review-issues', { release_id: opts.release }));
+      await runApi(ctx, ctx.client.get('/review-issues', { release_id: release }));
     });
 
   review
@@ -302,8 +333,8 @@ export function registerReview(program: Command, resolved: Resolved): void {
     .requiredOption('--release <id>', 'the release id')
     .option('--refresh', 're-run the QC checks before reading the report')
     .action(async (opts: { release: string; refresh?: boolean }, cmd: Command) => {
+      const release = encodeURIComponent(requireId(cmd, '--release', opts.release));
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
-      const release = encodeURIComponent(opts.release);
       if (opts.refresh === true) {
         const refreshed = await ctx.client.post(`/releases/${release}/quality-report/refresh`);
         if ('error' in refreshed) failWith(ctx, refreshed.error);
@@ -317,10 +348,11 @@ export function registerReview(program: Command, resolved: Resolved): void {
     .requiredOption('--issue <id>', 'the review issue id (from review issues)')
     .requiredOption('--text <note>', 'the note text')
     .action(async (opts: { issue: string; text: string }, cmd: Command) => {
+      const issue = requireId(cmd, '--issue', opts.issue);
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
       await runApi(
         ctx,
-        ctx.client.post(`/review-issues/${encodeURIComponent(opts.issue)}/notes`, {
+        ctx.client.post(`/review-issues/${encodeURIComponent(issue)}/notes`, {
           note: opts.text,
         }),
       );
@@ -339,6 +371,14 @@ export function registerReview(program: Command, resolved: Resolved): void {
         `/releases/${encodeURIComponent(release)}/review-documents`,
       );
       if ('error' in result) failWith(ctx, result.error);
+      // A 204 or a body without a document list is not an empty inventory.
+      if (!isRecord(result.data) || !Array.isArray(result.data.data)) {
+        failWith(ctx, {
+          code: 'INVALID_RESPONSE',
+          message: 'The review documents response did not contain a document list.',
+          status: 0,
+        });
+      }
       if (ctx.out.json) {
         printData(ctx.out, result.data);
         return;

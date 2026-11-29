@@ -1,18 +1,19 @@
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   truncateSync,
-  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildProgram } from '../../src/program.js';
-import { TEST_TOKEN, runReal } from '../helpers.js';
+import { TEST_TOKEN, makeStubClient, run, runReal } from '../helpers.js';
 
 const API = 'https://api.example.test/api/public';
 const ENV = { LABELGRID_API_TOKEN: TEST_TOKEN, LABELGRID_API_URL: API };
@@ -38,6 +39,32 @@ function json(body: unknown, status = 200): Response {
 
 function header(init: RequestInit, name: string): string | null {
   return new Headers(init.headers as HeadersInit | undefined).get(name);
+}
+
+/**
+ * Points os.tmpdir() at a fresh directory for the duration of `fn`, so a test
+ * can see the private copy an upload makes and prove it is removed.
+ */
+async function withPrivateTmp(fn: (tmp: string) => Promise<void>): Promise<void> {
+  const tmp = mkdtempSync(join(dir, 'tmproot-'));
+  const saved = process.env.TMPDIR;
+  process.env.TMPDIR = tmp;
+  try {
+    await fn(tmp);
+  } finally {
+    // Assigning undefined would store the string "undefined".
+    if (saved === undefined) Reflect.deleteProperty(process.env, 'TMPDIR');
+    else process.env.TMPDIR = saved;
+  }
+}
+
+/** Polls until `check` holds or about two seconds pass; returns whether it held. */
+async function waitFor(check: () => boolean): Promise<boolean> {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return check();
 }
 
 const created = {
@@ -94,8 +121,114 @@ describe('review documents', () => {
     expect(JSON.parse(r.stdout)).toEqual(withExtra);
   });
 
+  it('renders each document row in human mode', async () => {
+    const rows = {
+      ...payload,
+      data: [
+        {
+          id: 31,
+          type: 'rights_proof',
+          review_issue_id: '901',
+          original_filename: 'proof.pdf',
+          size_bytes: 52_431,
+          whole_release: false,
+          tracks: [{ id: 7, title: 'A', mix_version: '' }],
+          uploaded_at: '2026-11-29T10:00:00+00:00',
+        },
+        {
+          id: 32,
+          type: 'split_sheet',
+          review_issue_id: null,
+          original_filename: 'splits.png',
+          size_bytes: 1200,
+          whole_release: true,
+          tracks: [],
+          uploaded_at: '2026-11-29T11:00:00+00:00',
+        },
+      ],
+    };
+    const r = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json(rows),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).not.toContain('(no rows)');
+    expect(r.stdout).toMatch(/31\s+rights_proof\s+901\s+proof\.pdf\s+52431\s+7\s+2026-11-29T10/);
+    expect(r.stdout).toMatch(
+      /32\s+split_sheet\s+splits\.png\s+1200\s+whole release\s+2026-11-29T11/,
+    );
+  });
+
+  it('escapes control characters in a filename shown in the table', async () => {
+    const evil = {
+      ...payload,
+      data: [
+        {
+          id: 33,
+          type: 'rights_proof',
+          original_filename: 'a\nfake row\u001b[2J\u009b.pdf',
+          size_bytes: 10,
+          whole_release: true,
+        },
+      ],
+    };
+    const r = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json(evil),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('a\\x0afake row\\x1b[2J\\x9b.pdf');
+    expect(r.stdout).not.toContain('\u001b');
+    expect(r.stdout).not.toContain('\u009b');
+    expect(r.stdout).not.toContain('a\nfake row');
+  });
+
+  it('prints max_file_bytes when the response gives it', async () => {
+    const r = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json({ ...payload, upload: { ...payload.upload, max_file_bytes: 8388608 } }),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('max file size: 8388608 bytes');
+  });
+
+  it('says an --issue upload is accepted when can_upload is false but requests are answerable', async () => {
+    const r = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json(payload),
+    });
+    expect(r.stdout).toContain(
+      'answerable requests (an upload with --issue <id> is accepted now, even though can_upload is false):',
+    );
+    const open = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json({ ...payload, upload: { ...payload.upload, can_upload: true } }),
+    });
+    expect(open.stdout).toContain('  answerable requests:\n');
+  });
+
+  it('a 204 or a body without a data array is an error, in both modes', async () => {
+    const bodies: Array<() => Response> = [
+      () => new Response(null, { status: 204 }),
+      () => json({ upload: payload.upload }),
+      () => json({ data: 'not a list', upload: payload.upload }),
+    ];
+    for (const body of bodies) {
+      for (const flags of [[], ['--json']]) {
+        const r = await runReal([...flags, 'review', 'documents', '--release', '55'], {
+          env: ENV,
+          fetch: body,
+        });
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('INVALID_RESPONSE');
+        expect(r.stdout).not.toContain('(no rows)');
+        expect(r.stdout).not.toContain('answerable requests: none');
+      }
+    }
+  });
+
   it('an invalid --release is a usage error and makes no fetch', async () => {
-    for (const bad of ['abc', '0', '012', '-3', '5.5', '']) {
+    for (const bad of ['abc', '0', '012', '-3', '5.5', '', '..']) {
       const r = await runReal(['review', 'documents', '--release', bad], {
         env: ENV,
         fetch: () => json(payload),
@@ -148,6 +281,184 @@ describe('review upload-document', () => {
     expect(form.get('type')).toBe('rights_proof');
     expect(form.get('review_issue_id')).toBe('901');
     expect(form.getAll('track_ids[]')).toEqual(['3', '7', '12']);
+  });
+
+  it('two runs without --idempotency-key send different keys', async () => {
+    const argv = ['--yes', ...base, pdfPath, '--type', 'rights_proof'];
+    const first = await runReal(argv, { env: ENV, fetch: () => json(created, 201) });
+    const second = await runReal(argv, { env: ENV, fetch: () => json(created, 201) });
+    const a = header(first.fetches[0].init, 'Idempotency-Key');
+    const b = header(second.fetches[0].init, 'Idempotency-Key');
+    expect(a).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    expect(b).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    expect(a).not.toBe(b);
+  });
+
+  it('the stderr guidance explains a 409 idempotency_key_processing', async () => {
+    const r = await runReal(['--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+      env: ENV,
+      fetch: () => json(created, 201),
+    });
+    expect(r.stderr).toContain(
+      'A 409 `idempotency_key_processing` means the first attempt is still running: wait and retry with the same key, or check `labelgrid review documents`.',
+    );
+  });
+
+  it('passes the key, the 20 MiB limit and the identity of the file it sends to core', async () => {
+    const stub = makeStubClient({ result: created });
+    const record = stub.client.postMultipart.bind(stub.client);
+    let atCall: { dev: bigint; ino: bigint; bytes: string } | undefined;
+    stub.client.postMultipart = (async (
+      path: string,
+      filePath: string,
+      field: string,
+      extra?: Record<string, string | string[]>,
+      opts?: Parameters<typeof record>[4],
+    ) => {
+      const s = statSync(filePath, { bigint: true });
+      atCall = { dev: s.dev, ino: s.ino, bytes: readFileSync(filePath, 'utf8') };
+      return record(path, filePath, field, extra, opts);
+    }) as typeof stub.client.postMultipart;
+    const r = await run(['--yes', ...base, pdfPath, '--type', 'rights_proof'], { stub });
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    const [path, sentPath, field, , opts] = r.calls[0].args as [
+      string,
+      string,
+      string,
+      unknown,
+      Record<string, unknown>,
+    ];
+    expect(path).toBe('/releases/55/review-documents');
+    expect(field).toBe('file');
+    // A private copy under the original basename, not the user's file.
+    expect(sentPath).not.toBe(pdfPath);
+    expect(basename(sentPath)).toBe('proof.pdf');
+    expect(atCall?.bytes).toBe('%PDF-1.4 proof bytes');
+    const key = /idempotency key: ([A-Za-z0-9_-]+)/.exec(r.stderr)?.[1];
+    expect(opts).toEqual({
+      idempotencyKey: key,
+      maxBytes: 20971520,
+      expectIdentity: { dev: atCall?.dev, ino: atCall?.ino },
+    });
+    expect(typeof (opts.expectIdentity as { dev: unknown }).dev).toBe('bigint');
+    expect(existsSync(dirname(sentPath))).toBe(false);
+  });
+
+  it('escapes control characters in the prompt and sends the filename unchanged', async () => {
+    const name = 'evil\nAbout to upload safe.pdf\u001b[2J\u009b.pdf';
+    const p = join(dir, name);
+    writeFileSync(p, '%PDF evil');
+    const r = await runReal([...base, p, '--type', 'rights_proof'], {
+      env: ENV,
+      answer: 'y',
+      fetch: () => json(created, 201),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('evil\\x0aAbout to upload safe.pdf\\x1b[2J\\x9b.pdf');
+    expect(r.stderr).not.toContain('\u001b');
+    expect(r.stderr).not.toContain('\u009b');
+    expect(r.stderr).not.toContain('evil\nAbout');
+    const file = (r.fetches[0].init.body as FormData).get('file') as File;
+    expect(file.name).toBe(name);
+  });
+
+  it('a file of exactly 20 MiB is sent', async () => {
+    const edge = join(dir, 'edge.pdf');
+    writeFileSync(edge, '');
+    truncateSync(edge, 20 * 1024 * 1024);
+    const r = await runReal(['--yes', ...base, edge, '--type', 'rights_proof'], {
+      env: ENV,
+      fetch: () => json(created, 201),
+    });
+    expect(r.code).toBe(0);
+    expect(r.fetches).toHaveLength(1);
+    const file = (r.fetches[0].init.body as FormData).get('file') as File;
+    expect(file.size).toBe(20 * 1024 * 1024);
+  });
+
+  describe('the bytes sent are the bytes confirmed', () => {
+    it('an in-place rewrite while the prompt is open still sends the original bytes', async () => {
+      const p = join(dir, 'rewritten.pdf');
+      writeFileSync(p, '%PDF original');
+      await withPrivateTmp(async (tmp) => {
+        let during: string[] = [];
+        let dirMode = 0;
+        let fileMode = 0;
+        const r = await runReal([...base, p, '--type', 'rights_proof'], {
+          env: ENV,
+          readLine: async () => {
+            during = readdirSync(tmp);
+            if (during.length === 1) {
+              dirMode = statSync(join(tmp, during[0])).mode & 0o777;
+              fileMode = statSync(join(tmp, during[0], 'rewritten.pdf')).mode & 0o777;
+            }
+            writeFileSync(p, '%PDF rewritten with other content');
+            return 'y';
+          },
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(0);
+        expect(r.fetches).toHaveLength(1);
+        const file = (r.fetches[0].init.body as FormData).get('file') as File;
+        expect(file.name).toBe('rewritten.pdf');
+        expect(Buffer.from(await file.arrayBuffer()).toString()).toBe('%PDF original');
+        expect(during).toHaveLength(1);
+        expect(dirMode).toBe(0o700);
+        expect(fileMode).toBe(0o600);
+        expect(readdirSync(tmp)).toEqual([]);
+      });
+    });
+
+    it('a file replaced while the prompt is open still sends the original bytes', async () => {
+      const p = join(dir, 'replaced.pdf');
+      const other = join(dir, 'replacement.pdf');
+      writeFileSync(p, '%PDF one');
+      await withPrivateTmp(async (tmp) => {
+        const r = await runReal([...base, p, '--type', 'rights_proof'], {
+          env: ENV,
+          readLine: async () => {
+            writeFileSync(other, '%PDF two');
+            renameSync(other, p);
+            return 'y';
+          },
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(0);
+        const file = (r.fetches[0].init.body as FormData).get('file') as File;
+        expect(Buffer.from(await file.arrayBuffer()).toString()).toBe('%PDF one');
+        expect(readdirSync(tmp)).toEqual([]);
+      });
+    });
+
+    it('a decline removes the private copy and sends nothing', async () => {
+      await withPrivateTmp(async (tmp) => {
+        let during: string[] = [];
+        const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
+          env: ENV,
+          readLine: async () => {
+            during = readdirSync(tmp);
+            return 'n';
+          },
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(1);
+        expect(r.fetches).toHaveLength(0);
+        expect(during).toHaveLength(1);
+        expect(readdirSync(tmp)).toEqual([]);
+      });
+    });
+
+    it('an API error removes the private copy', async () => {
+      await withPrivateTmp(async (tmp) => {
+        const r = await runReal(['--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+          env: ENV,
+          fetch: () => json({ message: 'down' }, 500),
+        });
+        expect(r.code).toBe(1);
+        expect(readdirSync(tmp)).toEqual([]);
+      });
+    });
   });
 
   it('--idempotency-key given: the header uses it', async () => {
@@ -315,43 +626,6 @@ describe('review upload-document', () => {
       expect(r.stderr).toContain('FILE_TOO_LARGE');
       expect(prompted).toBe(false);
     });
-
-    it('a file rewritten in place while the prompt is open', async () => {
-      const p = join(dir, 'rewritten.pdf');
-      writeFileSync(p, '%PDF original');
-      const r = await refused([...base, p, '--type', 'rights_proof'], async () => {
-        writeFileSync(p, '%PDF rewritten with other content');
-        return 'y';
-      });
-      expect(r.code).toBe(1);
-      expect(r.stderr).toContain('FILE_CHANGED');
-    });
-
-    it('a same-size rewrite while the prompt is open (mtime moves)', async () => {
-      const p = join(dir, 'same-size.pdf');
-      writeFileSync(p, '%PDF aaaa');
-      const r = await refused([...base, p, '--type', 'rights_proof'], async () => {
-        writeFileSync(p, '%PDF bbbb');
-        const later = new Date(Date.now() + 60_000);
-        utimesSync(p, later, later);
-        return 'y';
-      });
-      expect(r.code).toBe(1);
-      expect(r.stderr).toContain('FILE_CHANGED');
-    });
-
-    it('a file replaced while the prompt is open', async () => {
-      const p = join(dir, 'replaced.pdf');
-      const other = join(dir, 'replacement.pdf');
-      writeFileSync(p, '%PDF one');
-      const r = await refused([...base, p, '--type', 'rights_proof'], async () => {
-        writeFileSync(other, '%PDF two');
-        renameSync(other, p);
-        return 'y';
-      });
-      expect(r.code).toBe(1);
-      expect(r.stderr).toContain('FILE_CHANGED');
-    });
   });
 
   it('track ids beyond Number.MAX_SAFE_INTEGER that differ by 1 both survive, in order', async () => {
@@ -379,7 +653,8 @@ describe('review upload-document', () => {
         json(
           {
             message: 'This request does not accept that document type.',
-            code: 'DOCUMENT_TYPE_NOT_ACCEPTED',
+            error_code: 'DOCUMENT_TYPE_NOT_ACCEPTED',
+            errors: { type: ['This request does not accept that document type.'] },
           },
           422,
         ),
@@ -427,6 +702,7 @@ describe('review download-document', () => {
     expect(r.fetches.map((f) => f.url)).toEqual([mintPath, SIGNED_URL]);
     expect(header(r.fetches[0].init, 'Authorization')).toBe(`Bearer ${TEST_TOKEN}`);
     expect(header(storageCalls(r)[0].init, 'Authorization')).toBeNull();
+    expect(storageCalls(r)[0].init.redirect).toBe('manual');
     expect(readFileSync(out, 'utf8')).toBe('%PDF stored bytes');
     expect(r.stdout).toContain('proof.pdf');
     expect(r.stdout).toContain(String('%PDF stored bytes'.length));
@@ -445,22 +721,41 @@ describe('review download-document', () => {
     expect(readdirSync(d)).toEqual([]);
   });
 
-  const broken: Array<[string, () => Response]> = [
+  /** True once a `.partial-*` temp in `d` holds at least `n` bytes. */
+  function partialHolds(d: string, n: number): boolean {
+    return readdirSync(d).some((f) => f.includes('.partial-') && statSync(join(d, f)).size >= n);
+  }
+
+  /**
+   * A 200 whose body fails only after its first bytes reached the temp file,
+   * so the test sees a partial write being cleaned up.
+   */
+  function failsAfterBytes(d: string, seen: { bytes: boolean }, message: string): Response {
+    let pulls = 0;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+            return;
+          }
+          seen.bytes = await waitFor(() => partialHolds(d, 3));
+          controller.error(new Error(message));
+        },
+      }),
+      { status: 200 },
+    );
+  }
+
+  const broken: Array<[string, (d: string) => Response]> = [
     ['204', () => new Response(null, { status: 204 })],
     ['an unsolicited 206', () => new Response('partial', { status: 206 })],
     ['an empty 200', () => new Response('', { status: 200 })],
     [
-      'a mid-stream failure',
+      'a 302 to a sign-in page',
       () =>
-        new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              controller.enqueue(new Uint8Array([1, 2, 3]));
-              controller.error(new Error('connection reset mid-stream'));
-            },
-          }),
-          { status: 200 },
-        ),
+        new Response(null, { status: 302, headers: { Location: 'https://login.example.test/' } }),
     ],
   ];
 
@@ -481,12 +776,141 @@ describe('review download-document', () => {
           out,
           '--force',
         ],
-        { env: ENV, fetch: server(storage) },
+        { env: ENV, fetch: server(() => storage(d)) },
       );
       expect(r.code).toBe(1);
       expect(readFileSync(out, 'utf8')).toBe('original-good-bytes');
       expect(readdirSync(d)).toEqual(['keep.pdf']);
       noSignature(r);
+    });
+  }
+
+  it('a 302 from storage is DOWNLOAD_FAILED', async () => {
+    const d = mkdtempSync(join(dir, 'dl-302-'));
+    const r = await runReal(
+      [
+        'review',
+        'download-document',
+        '--release',
+        '55',
+        '--document',
+        '31',
+        '--out',
+        join(d, 'x.pdf'),
+      ],
+      {
+        env: ENV,
+        fetch: server(
+          () =>
+            new Response('<html>sign in</html>', {
+              status: 302,
+              headers: { Location: 'https://login.example.test/' },
+            }),
+        ),
+      },
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('DOWNLOAD_FAILED');
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it('a failure after bytes reached the temp file: --force keeps the original, DOWNLOAD_FAILED with fixed text', async () => {
+    const d = mkdtempSync(join(dir, 'dl-midstream-'));
+    const out = join(d, 'keep.pdf');
+    writeFileSync(out, 'original-good-bytes');
+    const seen = { bytes: false };
+    const r = await runReal(
+      [
+        'review',
+        'download-document',
+        '--release',
+        '55',
+        '--document',
+        '31',
+        '--out',
+        out,
+        '--force',
+      ],
+      {
+        env: ENV,
+        fetch: server(() => failsAfterBytes(d, seen, `terminated while reading ${SIGNED_URL}`)),
+      },
+    );
+    expect(seen.bytes).toBe(true);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(
+      'DOWNLOAD_FAILED: The transfer from storage stopped before the file was complete.',
+    );
+    expect(r.stderr).not.toContain('terminated');
+    expect(r.stderr).not.toContain('WRITE_FAILED');
+    expect(readFileSync(out, 'utf8')).toBe('original-good-bytes');
+    expect(readdirSync(d)).toEqual(['keep.pdf']);
+    noSignature(r);
+  });
+
+  const thrown: Array<[string, string, () => Error]> = [
+    [
+      'a network error naming the URL',
+      'NETWORK_ERROR',
+      () => new TypeError(`fetch failed: ${SIGNED_URL}`),
+    ],
+    ['a timeout', 'TIMEOUT', () => new DOMException(`timed out: ${SIGNED_URL}`, 'TimeoutError')],
+  ];
+
+  for (const [name, code, error] of thrown) {
+    it(`a storage fetch that rejects with ${name} is ${code}, leaks no URL and leaves no file`, async () => {
+      const d = mkdtempSync(join(dir, 'dl-throw-'));
+      const r = await runReal(
+        [
+          'review',
+          'download-document',
+          '--release',
+          '55',
+          '--document',
+          '31',
+          '--out',
+          join(d, 'x.pdf'),
+        ],
+        {
+          env: ENV,
+          fetch: server(() => {
+            throw error();
+          }),
+        },
+      );
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(code);
+      noSignature(r);
+      expect(readdirSync(d)).toEqual([]);
+    });
+  }
+
+  const unusable: Array<[string, () => Response]> = [
+    ['a 204', () => new Response(null, { status: 204 })],
+    ['no download_url', () => json({ filename: 'proof.pdf' })],
+    ['a non-string download_url', () => json({ download_url: 42 })],
+    ['a non-http(s) download_url', () => json({ download_url: 'file:///etc/passwd' })],
+    ['an unparseable download_url', () => json({ download_url: 'not a url' })],
+  ];
+
+  for (const [name, mint] of unusable) {
+    it(`a mint response with ${name} is DOWNLOAD_URL_INVALID, with and without --out`, async () => {
+      const d = mkdtempSync(join(dir, 'dl-mint-'));
+      const fetch = (url: string): Response => {
+        if (url === mintPath) return mint();
+        return new Response('%PDF', { status: 200 });
+      };
+      for (const extra of [[], ['--out', join(d, 'x.pdf')]]) {
+        const r = await runReal(
+          ['review', 'download-document', '--release', '55', '--document', '31', ...extra],
+          { env: ENV, fetch },
+        );
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('DOWNLOAD_URL_INVALID');
+        expect(r.stdout).toBe('');
+        expect(r.fetches.map((f) => f.url)).toEqual([mintPath]);
+      }
+      expect(readdirSync(d)).toEqual([]);
     });
   }
 

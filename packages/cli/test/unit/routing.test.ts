@@ -335,6 +335,21 @@ describe('review', () => {
       { method: 'post', args: ['/review-issues/77/notes', { note: 'fixed the split' }, undefined] },
     ]);
   });
+
+  it('a dot-segment or non-decimal id is a usage error and makes no call', async () => {
+    for (const bad of ['..', '.', '12/..', 'abc', '0']) {
+      for (const argv of [
+        ['review', 'issues', '--release', bad],
+        ['review', 'quality-report', '--release', bad],
+        ['review', 'quality-report', '--release', bad, '--refresh'],
+        ['review', 'note', '--issue', bad, '--text', 'x'],
+      ]) {
+        const r = await run(argv);
+        expect(r.code).toBe(2);
+        expect(r.calls).toHaveLength(0);
+      }
+    }
+  });
 });
 
 describe('beatport enable', () => {

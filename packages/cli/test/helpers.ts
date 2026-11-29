@@ -53,8 +53,9 @@ export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: C
       path: string,
       filePath: string,
       fieldName: string,
-      extra?: Record<string, string>,
-    ) => record('postMultipart', [path, filePath, fieldName, extra]),
+      extra?: Record<string, string | string[]>,
+      opts?: unknown,
+    ) => record('postMultipart', [path, filePath, fieldName, extra, opts]),
     getRaw: async (path: string, query?: Record<string, unknown>) => {
       calls.push({ method: 'getRaw', args: [path, query] });
       const res = cfg.rawResponse?.(path) ?? new Response(null, { status: 200 });

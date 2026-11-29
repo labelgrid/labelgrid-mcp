@@ -26,6 +26,20 @@ export async function runApi(
   return result.data;
 }
 
+/** A positive decimal id: no sign, no leading zero, no dot segment. */
+export const DECIMAL_ID = /^[1-9][0-9]*$/;
+
+/**
+ * A positive decimal id, or a usage error. Checked before an id goes into a
+ * path, so a value such as `..` can never change the route.
+ */
+export function requireId(cmd: Command, flag: string, value: string): string {
+  if (!DECIMAL_ID.test(value)) {
+    cmd.error(`${flag} must be a positive whole number (received "${value}").`);
+  }
+  return value;
+}
+
 /** Prints a structured error and throws exit 1 (for locally-detected errors). */
 export function failWith(ctx: CommandContext, error: ApiError): never {
   printApiError(ctx.out, error);

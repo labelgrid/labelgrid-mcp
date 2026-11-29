@@ -15,9 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `labelgrid review upload-document --release <id> --file <path> --type <type>`
   uploads a PDF, JPG or PNG review document of up to 20 MiB, optionally
   answering a request (`--issue`, the review issue id) for specific tracks
-  (`--tracks`). It confirms the exact upload first, refuses to send a file that
-  changed during the prompt, and prints its idempotency key before sending so
-  an unclear outcome can be retried with `--idempotency-key`.
+  (`--tracks`). It confirms the exact upload first and sends a private copy
+  taken before the prompt, so the bytes sent are the bytes confirmed. It
+  prints its idempotency key before sending so an unclear outcome can be
+  retried with `--idempotency-key`.
 - `labelgrid review download-document --release <id> --document <id>` prints a
   temporary download link, or with `--out` saves the file without printing the
   link.
@@ -30,7 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `labelgrid download --track` treats any storage status other than 200, and
   an empty body, as an error: nothing is written and a file replaced with
-  `--force` keeps its original bytes.
+  `--force` keeps its original bytes. Storage redirects are no longer
+  followed, so a 3xx is an error too; a download link that is not an http(s)
+  URL is refused; and a transfer that stops part-way is reported as
+  `DOWNLOAD_FAILED` instead of `WRITE_FAILED`.
+- `labelgrid download --track`, `labelgrid review issues --release`,
+  `labelgrid review quality-report --release` and
+  `labelgrid review note --issue` now require a positive whole-number id, so
+  a value such as `..` is a usage error instead of a request to another
+  route.
 
 ## [0.4.0] - 2026-11-23
 

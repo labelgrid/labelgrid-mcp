@@ -144,13 +144,16 @@ function writeFailedError(path: string, err: unknown): ApiError {
  * memory. `onProgress` (when given) is called with the running byte count.
  * With `requireBytes`, a null body or a zero-byte transfer is EMPTY_DOWNLOAD:
  * the temp sibling is removed and the destination is never touched.
+ * With `sourceError`, a failure of the body stream itself (a dropped
+ * connection, a timeout) returns that error instead of WRITE_FAILED, so the
+ * stream's own message is never shown.
  */
 export async function streamDownload(
   path: string,
   body: ReadableStream<Uint8Array> | null,
   force: boolean,
   onProgress?: (bytesSoFar: number) => void,
-  opts: { requireBytes?: boolean } = {},
+  opts: { requireBytes?: boolean; sourceError?: ApiError } = {},
 ): Promise<{ bytes: number } | { error: ApiError }> {
   if (body === null) {
     if (opts.requireBytes === true) return { error: emptyDownloadError() };
@@ -180,7 +183,12 @@ export async function streamDownload(
     });
   }
   const tmpResult = await streamToTempSibling(path, source);
-  if ('error' in tmpResult) return tmpResult;
+  if ('error' in tmpResult) {
+    if (tmpResult.sourceFailed && opts.sourceError !== undefined) {
+      return { error: opts.sourceError };
+    }
+    return { error: tmpResult.error };
+  }
   if (opts.requireBytes === true) {
     let size: number;
     try {
@@ -201,12 +209,14 @@ export async function streamDownload(
 /**
  * Streams `source` into a temp sibling of `finalPath`, created exclusively
  * ('wx'). A collision with a stale temp (a dead process) is retried once with a
- * random suffix. On a mid-stream failure the partial temp is removed.
+ * random suffix. On a mid-stream failure the partial temp is removed, and
+ * `sourceFailed` says whether the source stream failed first (rather than the
+ * write).
  */
 async function streamToTempSibling(
   finalPath: string,
   source: Readable,
-): Promise<{ tmp: string } | { error: ApiError }> {
+): Promise<{ tmp: string } | { error: ApiError; sourceFailed: boolean }> {
   const candidates = [
     `${finalPath}.partial-${process.pid}`,
     `${finalPath}.partial-${process.pid}-${randomBytes(6).toString('hex')}`,
@@ -225,20 +235,29 @@ async function streamToTempSibling(
     } catch (err) {
       lastErr = err;
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-        return { error: writeFailedError(finalPath, err) };
+        return { error: writeFailedError(finalPath, err), sourceFailed: false };
       }
     }
   }
   if (tmp === undefined || fd === undefined) {
-    return { error: writeFailedError(finalPath, lastErr) };
+    return { error: writeFailedError(finalPath, lastErr), sourceFailed: false };
   }
   const ws = createWriteStream(tmp, { fd }); // autoClose closes the fd either way
+  // pipeline() destroys every stream with the first error, so both streams emit
+  // 'error' whichever failed; the one that emits first is the origin.
+  let firstFailure: 'source' | 'write' | undefined;
+  source.once('error', () => {
+    firstFailure ??= 'source';
+  });
+  ws.once('error', () => {
+    firstFailure ??= 'write';
+  });
   try {
     await pipeline(source, ws);
     return { tmp };
   } catch (err) {
     unlinkSafe(tmp); // we created it, then the transfer failed — drop the partial
-    return { error: writeFailedError(finalPath, err) };
+    return { error: writeFailedError(finalPath, err), sourceFailed: firstFailure === 'source' };
   }
 }
 
