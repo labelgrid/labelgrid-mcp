@@ -4,7 +4,7 @@
  * confirmation line — no live network, no real credential store.
  */
 
-import type { ApiResult } from '@labelgrid/core';
+import { type ApiResult, LabelGridClient } from '@labelgrid/core';
 import type { CliClient, ClientOpts } from '../src/context.js';
 import type { TokenStore } from '../src/credentials.js';
 import { runCli } from '../src/program.js';
@@ -148,6 +148,66 @@ export type RunResult = {
   clientOpts: ClientOpts[];
   store: TokenStore;
 };
+
+export type FetchCall = { url: string; init: RequestInit };
+
+export type RealRunOpts = {
+  env?: NodeJS.ProcessEnv;
+  /** The confirmation line; ignored when `readLine` is given. */
+  answer?: string;
+  /** Overrides the confirmation reader (e.g. to change a file mid-prompt). */
+  readLine?: () => Promise<string>;
+  /**
+   * Answers every request the REAL core client sends. `io` exposes the output
+   * buffers so a test can assert what was printed before the request left.
+   */
+  fetch: (
+    url: string,
+    init: RequestInit,
+    io: { stdout: Buf; stderr: Buf },
+  ) => Response | Promise<Response>;
+};
+
+export type RealRunResult = {
+  code: number;
+  stdout: string;
+  stderr: string;
+  fetches: FetchCall[];
+};
+
+/**
+ * Runs the real command wiring against the REAL core client, whose transport
+ * is an injected fetch, so headers, multipart parts and options are observed
+ * exactly as they would go on the wire.
+ */
+export async function runReal(argv: string[], opts: RealRunOpts): Promise<RealRunResult> {
+  const stdout = new Buf();
+  const stderr = new Buf();
+  const fetches: FetchCall[] = [];
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const call = { url, init: init ?? {} };
+    fetches.push(call);
+    return opts.fetch(url, call.init, { stdout, stderr });
+  }) as typeof fetch;
+  const code = await runCli(argv, {
+    env: opts.env ?? { LABELGRID_API_TOKEN: TEST_TOKEN },
+    stdout,
+    stderr,
+    tokenStore: memoryStore(),
+    createClient: (o) =>
+      new LabelGridClient({
+        baseUrl: o.baseUrl,
+        token: o.token,
+        version: 'test',
+        fetchFn,
+      }),
+    readLine: opts.readLine ?? (async () => opts.answer ?? ''),
+    stdinIsTTY: false,
+    readSecret: async () => '',
+  });
+  return { code, stdout: stdout.text, stderr: stderr.text, fetches };
+}
 
 export async function run(argv: string[], opts: RunOpts = {}): Promise<RunResult> {
   const stdout = new Buf();

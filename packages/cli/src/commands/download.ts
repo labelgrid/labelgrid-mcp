@@ -3,6 +3,7 @@
  *   --track <id> --type audio_16|audio_24|audio_32|preview_full|preview_clip:
  *     asks the API for a signed download URL, then fetches the bytes from it
  *     directly (the signed URL is the credential — no auth header is sent).
+ *     Only a 200 with a non-empty body is saved.
  *   --statement <invoice> --type csv|invoice: an authenticated raw GET of the
  *     statement line items (CSV) or the invoice PDF.
  * Both write to --out with the wx-exclusive/absolute-path discipline
@@ -56,21 +57,41 @@ async function downloadTrackAsset(
       status: 0,
     });
   }
-  // The signed URL is the credential; fetch it directly with no auth header.
+  await saveSignedDownload(ctx, url, outPath, force);
+}
+
+/**
+ * Fetches a signed storage URL (the URL is the credential, so no auth header is
+ * sent) and streams it to `outPath`. Only a 200 with at least one byte is a
+ * download; anything else is an error and nothing is written. No message
+ * printed here contains the URL. Prints `{ saved_to, bytes }` on success.
+ */
+export async function saveSignedDownload(
+  ctx: CommandContext,
+  url: string,
+  outPath: string,
+  force: boolean,
+): Promise<void> {
   let res: Response;
   try {
     res = await ctx.client.raw(url, { method: 'GET' });
   } catch (err) {
+    const timedOut =
+      err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
     failWith(ctx, {
-      code: 'NETWORK_ERROR',
-      message:
-        err instanceof Error
-          ? err.message.replace(/https?:\/\/\S+/gi, '[url]')
-          : 'Network request failed.',
+      code: timedOut ? 'TIMEOUT' : 'NETWORK_ERROR',
+      message: timedOut
+        ? 'Fetching the file from storage timed out.'
+        : 'Fetching the file from storage failed before a response arrived.',
       status: 0,
     });
   }
-  if (!res.ok) {
+  if (res.status !== 200) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // best-effort: the body is discarded either way
+    }
     failWith(ctx, {
       code: 'DOWNLOAD_FAILED',
       message: `Fetching the file from storage failed with status ${res.status}.`,
@@ -78,7 +99,9 @@ async function downloadTrackAsset(
     });
   }
   const progress = makeProgress(ctx.out, contentLength(res));
-  const written = await streamDownload(outPath, res.body, force, progress.onProgress);
+  const written = await streamDownload(outPath, res.body, force, progress.onProgress, {
+    requireBytes: true,
+  });
   progress.done();
   if ('error' in written) failWith(ctx, written.error);
   printData(ctx.out, { saved_to: outPath, bytes: written.bytes });

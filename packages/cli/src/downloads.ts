@@ -106,7 +106,16 @@ function unlinkSafe(p: string): void {
   }
 }
 
-function fileExistsError(path: string): ApiError {
+/** The error for a download that delivered no bytes. */
+function emptyDownloadError(): ApiError {
+  return {
+    code: 'EMPTY_DOWNLOAD',
+    message: 'The download returned no bytes, so nothing was written.',
+    status: 0,
+  };
+}
+
+export function fileExistsError(path: string): ApiError {
   return {
     code: 'FILE_EXISTS',
     message: `A file already exists at ${path}. Pass --force to overwrite, or choose a new path.`,
@@ -133,14 +142,18 @@ function writeFailedError(path: string, err: unknown): ApiError {
  *     untouched until the transfer succeeds).
  * On ANY failure the temp sibling is removed. Never buffers the whole file in
  * memory. `onProgress` (when given) is called with the running byte count.
+ * With `requireBytes`, a null body or a zero-byte transfer is EMPTY_DOWNLOAD:
+ * the temp sibling is removed and the destination is never touched.
  */
 export async function streamDownload(
   path: string,
   body: ReadableStream<Uint8Array> | null,
   force: boolean,
   onProgress?: (bytesSoFar: number) => void,
+  opts: { requireBytes?: boolean } = {},
 ): Promise<{ bytes: number } | { error: ApiError }> {
   if (body === null) {
+    if (opts.requireBytes === true) return { error: emptyDownloadError() };
     // No body to stream (e.g. an empty response). Without force, exclusive
     // create as usual; with force, go through a temp + atomic rename so the
     // existing file is never truncated ahead of a successful replacement.
@@ -168,6 +181,19 @@ export async function streamDownload(
   }
   const tmpResult = await streamToTempSibling(path, source);
   if ('error' in tmpResult) return tmpResult;
+  if (opts.requireBytes === true) {
+    let size: number;
+    try {
+      size = statSync(tmpResult.tmp).size;
+    } catch (err) {
+      unlinkSafe(tmpResult.tmp);
+      return { error: writeFailedError(path, err) };
+    }
+    if (size === 0) {
+      unlinkSafe(tmpResult.tmp);
+      return { error: emptyDownloadError() };
+    }
+  }
   const moved = finalizeDownload(tmpResult.tmp, path, force);
   return 'error' in moved ? moved : { bytes: moved.bytes };
 }

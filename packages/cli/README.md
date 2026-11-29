@@ -126,7 +126,7 @@ labelgrid upload ./master.wav --track 789 --type stereo
 
 ### `download` — track audio and statement files
 
-`--track <id> --type audio_16|audio_24|audio_32|preview_full|preview_clip`, or `--statement <invoice> --type csv|invoice`. Both write to `--out <absolute-path>`; add `--force` to overwrite an existing file.
+`--track <id> --type audio_16|audio_24|audio_32|preview_full|preview_clip`, or `--statement <invoice> --type csv|invoice`. Both write to `--out <absolute-path>`; add `--force` to overwrite an existing file. A track download that does not return the whole file (any status other than 200, or no bytes) is an error, and an existing file is left as it was.
 
 ```bash
 labelgrid download --statement INV12345 --type csv --out /tmp/statement.csv
@@ -188,12 +188,26 @@ labelgrid webhook create --fields-file ./hook.json
 labelgrid webhook logs 42
 ```
 
-### `review` — release review issues and QC reports
+### `review` — release review issues, QC reports and review documents
 
 `issues --release <id>`, `quality-report --release <id> [--refresh]`, `note --issue <id> --text <t>`. Preflight QC is an optional add-on; without it the API returns a 403, surfaced verbatim.
 
 ```bash
 labelgrid review issues --release 456
+```
+
+When a review asks for documents (a `proof_documents_required` refusal), answer it from the terminal:
+
+- `documents --release <id>` lists the release's review documents, then whether an upload is possible now (`can_upload`) and each open request an upload can answer: its review issue id, the document types it accepts, and its scope (the whole release, or specific tracks).
+- `upload-document --release <id> --file <path> --type <type> [--issue <id>] [--tracks <ids>] [--idempotency-key <key>]` uploads a PDF, JPG or PNG of up to 20 MiB. `--type` is one of `ai_statement`, `rights_proof`, `artist_authorization`, `split_sheet` or `remix_authorization`. To answer a request, pass its review issue id as `--issue`: the `id` from `labelgrid review issues` or from `documents`, not the issue code in the refusal. Without `--issue` the upload is a general one. `--tracks` takes comma-separated track ids; with none, the document covers the whole release, and a request about specific tracks needs at least one of them. The command shows the exact upload and asks for confirmation (`--yes` skips it), and refuses to send if the file changes while the prompt is open.
+- `download-document --release <id> --document <id> [--out <path>] [--force]` prints a temporary download link as JSON, or with `--out <absolute-path>` saves the file there without printing the link.
+
+Every upload carries an idempotency key, printed to stderr before the request is sent. If an upload's outcome is unclear (a timeout, a dropped connection), retry right away with the same `--idempotency-key`, the same token, file and arguments. If the retry window may have passed, check `labelgrid review documents` first. A new upload, such as one answering a later send-back, needs a new key; without `--idempotency-key` each run generates a fresh one.
+
+```bash
+labelgrid review documents --release 456
+labelgrid review upload-document --release 456 --file ./rights.pdf --type rights_proof --issue 9012 --tracks 789,790
+labelgrid review download-document --release 456 --document 31 --out /tmp/rights.pdf
 ```
 
 ### `beatport` — Beatport onboarding

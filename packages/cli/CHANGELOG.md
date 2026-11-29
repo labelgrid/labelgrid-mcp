@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `labelgrid review documents --release <id>` lists a release's review
+  documents, whether an upload is possible now, and each open request an
+  upload can answer, with the document types it accepts and its scope.
+- `labelgrid review upload-document --release <id> --file <path> --type <type>`
+  uploads a PDF, JPG or PNG review document of up to 20 MiB, optionally
+  answering a request (`--issue`, the review issue id) for specific tracks
+  (`--tracks`). It confirms the exact upload first, refuses to send a file that
+  changed during the prompt, and prints its idempotency key before sending so
+  an unclear outcome can be retried with `--idempotency-key`.
+- `labelgrid review download-document --release <id> --document <id>` prints a
+  temporary download link, or with `--out` saves the file without printing the
+  link.
+
+### Changed
+
+- Depends on `@labelgrid/core` 0.4.0 (was 0.3.0).
+
+### Fixed
+
+- `labelgrid download --track` treats any storage status other than 200, and
+  an empty body, as an error: nothing is written and a file replaced with
+  `--force` keeps its original bytes.
+
 ## [0.4.0] - 2026-11-23
 
 ### Changed

@@ -150,6 +150,41 @@ describe('download --track', () => {
     expect(readdirSync(failDir)).toEqual(['keepme.wav']);
   });
 
+  function storageStub(response: () => Response) {
+    return makeStubClient({
+      resultFor: (method, path) =>
+        method === 'get' && path.endsWith('/download-url')
+          ? { data: { download_url: 'https://cdn.example.test/signed-file' } }
+          : undefined,
+      rawResponse: response,
+    });
+  }
+
+  it('a 204 from storage is an error and --force keeps the original file', async () => {
+    const d = mkdtempSync(join(dir, 'status204-'));
+    const out = join(d, 'keepme.wav');
+    writeFileSync(out, 'original-good-bytes');
+    const r = await run(
+      ['download', '--track', '4', '--type', 'audio_24', '--out', out, '--force'],
+      { stub: storageStub(() => new Response(null, { status: 204 })) },
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('DOWNLOAD_FAILED');
+    expect(readFileSync(out, 'utf8')).toBe('original-good-bytes');
+    expect(readdirSync(d)).toEqual(['keepme.wav']);
+  });
+
+  it('an empty 200 from storage is EMPTY_DOWNLOAD and writes no file', async () => {
+    const d = mkdtempSync(join(dir, 'empty200-'));
+    const out = join(d, 'empty.wav');
+    const r = await run(['download', '--track', '4', '--type', 'audio_24', '--out', out], {
+      stub: storageStub(() => new Response(null, { status: 200 })),
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('EMPTY_DOWNLOAD');
+    expect(readdirSync(d)).toEqual([]);
+  });
+
   it('a relative --out is rejected before any call (exit 1, INVALID_PATH)', async () => {
     const r = await run(['download', '--track', '4', '--type', 'audio_16', '--out', 'rel.wav']);
     expect(r.code).toBe(1);
