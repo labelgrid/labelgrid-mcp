@@ -350,6 +350,24 @@ describe('review', () => {
       }
     }
   });
+
+  it('--release takes a public id (a ULID); --issue stays decimal', async () => {
+    const ulid = '01JD3X5Y7Z9ABCDEFGHJKMNPQR';
+    const issues = await run(['review', 'issues', '--release', ulid]);
+    expect(issues.code).toBe(0);
+    expect(issues.calls).toEqual([
+      { method: 'get', args: ['/review-issues', { release_id: ulid }] },
+    ]);
+    const qc = await run(['review', 'quality-report', '--release', ulid, '--refresh']);
+    expect(qc.code).toBe(0);
+    expect(qc.calls).toEqual([
+      { method: 'post', args: [`/releases/${ulid}/quality-report/refresh`, undefined, undefined] },
+      { method: 'get', args: [`/releases/${ulid}/quality-report`, undefined] },
+    ]);
+    const note = await run(['review', 'note', '--issue', ulid, '--text', 'x']);
+    expect(note.code).toBe(2);
+    expect(note.calls).toHaveLength(0);
+  });
 });
 
 describe('beatport enable', () => {

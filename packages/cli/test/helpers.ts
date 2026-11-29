@@ -158,6 +158,8 @@ export type RealRunOpts = {
   answer?: string;
   /** Overrides the confirmation reader (e.g. to change a file mid-prompt). */
   readLine?: () => Promise<string>;
+  /** Replaces re-sending a caught signal to the process (default: a recorder). */
+  resendSignal?: (signal: NodeJS.Signals) => void;
   /**
    * Answers every request the REAL core client sends. `io` exposes the output
    * buffers so a test can assert what was printed before the request left.
@@ -206,6 +208,8 @@ export async function runReal(argv: string[], opts: RealRunOpts): Promise<RealRu
     readLine: opts.readLine ?? (async () => opts.answer ?? ''),
     stdinIsTTY: false,
     readSecret: async () => '',
+    // Never signal the test process itself.
+    resendSignal: opts.resendSignal ?? (() => {}),
   });
   return { code, stdout: stdout.text, stderr: stderr.text, fetches };
 }
@@ -230,6 +234,7 @@ export async function run(argv: string[], opts: RunOpts = {}): Promise<RunResult
     // Default to non-TTY so tests never touch the real terminal; opt in per test.
     stdinIsTTY: opts.stdinIsTTY ?? false,
     readSecret: opts.readSecret ?? (async () => opts.answer ?? ''),
+    resendSignal: () => {},
   });
   return { code, stdout: stdout.text, stderr: stderr.text, calls: stub.calls, clientOpts, store };
 }

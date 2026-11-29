@@ -53,6 +53,11 @@ export type CliDeps = {
   stdinIsTTY?: boolean;
   /** Reads the login token with terminal echo disabled (defaults to raw stdin). */
   readSecret?: () => Promise<string>;
+  /**
+   * Re-sends a caught signal once its cleanup is done, so the process ends
+   * with the signal's usual status (defaults to `process.kill` on this process).
+   */
+  resendSignal?: (signal: NodeJS.Signals) => void;
 };
 
 /** The global flags commander collects on the root command. */
@@ -74,6 +79,7 @@ export type Resolved = {
   readLine: () => Promise<string>;
   stdinIsTTY: boolean;
   readSecret: () => Promise<string>;
+  resendSignal: (signal: NodeJS.Signals) => void;
 };
 
 function defaultReadLine(): Promise<string> {
@@ -124,6 +130,11 @@ export function resolveDeps(deps: CliDeps): Resolved {
     readLine: deps.readLine ?? defaultReadLine,
     stdinIsTTY: deps.stdinIsTTY ?? process.stdin.isTTY === true,
     readSecret: deps.readSecret ?? defaultReadSecret,
+    resendSignal:
+      deps.resendSignal ??
+      ((signal: NodeJS.Signals): void => {
+        process.kill(process.pid, signal);
+      }),
   };
 }
 
@@ -213,6 +224,7 @@ export type CommandContext = {
   baseUrl: string;
   token: string;
   readLine: () => Promise<string>;
+  resendSignal: (signal: NodeJS.Signals) => void;
 };
 
 /** Builds the output sink for commands that never need a client (auth login…). */
@@ -251,5 +263,6 @@ export function buildContext(resolved: Resolved, globals: GlobalOpts): CommandCo
     baseUrl,
     token: resolution.token,
     readLine: resolved.readLine,
+    resendSignal: resolved.resendSignal,
   };
 }

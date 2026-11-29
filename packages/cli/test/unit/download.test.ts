@@ -1,4 +1,5 @@
 import {
+  closeSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -9,7 +10,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { Writable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { streamDownload } from '../../src/downloads.js';
 import { TEST_TOKEN, makeStubClient, run } from '../helpers.js';
 
 let dir: string;
@@ -282,6 +285,47 @@ describe('download --track', () => {
       expect(r.code).toBe(2);
       expect(r.calls).toHaveLength(0);
     }
+  });
+
+  it('a track public id (a ULID) reaches the route', async () => {
+    const ulid = '01JD3X5Y7Z9ABCDEFGHJKMNPQR';
+    const r = await run(
+      ['download', '--track', ulid, '--type', 'audio_16', '--out', join(dir, 'ulid.wav')],
+      { stub: trackStub() },
+    );
+    expect(r.code).toBe(0);
+    expect(r.calls[0].args[0]).toBe(`/tracks/${ulid}/files/audio_16/download-url`);
+  });
+
+  it('a write failure during a signed-URL download stays WRITE_FAILED', async () => {
+    const d = mkdtempSync(join(dir, 'writefail-'));
+    const out = join(d, 'x.wav');
+    let pulls = 0;
+    // The body delivers one chunk and then waits: only the write side can fail.
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) controller.enqueue(new Uint8Array([1, 2, 3]));
+        return new Promise(() => {});
+      },
+    });
+    const sink = (fd: number) =>
+      new Writable({
+        write(_chunk, _enc, cb) {
+          cb(Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }));
+        },
+        destroy(err, cb) {
+          closeSync(fd);
+          cb(err);
+        },
+      });
+    const result = await streamDownload(out, body, false, undefined, {
+      requireBytes: true,
+      sourceError: { code: 'DOWNLOAD_FAILED', message: 'stopped', status: 0 },
+      openSink: sink,
+    });
+    expect('error' in result && result.error.code).toBe('WRITE_FAILED');
+    expect(readdirSync(d)).toEqual([]);
   });
 
   it('a relative --out is rejected before any call (exit 1, INVALID_PATH)', async () => {

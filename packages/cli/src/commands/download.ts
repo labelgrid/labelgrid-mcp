@@ -18,7 +18,7 @@ import { buildContext } from '../context.js';
 import { streamDownload, validateOutPath } from '../downloads.js';
 import { printData } from '../output.js';
 import { makeProgress } from '../progress.js';
-import { failWith, requireId, runApi } from '../run.js';
+import { failWith, requireRecordRef, runApi } from '../run.js';
 
 /** Reads a numeric Content-Length off a response, or undefined when absent. */
 function contentLength(res: Response): number | undefined {
@@ -177,7 +177,7 @@ export function registerDownload(program: Command, resolved: Resolved): void {
         if ((opts.track === undefined) === (opts.statement === undefined)) {
           cmd.error('Pass exactly one of --track <id> or --statement <invoice>.');
         }
-        if (opts.track !== undefined) requireId(cmd, '--track', opts.track);
+        if (opts.track !== undefined) requireRecordRef(cmd, '--track', opts.track);
         if (opts.track !== undefined && TRACK_ASSETS[opts.type] === undefined) {
           cmd.error(
             `Invalid --type "${opts.type}" for a track download — expected one of: ${Object.keys(TRACK_ASSETS).join(', ')}.`,

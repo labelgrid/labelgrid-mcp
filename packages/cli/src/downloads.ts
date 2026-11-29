@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ApiError } from '@labelgrid/core';
 
@@ -146,14 +146,20 @@ function writeFailedError(path: string, err: unknown): ApiError {
  * the temp sibling is removed and the destination is never touched.
  * With `sourceError`, a failure of the body stream itself (a dropped
  * connection, a timeout) returns that error instead of WRITE_FAILED, so the
- * stream's own message is never shown.
+ * stream's own message is never shown; a failure of the write stays
+ * WRITE_FAILED. `openSink` replaces the file write stream on the temp's fd (a
+ * test seam for a failing disk); the sink must close the fd it is given.
  */
 export async function streamDownload(
   path: string,
   body: ReadableStream<Uint8Array> | null,
   force: boolean,
   onProgress?: (bytesSoFar: number) => void,
-  opts: { requireBytes?: boolean; sourceError?: ApiError } = {},
+  opts: {
+    requireBytes?: boolean;
+    sourceError?: ApiError;
+    openSink?: (fd: number) => Writable;
+  } = {},
 ): Promise<{ bytes: number } | { error: ApiError }> {
   if (body === null) {
     if (opts.requireBytes === true) return { error: emptyDownloadError() };
@@ -182,7 +188,7 @@ export async function streamDownload(
       onProgress(counted);
     });
   }
-  const tmpResult = await streamToTempSibling(path, source);
+  const tmpResult = await streamToTempSibling(path, source, opts.openSink);
   if ('error' in tmpResult) {
     if (tmpResult.sourceFailed && opts.sourceError !== undefined) {
       return { error: opts.sourceError };
@@ -216,6 +222,7 @@ export async function streamDownload(
 async function streamToTempSibling(
   finalPath: string,
   source: Readable,
+  openSink?: (fd: number) => Writable,
 ): Promise<{ tmp: string } | { error: ApiError; sourceFailed: boolean }> {
   const candidates = [
     `${finalPath}.partial-${process.pid}`,
@@ -242,7 +249,8 @@ async function streamToTempSibling(
   if (tmp === undefined || fd === undefined) {
     return { error: writeFailedError(finalPath, lastErr), sourceFailed: false };
   }
-  const ws = createWriteStream(tmp, { fd }); // autoClose closes the fd either way
+  // autoClose closes the fd either way
+  const ws = openSink !== undefined ? openSink(fd) : createWriteStream(tmp, { fd });
   // pipeline() destroys every stream with the first error, so both streams emit
   // 'error' whichever failed; the one that emits first is the origin.
   let firstFailure: 'source' | 'write' | undefined;

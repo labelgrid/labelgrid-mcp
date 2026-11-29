@@ -35,11 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   followed, so a 3xx is an error too; a download link that is not an http(s)
   URL is refused; and a transfer that stops part-way is reported as
   `DOWNLOAD_FAILED` instead of `WRITE_FAILED`.
-- `labelgrid download --track`, `labelgrid review issues --release`,
-  `labelgrid review quality-report --release` and
-  `labelgrid review note --issue` now require a positive whole-number id, so
-  a value such as `..` is a usage error instead of a request to another
-  route.
+- `labelgrid download --track`, `labelgrid review issues --release` and
+  `labelgrid review quality-report --release` now take a numeric id or a
+  public id, and `labelgrid review note --issue` a numeric id, so a value such
+  as `..` is a usage error instead of a request to another route. Every
+  `review` `--release` flag accepts both forms.
 
 ## [0.4.0] - 2026-11-23
 

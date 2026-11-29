@@ -22,12 +22,16 @@ import { randomUUID } from 'node:crypto';
 import {
   type BigIntStats,
   chmodSync,
-  copyFileSync,
+  closeSync,
   existsSync,
   constants as fsConstants,
+  fstatSync,
   mkdtempSync,
+  openSync,
+  readSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -39,7 +43,7 @@ import { buildContext } from '../context.js';
 import { fileExistsError, validateOutPath } from '../downloads.js';
 import type { Output } from '../output.js';
 import { printData, renderTable, scrubSecrets } from '../output.js';
-import { DECIMAL_ID, failWith, requireId, runApi } from '../run.js';
+import { DECIMAL_ID, failWith, requireId, requireRecordRef, runApi } from '../run.js';
 import { downloadUrlInvalid, saveSignedDownload, usableDownloadUrl } from './download.js';
 
 /** The document types the API accepts for a review document. */
@@ -56,12 +60,19 @@ const MAX_TRACK_IDS = 200;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
 /**
- * A filename as shown to a person: every control character (C0, DEL, C1)
- * becomes a visible `\xNN` escape, so a name cannot add lines or move the
- * cursor in a table or a prompt. The name sent to the API is never changed.
+ * A filename as shown to a person. Control characters (C0, DEL, C1), format
+ * characters such as a bidirectional override, and the line and paragraph
+ * separators become visible escapes (`\xNN`, or `\u{…}` above 0xFF), so a name
+ * cannot add lines, move the cursor or reorder itself in a table or a prompt.
+ * A literal backslash is doubled, so it never reads as one of those escapes.
+ * The name sent to the API is never changed.
  */
 function displayName(name: string): string {
-  return name.replace(/\p{Cc}/gu, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+  return name.replace(/[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => {
+    if (c === '\\') return '\\\\';
+    const cp = c.codePointAt(0) ?? 0;
+    return cp <= 0xff ? `\\x${cp.toString(16).padStart(2, '0')}` : `\\u{${cp.toString(16)}}`;
+  });
 }
 
 /**
@@ -180,13 +191,74 @@ function renderReviewDocuments(out: Output, payload: unknown): void {
   out.stdout.write(`${scrubSecrets(lines.join('\n'), out.secrets)}\n`);
 }
 
-function fileTooLarge(size: bigint): ApiError {
+/** `size` is a byte count, or a phrase such as "more than 20971520". */
+function fileTooLarge(size: bigint | string): ApiError {
   return {
     code: 'FILE_TOO_LARGE',
     message: `The file is ${size} bytes; a review document can be at most 20 MiB (${REVIEW_DOCUMENT_MAX_BYTES} bytes).`,
     status: 0,
   };
 }
+
+function reasonOf(err: unknown): string {
+  return err instanceof Error ? err.message : 'unknown error';
+}
+
+function tempCopyFailed(reason: string): ApiError {
+  return {
+    code: 'TEMP_COPY_FAILED',
+    message: `Could not make a private copy in ${tmpdir()}: ${reason}`,
+    status: 0,
+  };
+}
+
+/**
+ * Reads the user's file through one handle: the open refuses a final symlink
+ * and cannot block on a FIFO, `fstat` on that handle must show a regular file
+ * within the limit, and the read stops after one byte past the limit, so a
+ * file that grows while it is read is refused without being read in full.
+ */
+function readSource(path: string): { bytes: Buffer } | { error: ApiError } {
+  let fd: number;
+  try {
+    fd = openSync(
+      path,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+  } catch (err) {
+    return { error: unreadable(path, reasonOf(err)) };
+  }
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) return { error: unreadable(path, 'not a regular file.') };
+    if (stat.size > BigInt(REVIEW_DOCUMENT_MAX_BYTES)) return { error: fileTooLarge(stat.size) };
+    const limit = REVIEW_DOCUMENT_MAX_BYTES + 1;
+    let buffer = Buffer.alloc(Math.min(Number(stat.size) + 1, limit));
+    let total = 0;
+    for (;;) {
+      if (total === buffer.length) {
+        if (buffer.length >= limit) break;
+        const grown = Buffer.alloc(Math.min(buffer.length * 2, limit));
+        buffer.copy(grown, 0, 0, total);
+        buffer = grown;
+      }
+      const read = readSync(fd, buffer, total, buffer.length - total, total);
+      if (read === 0) break;
+      total += read;
+    }
+    if (total > REVIEW_DOCUMENT_MAX_BYTES) {
+      return { error: fileTooLarge(`more than ${REVIEW_DOCUMENT_MAX_BYTES}`) };
+    }
+    return { bytes: buffer.subarray(0, total) };
+  } catch (err) {
+    return { error: unreadable(path, reasonOf(err)) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The signals after which the private copy is removed before the process ends. */
+const CLEANUP_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 function unreadable(path: string, reason: string): ApiError {
   return {
@@ -207,11 +279,13 @@ type UploadOpts = {
 
 /**
  * Uploads a private copy of the file, so the bytes sent are the bytes the user
- * confirmed: the copy is taken before the prompt into a fresh 0700 directory
- * under its original basename (the multipart filename), the size and identity
- * come from the copy, and core is told to send only that file. A change to the
- * user's file while the prompt is open changes nothing. The directory is
- * removed on every outcome.
+ * confirmed: the file is read once before the prompt and written as a new
+ * 0600 file into a fresh 0700 directory under its original basename (the
+ * multipart filename); the size and identity come from the copy, and core is
+ * told to send only that file. A change to the user's file while the prompt is
+ * open changes nothing. The directory is removed on every outcome, including
+ * SIGINT, SIGTERM or SIGHUP during the prompt or the request; a removal that
+ * fails is reported on stderr and does not change the command's result.
  */
 async function uploadReviewDocument(
   ctx: CommandContext,
@@ -223,31 +297,44 @@ async function uploadReviewDocument(
 ): Promise<void> {
   const ext = assertAllowedExtension(opts.file, REVIEW_DOCUMENT_EXTS);
   if ('error' in ext) failWith(ctx, ext.error);
-  // Early refusals on the user's file, before anything is copied: a FIFO would
-  // block the copy, and a file already over the limit need not be copied.
-  let original: BigIntStats;
-  try {
-    original = statSync(ext.realPath, { bigint: true });
-  } catch (err) {
-    failWith(ctx, unreadable(ext.realPath, err instanceof Error ? err.message : 'unknown error'));
-  }
-  if (!original.isFile()) failWith(ctx, unreadable(ext.realPath, 'not a regular file.'));
-  if (original.size > BigInt(REVIEW_DOCUMENT_MAX_BYTES)) failWith(ctx, fileTooLarge(original.size));
+  const source = readSource(ext.realPath);
+  if ('error' in source) failWith(ctx, source.error);
   const name = basename(ext.realPath);
-  const privateDir = mkdtempSync(join(tmpdir(), 'labelgrid-review-upload-'));
+  let privateDir: string;
   try {
-    chmodSync(privateDir, 0o700);
+    privateDir = mkdtempSync(join(tmpdir(), 'labelgrid-review-upload-'));
+  } catch (err) {
+    failWith(ctx, tempCopyFailed(reasonOf(err)));
+  }
+  const removeCopy = (): boolean => {
+    try {
+      rmSync(privateDir, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // A signal's default action ends the process without running `finally`:
+  // remove the copy first, then re-send the signal so the exit status is the
+  // signal's own.
+  function stopWatching(): void {
+    for (const s of CLEANUP_SIGNALS) process.off(s, onSignal);
+  }
+  function onSignal(signal: NodeJS.Signals): void {
+    stopWatching();
+    removeCopy();
+    ctx.resendSignal(signal);
+  }
+  for (const s of CLEANUP_SIGNALS) process.on(s, onSignal);
+  try {
     const copy = join(privateDir, name);
     let snapshot: BigIntStats;
     try {
-      copyFileSync(ext.realPath, copy, fsConstants.COPYFILE_EXCL);
-      chmodSync(copy, 0o600);
+      chmodSync(privateDir, 0o700);
+      writeFileSync(copy, source.bytes, { flag: 'wx', mode: 0o600 });
       snapshot = statSync(copy, { bigint: true });
     } catch (err) {
-      failWith(ctx, unreadable(ext.realPath, err instanceof Error ? err.message : 'unknown error'));
-    }
-    if (snapshot.size > BigInt(REVIEW_DOCUMENT_MAX_BYTES)) {
-      failWith(ctx, fileTooLarge(snapshot.size));
+      failWith(ctx, tempCopyFailed(reasonOf(err)));
     }
     await confirmOrAbort(
       ctx.out,
@@ -281,7 +368,15 @@ async function uploadReviewDocument(
       ),
     );
   } finally {
-    rmSync(privateDir, { recursive: true, force: true });
+    stopWatching();
+    if (!removeCopy()) {
+      ctx.out.stderr.write(
+        scrubSecrets(
+          `could not remove the private copy at ${privateDir}; remove it by hand.\n`,
+          ctx.out.secrets,
+        ),
+      );
+    }
   }
 }
 
@@ -322,7 +417,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
     .description('List the review issues raised against a release')
     .requiredOption('--release <id>', 'the release id')
     .action(async (opts: { release: string }, cmd: Command) => {
-      const release = requireId(cmd, '--release', opts.release);
+      const release = requireRecordRef(cmd, '--release', opts.release);
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
       await runApi(ctx, ctx.client.get('/review-issues', { release_id: release }));
     });
@@ -333,7 +428,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
     .requiredOption('--release <id>', 'the release id')
     .option('--refresh', 're-run the QC checks before reading the report')
     .action(async (opts: { release: string; refresh?: boolean }, cmd: Command) => {
-      const release = encodeURIComponent(requireId(cmd, '--release', opts.release));
+      const release = encodeURIComponent(requireRecordRef(cmd, '--release', opts.release));
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
       if (opts.refresh === true) {
         const refreshed = await ctx.client.post(`/releases/${release}/quality-report/refresh`);
@@ -365,7 +460,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
     )
     .requiredOption('--release <id>', 'the release id')
     .action(async (opts: { release: string }, cmd: Command) => {
-      const release = requireId(cmd, '--release', opts.release);
+      const release = requireRecordRef(cmd, '--release', opts.release);
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
       const result = await ctx.client.get(
         `/releases/${encodeURIComponent(release)}/review-documents`,
@@ -405,7 +500,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
       'reuse the key of an upload whose outcome was unclear (8-128 of A-Z a-z 0-9 _ -); a new upload needs a new key, and one is generated when omitted',
     )
     .action(async (opts: UploadOpts, cmd: Command) => {
-      const release = requireId(cmd, '--release', opts.release);
+      const release = requireRecordRef(cmd, '--release', opts.release);
       if (!REVIEW_DOCUMENT_TYPES.includes(opts.type)) {
         cmd.error(
           `Invalid --type "${opts.type}" — expected one of: ${REVIEW_DOCUMENT_TYPES.join(', ')}.`,
@@ -435,7 +530,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
         opts: { release: string; document: string; out?: string; force?: boolean },
         cmd: Command,
       ) => {
-        const release = requireId(cmd, '--release', opts.release);
+        const release = requireRecordRef(cmd, '--release', opts.release);
         const document = requireId(cmd, '--document', opts.document);
         if (opts.force === true && opts.out === undefined) {
           cmd.error('--force applies only with --out.');

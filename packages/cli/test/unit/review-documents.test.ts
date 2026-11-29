@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -18,6 +20,8 @@ import { TEST_TOKEN, makeStubClient, run, runReal } from '../helpers.js';
 const API = 'https://api.example.test/api/public';
 const ENV = { LABELGRID_API_TOKEN: TEST_TOKEN, LABELGRID_API_URL: API };
 const SIGNATURE = 'SIGzq81xkPq7Vt3';
+/** A release public id: a 26-character ULID. */
+const ULID = '01JD3X5Y7Z9ABCDEFGHJKMNPQR';
 const SIGNED_URL = `https://storage.example.test/rd/proof.pdf?X-Amz-Expires=1200&X-Amz-Signature=${SIGNATURE}`;
 
 let dir: string;
@@ -183,6 +187,39 @@ describe('review documents', () => {
     expect(r.stdout).not.toContain('a\nfake row');
   });
 
+  it('escapes format characters, line separators and a literal backslash in the table', async () => {
+    const tricky = {
+      ...payload,
+      data: [
+        {
+          id: 34,
+          type: 'rights_proof',
+          original_filename: 'proof‮fdp.exe ⁦.pdf',
+          size_bytes: 10,
+          whole_release: true,
+        },
+        {
+          id: 35,
+          type: 'rights_proof',
+          original_filename: 'lit\\x0a.pdf',
+          size_bytes: 10,
+          whole_release: true,
+        },
+      ],
+    };
+    const r = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json(tricky),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('proof\\u{202e}fdp.exe\\u{2028}\\u{2066}.pdf');
+    expect(r.stdout).not.toContain('‮');
+    expect(r.stdout).not.toContain(' ');
+    expect(r.stdout).not.toContain('⁦');
+    // A literal backslash is doubled, so it never reads as an escape.
+    expect(r.stdout).toContain('lit\\\\x0a.pdf');
+  });
+
   it('prints max_file_bytes when the response gives it', async () => {
     const r = await runReal(['review', 'documents', '--release', '55'], {
       env: ENV,
@@ -228,7 +265,7 @@ describe('review documents', () => {
   });
 
   it('an invalid --release is a usage error and makes no fetch', async () => {
-    for (const bad of ['abc', '0', '012', '-3', '5.5', '', '..']) {
+    for (const bad of ['abc', '0', '012', '-3', '5.5', '', '..', '.', '12/..', `${ULID}X`]) {
       const r = await runReal(['review', 'documents', '--release', bad], {
         env: ENV,
         fetch: () => json(payload),
@@ -236,6 +273,15 @@ describe('review documents', () => {
       expect(r.code).toBe(2);
       expect(r.fetches).toHaveLength(0);
     }
+  });
+
+  it('a release public id (a ULID) reaches the route', async () => {
+    const r = await runReal(['review', 'documents', '--release', ULID], {
+      env: ENV,
+      fetch: () => json(payload),
+    });
+    expect(r.code).toBe(0);
+    expect(r.fetches[0].url).toBe(`${API}/releases/${ULID}/review-documents`);
   });
 });
 
@@ -363,6 +409,55 @@ describe('review upload-document', () => {
     expect(file.name).toBe(name);
   });
 
+  it('escapes a bidi override and a literal backslash in the prompt; the name sent is unchanged', async () => {
+    const name = 'lit\\x0a‮fdp.exe.pdf';
+    const p = join(dir, name);
+    writeFileSync(p, '%PDF bidi');
+    const r = await runReal([...base, p, '--type', 'rights_proof'], {
+      env: ENV,
+      answer: 'y',
+      fetch: () => json(created, 201),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('lit\\\\x0a\\u{202e}fdp.exe.pdf');
+    expect(r.stderr).not.toContain('‮');
+    const file = (r.fetches[0].init.body as FormData).get('file') as File;
+    expect(file.name).toBe(name);
+  });
+
+  it('a release public id (a ULID) reaches the upload route', async () => {
+    const r = await runReal(
+      [
+        '--yes',
+        'review',
+        'upload-document',
+        '--release',
+        ULID,
+        '--file',
+        pdfPath,
+        '--type',
+        'rights_proof',
+      ],
+      { env: ENV, fetch: () => json(created, 201) },
+    );
+    expect(r.code).toBe(0);
+    expect(r.fetches[0].url).toBe(`${API}/releases/${ULID}/review-documents`);
+  });
+
+  it('--issue and --tracks stay decimal: a ULID there is a usage error', async () => {
+    for (const extra of [
+      ['--issue', ULID],
+      ['--tracks', ULID],
+    ]) {
+      const r = await runReal(['--yes', ...base, pdfPath, '--type', 'rights_proof', ...extra], {
+        env: ENV,
+        fetch: () => json(created, 201),
+      });
+      expect(r.code).toBe(2);
+      expect(r.fetches).toHaveLength(0);
+    }
+  });
+
   it('a file of exactly 20 MiB is sent', async () => {
     const edge = join(dir, 'edge.pdf');
     writeFileSync(edge, '');
@@ -458,6 +553,150 @@ describe('review upload-document', () => {
         expect(r.code).toBe(1);
         expect(readdirSync(tmp)).toEqual([]);
       });
+    });
+  });
+
+  describe('the private copy', () => {
+    const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+    for (const signal of SIGNALS) {
+      it(`${signal} at the prompt removes the copy and re-sends the signal`, async () => {
+        await withPrivateTmp(async (tmp) => {
+          const before = SIGNALS.map((s) => process.listeners(s));
+          const resent: NodeJS.Signals[] = [];
+          let added = 0;
+          let afterHandler: string[] = ['not run'];
+          const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
+            env: ENV,
+            resendSignal: (s) => resent.push(s),
+            readLine: async () => {
+              const mine = process
+                .listeners(signal)
+                .filter((l) => !before[SIGNALS.indexOf(signal)].includes(l));
+              added = mine.length;
+              for (const l of mine) (l as (s: NodeJS.Signals) => void)(signal);
+              afterHandler = readdirSync(tmp);
+              return 'n';
+            },
+            fetch: () => json(created, 201),
+          });
+          expect(added).toBe(1);
+          expect(afterHandler).toEqual([]);
+          expect(resent).toEqual([signal]);
+          expect(r.fetches).toHaveLength(0);
+          // Every handler is gone once the command ends.
+          SIGNALS.forEach((s, i) => expect(process.listeners(s)).toEqual(before[i]));
+        });
+      });
+    }
+
+    it('handlers are removed after a normal upload', async () => {
+      const before = SIGNALS.map((s) => process.listeners(s).length);
+      const r = await runReal(['--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+        env: ENV,
+        fetch: () => json(created, 201),
+      });
+      expect(r.code).toBe(0);
+      expect(SIGNALS.map((s) => process.listeners(s).length)).toEqual(before);
+    });
+
+    it('a copy that cannot be removed is reported on stderr and keeps the real outcome', async () => {
+      await withPrivateTmp(async (tmp) => {
+        try {
+          const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
+            env: ENV,
+            readLine: async () => {
+              chmodSync(tmp, 0o500); // the private directory can no longer be removed
+              return 'y';
+            },
+            fetch: () => json(created, 201),
+          });
+          expect(r.code).toBe(0);
+          expect(r.fetches).toHaveLength(1);
+          expect(r.stderr).toContain('could not remove the private copy at');
+          expect(r.stderr).toContain('remove it by hand');
+          expect(r.stderr).not.toContain('UNEXPECTED_ERROR');
+        } finally {
+          chmodSync(tmp, 0o700);
+        }
+      });
+    });
+
+    it('a FIFO with an allowed name is refused without hanging', async () => {
+      const fifo = join(dir, 'pipe.pdf');
+      execFileSync('mkfifo', [fifo]);
+      const r = await runReal(['--yes', ...base, fifo, '--type', 'rights_proof'], {
+        env: ENV,
+        fetch: () => json(created, 201),
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('FILE_NOT_FOUND');
+      expect(r.fetches).toHaveLength(0);
+    });
+
+    it('the copy is a new 0600 file, whatever the source mode', async () => {
+      const p = join(dir, 'readonly.pdf');
+      writeFileSync(p, '%PDF read only', { mode: 0o444 });
+      await withPrivateTmp(async (tmp) => {
+        let mode = 0;
+        const r = await runReal([...base, p, '--type', 'rights_proof'], {
+          env: ENV,
+          readLine: async () => {
+            const [sub] = readdirSync(tmp);
+            mode = statSync(join(tmp, sub, 'readonly.pdf')).mode & 0o777;
+            return 'y';
+          },
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(0);
+        expect(mode).toBe(0o600);
+      });
+    });
+
+    it.skipIf(process.platform !== 'darwin')(
+      'the copy carries no extended attributes of the source',
+      async () => {
+        const p = join(dir, 'tagged.pdf');
+        writeFileSync(p, '%PDF tagged');
+        execFileSync('xattr', ['-w', 'org.example.test', 'kept', p]);
+        await withPrivateTmp(async (tmp) => {
+          let attrs = 'not read';
+          const r = await runReal([...base, p, '--type', 'rights_proof'], {
+            env: ENV,
+            readLine: async () => {
+              const [sub] = readdirSync(tmp);
+              attrs = execFileSync('xattr', [join(tmp, sub, 'tagged.pdf')]).toString();
+              return 'y';
+            },
+            fetch: () => json(created, 201),
+          });
+          expect(r.code).toBe(0);
+          expect(attrs).toBe('');
+        });
+      },
+    );
+
+    it('a temp directory that cannot be used is TEMP_COPY_FAILED, in both modes', async () => {
+      const saved = process.env.TMPDIR;
+      process.env.TMPDIR = join(dir, 'no-such-tmp');
+      try {
+        for (const flags of [['--yes'], ['--yes', '--json']]) {
+          const r = await runReal([...flags, ...base, pdfPath, '--type', 'rights_proof'], {
+            env: ENV,
+            fetch: () => json(created, 201),
+          });
+          expect(r.code).toBe(1);
+          expect(r.stderr).toContain('TEMP_COPY_FAILED');
+          expect(r.stderr).not.toContain('UNEXPECTED_ERROR');
+          expect(r.fetches).toHaveLength(0);
+          if (flags.includes('--json')) {
+            expect(JSON.parse(r.stdout).error.code).toBe('TEMP_COPY_FAILED');
+          }
+        }
+      } finally {
+        if (saved === undefined) Reflect.deleteProperty(process.env, 'TMPDIR');
+        else process.env.TMPDIR = saved;
+      }
     });
   });
 
@@ -945,6 +1184,29 @@ describe('review download-document', () => {
     );
     expect(r.code).toBe(2);
     expect(r.fetches).toHaveLength(0);
+  });
+
+  it('--document stays decimal; --release takes a public id (a ULID)', async () => {
+    const refused = await runReal(
+      ['review', 'download-document', '--release', '55', '--document', ULID],
+      { env: ENV, fetch: server(() => new Response('%PDF', { status: 200 })) },
+    );
+    expect(refused.code).toBe(2);
+    expect(refused.fetches).toHaveLength(0);
+    for (const bad of ['..', '.', '12/..', 'abc', '0']) {
+      const r = await runReal(
+        ['review', 'download-document', '--release', bad, '--document', '31'],
+        { env: ENV, fetch: server(() => new Response('%PDF', { status: 200 })) },
+      );
+      expect(r.code).toBe(2);
+      expect(r.fetches).toHaveLength(0);
+    }
+    const r = await runReal(
+      ['review', 'download-document', '--release', ULID, '--document', '31'],
+      { env: ENV, fetch: () => json(link) },
+    );
+    expect(r.code).toBe(0);
+    expect(r.fetches[0].url).toBe(`${API}/releases/${ULID}/review-documents/31/download`);
   });
 });
 
