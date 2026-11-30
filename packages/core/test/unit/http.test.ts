@@ -136,6 +136,61 @@ describe('LabelGridClient success bodies', () => {
   });
 });
 
+describe('LabelGridClient replayed response without a record', () => {
+  const post = (res: Response) =>
+    makeClient(vi.fn(async () => res) as unknown as typeof fetch).post('/x', {});
+
+  it.each([['true'], ['TRUE'], ['True']])(
+    'a 201 with an empty body and Idempotency-Response-Unavailable: %s is marked',
+    async (value) => {
+      const r = await post(
+        new Response(null, { status: 201, headers: { 'Idempotency-Response-Unavailable': value } }),
+      );
+      expect(r).toEqual({ data: null, replayUnavailable: true });
+    },
+  );
+
+  it('the header name is matched case-insensitively', async () => {
+    const r = await post(
+      new Response('', { status: 201, headers: { 'idempotency-response-unavailable': 'true' } }),
+    );
+    expect(r).toEqual({ data: null, replayUnavailable: true });
+  });
+
+  it.each([
+    ['a 201 empty body without the header', () => new Response(null, { status: 201 })],
+    [
+      'a 202 empty body with the header',
+      () =>
+        new Response(null, {
+          status: 202,
+          headers: { 'Idempotency-Response-Unavailable': 'true' },
+        }),
+    ],
+    ['a 204', () => new Response(null, { status: 204 })],
+    [
+      'a 201 JSON null body with the header',
+      () =>
+        new Response('null', {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'true' },
+        }),
+    ],
+    [
+      'a 201 empty body with the header set to false',
+      () =>
+        new Response(null, {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'false' },
+        }),
+    ],
+  ])('%s is not marked', async (_name, make) => {
+    const r = await post(make());
+    expect(r).toEqual({ data: null });
+    expect('replayUnavailable' in r).toBe(false);
+  });
+});
+
 describe('LabelGridClient error normalization', () => {
   it('maps 401 to TOKEN_INVALID with a token suggestion and never throws', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(401, { message: 'Unauthenticated.' }));

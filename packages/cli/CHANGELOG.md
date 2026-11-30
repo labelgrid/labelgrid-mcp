@@ -25,9 +25,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Depends on `@labelgrid/core` 0.4.0 (was 0.3.0).
+- Depends on `@labelgrid/core` 0.4.1 (was 0.3.0).
+- `labelgrid review documents` requests the summary view: each document lists
+  the ids of the tracks it covers (`track_ids`) in place of its tracks. Against
+  an API without the summary view, rows carry `tracks` as before, and the table
+  reads either. The upload state shows the documents on the release against
+  `max_documents`, the documents this round on their own line, and, at the
+  limit, that only an upload answering a listed request is accepted.
+- `labelgrid review upload-document` retry guidance: retry with the same key,
+  token, file and arguments; a 409 `idempotency_key_processing` can last about
+  15 minutes; a retry more than 30 minutes after the first attempt runs as a
+  new upload, so check `labelgrid review documents` first.
 
 ### Fixed
+
+- `labelgrid review upload-document` no longer prints `null` for a 201 with an
+  empty body. A replay the API marks with `Idempotency-Response-Unavailable:
+  true` is reported as stored without its record (with `--json`,
+  `{ "stored": true, "record_unavailable": true, "release_id": "<id>" }`),
+  exit 0. Any other empty success is `UNKNOWN_OUTCOME`, exit 1, pointing to
+  `labelgrid review documents`.
 
 - `labelgrid download --track` treats any storage status other than 200, and
   an empty body, as an error: nothing is written and a file replaced with

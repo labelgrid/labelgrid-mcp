@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `get_release_review` view `documents` requests the API's summary view, so
+  each document carries `track_ids` without track titles. Against an API
+  without the summary view, `tracks` is still reduced to `track_ids`.
+- `upload_review_document` describes a 409 `idempotency_key_processing` (wait a
+  few minutes, retry with the same key) and checking the document list before
+  a retry more than 30 minutes after the first attempt.
+- Depends on `@labelgrid/core` 0.4.1 (was 0.4.0).
+
+### Fixed
+
+- `upload_review_document` no longer returns `null` for a 201 with an empty
+  body. A replay the API marks with `Idempotency-Response-Unavailable: true`
+  returns `{ stored: true, record_unavailable: true, release_id, note }`; any
+  other empty success is an `UNKNOWN_OUTCOME` error pointing to
+  `get_release_review` view `documents`.
+
 ## [0.10.0] - 2026-11-29
 
 ### Added

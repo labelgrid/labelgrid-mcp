@@ -32,7 +32,12 @@ export type ApiError = {
   errors_structured?: unknown;
 };
 
-export type ApiResult<T = unknown> = { data: T } | { error: ApiError };
+/**
+ * `replayUnavailable` is set only on a 201 with an empty body that carries
+ * `Idempotency-Response-Unavailable: true`: a replayed request whose stored
+ * response kept no body. The request ran; its record was not returned.
+ */
+export type ApiResult<T = unknown> = { data: T; replayUnavailable?: true } | { error: ApiError };
 
 /**
  * The outcome of a raw authenticated GET: either the live {@link Response} (for
@@ -492,6 +497,13 @@ export class LabelGridClient {
     }
 
     if (res.ok) {
+      if (
+        res.status === 201 &&
+        text.length === 0 &&
+        res.headers.get('Idempotency-Response-Unavailable')?.trim().toLowerCase() === 'true'
+      ) {
+        return { data: null as T, replayUnavailable: true };
+      }
       return { data: body as T };
     }
     return { error: normalizeError(res, body) };

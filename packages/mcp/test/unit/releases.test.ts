@@ -169,13 +169,53 @@ describe('get_release_review view documents', () => {
     };
   }
 
-  it('→ GET /releases/{id}/review-documents', async () => {
+  it('→ GET /releases/{id}/review-documents?view=summary', async () => {
     const { fetchFn, ctx } = harness({ data: [], upload });
     await byName('get_release_review').handler({ release_id: 55, view: 'documents' }, ctx);
     expect(lastInit(fetchFn).method).toBe('GET');
     expect(lastUrl(fetchFn)).toBe(
-      'https://api.example.test/api/public/releases/55/review-documents',
+      'https://api.example.test/api/public/releases/55/review-documents?view=summary',
     );
+  });
+
+  it('the other views send no view parameter', async () => {
+    for (const args of [
+      { release_id: 55, view: 'issues' },
+      { release_id: 55, view: 'quality_report' },
+      { release_id: 55, view: 'document_download', review_document_id: 7 },
+    ]) {
+      const { fetchFn, ctx } = harness();
+      await byName('get_release_review').handler(args, ctx);
+      expect(lastUrl(fetchFn)).not.toContain('view=');
+    }
+  });
+
+  it('keeps a summary row (track_ids, no tracks) as sent', async () => {
+    const { tracks: _tracks, ...rest } = doc(9, 0);
+    const row = { ...rest, track_ids: [1000, 1001] };
+    const { ctx } = harness({ data: [row], upload });
+    const r = await byName('get_release_review').handler(
+      { release_id: 55, view: 'documents' },
+      ctx,
+    );
+    const data = ('data' in r ? r.data : null) as Record<string, unknown>;
+    expect(data.data).toEqual([row]);
+  });
+
+  it('keeps 20 summary documents of 200 track ids each under the result limit', async () => {
+    const rows = Array.from({ length: 20 }, (_, i) => {
+      const { tracks: _tracks, ...rest } = doc(i + 1, 0);
+      return { ...rest, track_ids: Array.from({ length: 200 }, (_, t) => 1_000_000_000 + t) };
+    });
+    const { ctx } = harness({ data: rows, upload: { ...upload, max_documents: 20 } });
+    const r = await byName('get_release_review').handler(
+      { release_id: 55, view: 'documents' },
+      ctx,
+    );
+    const result = toToolResult(r);
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text.length).toBeLessThan(400_000);
+    expect((JSON.parse(result.content[0].text).data as unknown[]).length).toBe(20);
   });
 
   it('by default keeps upload whole and reduces each document tracks to track_ids', async () => {
@@ -477,6 +517,65 @@ describe('upload_review_document', () => {
     );
     expect('error' in r && r.error.code).toBe(code);
     expect('error' in r && r.error.status).toBe(status);
+  });
+
+  function rawCtx(make: () => Response): ToolContext {
+    const fetchFn = vi.fn(async () => make());
+    return {
+      ...harness().ctx,
+      client: new LabelGridClient({
+        baseUrl: 'https://api.example.test/api/public',
+        token: 'tok',
+        fetchFn: fetchFn as unknown as typeof fetch,
+        version: 't',
+      }),
+    };
+  }
+
+  it('a marked empty 201 → a stored receipt naming the release and the list', async () => {
+    const ctx = rawCtx(
+      () =>
+        new Response(null, {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'true' },
+        }),
+    );
+    const r = await tool().handler(
+      { release_id: 55, file_path: pdf, type: 'rights_proof', idempotency_key: KEY },
+      ctx,
+    );
+    expect('data' in r).toBe(true);
+    const data = ('data' in r ? r.data : null) as Record<string, unknown>;
+    expect(Object.keys(data).sort()).toEqual([
+      'note',
+      'record_unavailable',
+      'release_id',
+      'stored',
+    ]);
+    expect(data.stored).toBe(true);
+    expect(data.record_unavailable).toBe(true);
+    expect(data.release_id).toBe(55);
+    expect(data.note).toContain('get_release_review view documents');
+    expect(toToolResult(r).isError).toBeUndefined();
+  });
+
+  it('any other empty success → UNKNOWN_OUTCOME pointing to the document list', async () => {
+    for (const status of [201, 200, 204]) {
+      const ctx = rawCtx(() => new Response(null, { status }));
+      const r = await tool().handler(
+        { release_id: 55, file_path: pdf, type: 'rights_proof', idempotency_key: KEY },
+        ctx,
+      );
+      expect('error' in r && r.error.code).toBe('UNKNOWN_OUTCOME');
+      expect('error' in r && r.error.message).toContain('get_release_review view documents');
+      expect(toToolResult(r).isError).toBe(true);
+    }
+  });
+
+  it('describes a 409 idempotency_key_processing and the 30-minute check', () => {
+    const desc = tool().description;
+    expect(desc).toContain('409');
+    expect(desc).toContain('30 min');
   });
 
   it('describes answering a request, a general upload, the retry rule and the limits', () => {

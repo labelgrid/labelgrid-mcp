@@ -106,7 +106,7 @@ describe('review documents', () => {
     });
     expect(r.code).toBe(0);
     expect(r.fetches).toHaveLength(1);
-    expect(r.fetches[0].url).toBe(`${API}/releases/55/review-documents`);
+    expect(r.fetches[0].url).toBe(`${API}/releases/55/review-documents?view=summary`);
     expect(r.fetches[0].init.method).toBe('GET');
     expect(r.stdout).toContain('(no rows)');
     expect(r.stdout).toContain('can_upload: false');
@@ -230,19 +230,30 @@ describe('review documents', () => {
     expect(r.stdout).toContain('max file size: 8388608 bytes');
   });
 
-  it('says an --issue upload is accepted when can_upload is false but requests are answerable', async () => {
+  it('says when an --issue upload is accepted and where the affected tracks are shown', async () => {
+    const rule =
+      'an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request';
+    const pointer = '`labelgrid review issues --release 55` shows the tracks';
     const r = await runReal(['review', 'documents', '--release', '55'], {
       env: ENV,
       fetch: () => json(payload),
     });
     expect(r.stdout).toContain(
-      'answerable requests (an upload with --issue <id> is accepted now, even though can_upload is false):',
+      `  answerable requests (${rule}, even though can_upload is false; ${pointer}):\n`,
     );
     const open = await runReal(['review', 'documents', '--release', '55'], {
       env: ENV,
       fetch: () => json({ ...payload, upload: { ...payload.upload, can_upload: true } }),
     });
-    expect(open.stdout).toContain('  answerable requests:\n');
+    expect(open.stdout).toContain(`  answerable requests (${rule}; ${pointer}):\n`);
+  });
+
+  it('the help no longer says "returned in full" and says each document lists its track ids', () => {
+    const review = buildProgram().commands.find((c) => c.name() === 'review');
+    const docs = review?.commands.find((c) => c.name() === 'documents');
+    const desc = docs?.description() ?? '';
+    expect(desc).not.toContain('returned in full');
+    expect(desc).toContain('the ids of the tracks it covers');
   });
 
   it('a 204 or a body without a data array is an error, in both modes', async () => {
@@ -282,7 +293,76 @@ describe('review documents', () => {
       fetch: () => json(payload),
     });
     expect(r.code).toBe(0);
-    expect(r.fetches[0].url).toBe(`${API}/releases/${ULID}/review-documents`);
+    expect(r.fetches[0].url).toBe(`${API}/releases/${ULID}/review-documents?view=summary`);
+  });
+
+  it('renders the track column from a summary row (track_ids); an empty list is not whole release', async () => {
+    const rows = {
+      ...payload,
+      data: [
+        {
+          id: 41,
+          type: 'rights_proof',
+          review_issue_id: '901',
+          original_filename: 'proof.pdf',
+          size_bytes: 500,
+          whole_release: false,
+          track_ids: [7, 8],
+          uploaded_at: '2026-11-29T10:00:00+00:00',
+        },
+        {
+          id: 42,
+          type: 'rights_proof',
+          review_issue_id: '901',
+          original_filename: 'other.pdf',
+          size_bytes: 600,
+          whole_release: false,
+          track_ids: [],
+          uploaded_at: '2026-11-29T12:00:00+00:00',
+        },
+      ],
+    };
+    const r = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json(rows),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toMatch(/41\s+rights_proof\s+901\s+proof\.pdf\s+500\s+7, 8\s+2026-11-29T10/);
+    expect(r.stdout).toMatch(/42\s+rights_proof\s+901\s+other\.pdf\s+600\s+2026-11-29T12/);
+    expect(r.stdout).not.toMatch(/42[^\n]*whole release/);
+  });
+
+  it('prints the release count against the limit, the round count, and the at-limit rule', async () => {
+    const twenty = {
+      data: Array.from({ length: 20 }, (_, i) => ({
+        id: 100 + i,
+        type: 'rights_proof',
+        review_issue_id: null,
+        original_filename: `doc-${i}.pdf`,
+        size_bytes: 10,
+        whole_release: true,
+        track_ids: [],
+        uploaded_at: '2026-11-29T10:00:00+00:00',
+      })),
+      upload: { ...payload.upload, max_documents: 20, documents_this_round: 2 },
+    };
+    const r = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json(twenty),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('  documents on the release: 20 of 20\n');
+    expect(r.stdout).toContain('  documents this round: 2\n');
+    expect(r.stdout).not.toContain('documents this round: 2 of');
+    expect(r.stdout).toContain(
+      '  at the limit: only an upload answering a listed request is accepted.\n',
+    );
+    const below = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json({ ...twenty, data: twenty.data.slice(0, 19) }),
+    });
+    expect(below.stdout).toContain('  documents on the release: 19 of 20\n');
+    expect(below.stdout).not.toContain('at the limit');
   });
 });
 
@@ -341,14 +421,80 @@ describe('review upload-document', () => {
     expect(a).not.toBe(b);
   });
 
-  it('the stderr guidance explains a 409 idempotency_key_processing', async () => {
+  it('the stderr guidance gives the retry rule, the 409 wait and the 30-minute check', async () => {
     const r = await runReal(['--yes', ...base, pdfPath, '--type', 'rights_proof'], {
       env: ENV,
       fetch: () => json(created, 201),
     });
     expect(r.stderr).toContain(
-      'A 409 `idempotency_key_processing` means the first attempt is still running: wait and retry with the same key, or check `labelgrid review documents`.',
+      "If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments.",
     );
+    expect(r.stderr).toContain(
+      'A 409 `idempotency_key_processing` means the outcome is still being settled, which can take about 15 minutes: wait and retry the same way.',
+    );
+    expect(r.stderr).toContain(
+      'A retry more than 30 minutes after the first attempt runs as a new upload, so check `labelgrid review documents --release 55` first.',
+    );
+  });
+
+  describe('an empty success', () => {
+    const marked = () =>
+      new Response(null, {
+        status: 201,
+        headers: { 'Idempotency-Response-Unavailable': 'true' },
+      });
+    const stored =
+      "stored; record not returned. List the release's documents with `labelgrid review documents --release 55`, and check the request's state before treating it as answered.\n";
+
+    it('a marked empty 201 prints the stored text, never null, and exits 0', async () => {
+      const r = await runReal(['--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+        env: ENV,
+        fetch: marked,
+      });
+      expect(r.code).toBe(0);
+      expect(r.stdout).toBe(stored);
+      expect(r.stdout).not.toContain('null');
+    });
+
+    it('--json: a marked empty 201 prints the receipt', async () => {
+      const r = await runReal(['--json', '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+        env: ENV,
+        fetch: marked,
+      });
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.stdout)).toEqual({
+        stored: true,
+        record_unavailable: true,
+        release_id: '55',
+      });
+    });
+
+    it('an unmarked empty 201 is UNKNOWN_OUTCOME and exits 1, in both modes', async () => {
+      for (const flags of [[], ['--json']]) {
+        const r = await runReal([...flags, '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+          env: ENV,
+          fetch: () => new Response(null, { status: 201 }),
+        });
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+        expect(r.stderr).toContain('`labelgrid review documents --release 55`');
+        expect(r.stdout).not.toBe('null\n');
+        if (flags.length > 0) {
+          expect(JSON.parse(r.stdout).error.code).toBe('UNKNOWN_OUTCOME');
+        }
+      }
+    });
+  });
+
+  it('--json: a 409 idempotency_key_processing is a parseable error with its code and status', async () => {
+    const r = await runReal(['--json', '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+      env: ENV,
+      fetch: () => json({ message: 'Processing.', error_code: 'idempotency_key_processing' }, 409),
+    });
+    expect(r.code).toBe(1);
+    const parsed = JSON.parse(r.stdout) as { error: { code: string; status: number } };
+    expect(parsed.error.code).toBe('idempotency_key_processing');
+    expect(parsed.error.status).toBe(409);
   });
 
   it('passes the key, the 20 MiB limit and the identity of the file it sends to core', async () => {

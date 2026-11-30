@@ -81,7 +81,9 @@ const getReleaseReview: ToolDef = {
   annotations: { readOnlyHint: true },
   handler: async (args, { client }) => {
     if (args.view === 'documents') {
-      return slimReviewDocuments(await client.get(`/releases/${args.release_id}/review-documents`));
+      return slimReviewDocuments(
+        await client.get(`/releases/${args.release_id}/review-documents`, { view: 'summary' }),
+      );
     }
     if (args.view === 'document_download') {
       if (args.review_document_id === undefined) {
@@ -259,7 +261,7 @@ const uploadReviewDocument: ToolDef = {
   gate: 'full_write',
   title: 'Upload a review document',
   description:
-    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass review_issue_id from get_release_review view documents (answerable_issues: accepted types, scope; track scope needs track_ids). Without it: a general upload. Retry with the same key and file.',
+    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass review_issue_id from get_release_review view documents (answerable_issues: accepted types, scope; track scope needs track_ids). Without it: a general upload. Retry with the same key and file; on 409 idempotency_key_processing wait a few minutes. After 30 min, check view documents first.',
   inputShape: {
     release_id: z.number().int().positive(),
     file_path: z.string(),
@@ -299,7 +301,7 @@ const uploadReviewDocument: ToolDef = {
       // Sorted and deduplicated, so a retry under the same key sends the same request.
       extra.track_ids = [...new Set(args.track_ids as number[])].sort((a, b) => a - b).map(String);
     }
-    return client.postMultipart(
+    const result = await client.postMultipart(
       `/releases/${args.release_id}/review-documents`,
       ext.realPath,
       'file',
@@ -311,8 +313,36 @@ const uploadReviewDocument: ToolDef = {
         expectIdentity: identity,
       },
     );
+    return receiptOrOutcome(result, args.release_id as number);
   },
 };
+
+const DOCUMENT_LIST = 'get_release_review view documents';
+
+/**
+ * An empty success is never passed on as `null`: a replay the API marks as
+ * stored without its record becomes a receipt, any other one an error.
+ */
+function receiptOrOutcome(result: ApiResult<unknown>, releaseId: number): ApiResult<unknown> {
+  if (!('data' in result) || result.data !== null) return result;
+  if (result.replayUnavailable === true) {
+    return {
+      data: {
+        stored: true,
+        record_unavailable: true,
+        release_id: releaseId,
+        note: `The upload was stored; the API did not return its record. List the release's documents with ${DOCUMENT_LIST}, and check the request's state before treating it as answered.`,
+      },
+    };
+  }
+  return {
+    error: {
+      code: 'UNKNOWN_OUTCOME',
+      message: `The upload returned no record, so its outcome is unknown. List the release's documents with ${DOCUMENT_LIST} before retrying.`,
+      status: 0,
+    },
+  };
+}
 
 export const releaseTools: ToolDef[] = [
   getReleaseReview,
