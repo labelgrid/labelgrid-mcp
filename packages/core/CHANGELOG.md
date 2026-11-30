@@ -10,6 +10,8 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30
+
 ### Added
 
 - A 201 with a zero-byte body that carries `Idempotency-Response-Unavailable:
