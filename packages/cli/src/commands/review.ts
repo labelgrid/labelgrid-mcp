@@ -109,6 +109,13 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+/** Whether an upload's response body is `{ data: { id } }`, a stored document's record. */
+function hasDocumentId(body: unknown): boolean {
+  if (!isRecord(body) || !isRecord(body.data)) return false;
+  const id = body.data.id;
+  return (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id !== '');
+}
+
 function idList(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.map((item) => String(isRecord(item) ? item.id : item));
@@ -358,7 +365,7 @@ async function uploadReviewDocument(
     );
     ctx.out.stderr.write(
       scrubSecrets(
-        `idempotency key: ${key}. If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments. A 409 \`idempotency_key_processing\` means the outcome is still being settled, which can take about 15 minutes: wait and retry the same way. A retry more than 30 minutes after the first attempt runs as a new upload, so check \`labelgrid review documents --release ${release}\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
+        `idempotency key: ${key}. If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments. A 409 \`idempotency_key_processing\` means the first attempt is still running or its outcome is still being settled, which can take 15 minutes or more: wait and retry the same way. A retry more than 30 minutes after the first attempt can run as a new upload, so check \`labelgrid review documents --release ${release}\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
         ctx.out.secrets,
       ),
     );
@@ -377,13 +384,14 @@ async function uploadReviewDocument(
       },
     );
     if ('error' in result) failWith(ctx, result.error);
-    if (result.data === null) {
-      // An empty success is never printed as `null`.
+    // An upload succeeds only with a document id; a marked replay is reported
+    // as stored, and any other success is an unknown outcome, never `null`.
+    if (result.replayUnavailable === true || !hasDocumentId(result.data)) {
       const list = `\`labelgrid review documents --release ${release}\``;
       if (result.replayUnavailable !== true) {
         failWith(ctx, {
           code: 'UNKNOWN_OUTCOME',
-          message: `The upload returned no record, so its outcome is unknown. List the release's documents with ${list} before retrying.`,
+          message: `The upload returned no document record, so its outcome is unknown. List the release's documents with ${list} before retrying.`,
           status: 0,
         });
       }

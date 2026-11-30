@@ -58,6 +58,26 @@ function slimReviewDocuments(result: ApiResult<unknown>): ApiResult<unknown> {
   };
 }
 
+/** A 204 or a body without a `data` array is not an empty inventory. */
+function requireDocumentList(result: ApiResult<unknown>): ApiResult<unknown> {
+  if (!('data' in result)) return result;
+  const body = result.data;
+  if (
+    body !== null &&
+    typeof body === 'object' &&
+    Array.isArray((body as { data?: unknown }).data)
+  ) {
+    return result;
+  }
+  return {
+    error: {
+      code: 'INVALID_RESPONSE',
+      message: 'The review documents response did not contain a document list.',
+      status: 0,
+    },
+  };
+}
+
 const getReleaseReview: ToolDef = {
   name: 'get_release_review',
   toolset: 'releases',
@@ -81,8 +101,10 @@ const getReleaseReview: ToolDef = {
   annotations: { readOnlyHint: true },
   handler: async (args, { client }) => {
     if (args.view === 'documents') {
-      return slimReviewDocuments(
-        await client.get(`/releases/${args.release_id}/review-documents`, { view: 'summary' }),
+      return requireDocumentList(
+        slimReviewDocuments(
+          await client.get(`/releases/${args.release_id}/review-documents`, { view: 'summary' }),
+        ),
       );
     }
     if (args.view === 'document_download') {
@@ -261,7 +283,7 @@ const uploadReviewDocument: ToolDef = {
   gate: 'full_write',
   title: 'Upload a review document',
   description:
-    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass review_issue_id from get_release_review view documents (answerable_issues: accepted types, scope; track scope needs track_ids). Without it: a general upload. Retry with the same key and file; on 409 idempotency_key_processing wait a few minutes. After 30 min, check view documents first.',
+    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass review_issue_id from get_release_review view documents (answerable_issues: accepted types, scope; track scope needs track_ids). Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first.',
   inputShape: {
     release_id: z.number().int().positive(),
     file_path: z.string(),
@@ -319,12 +341,22 @@ const uploadReviewDocument: ToolDef = {
 
 const DOCUMENT_LIST = 'get_release_review view documents';
 
+/** Whether an upload's response body is `{ data: { id } }`, a stored document's record. */
+function hasDocumentId(body: unknown): boolean {
+  if (body === null || typeof body !== 'object') return false;
+  const doc = (body as { data?: unknown }).data;
+  if (doc === null || typeof doc !== 'object') return false;
+  const id = (doc as { id?: unknown }).id;
+  return (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id !== '');
+}
+
 /**
- * An empty success is never passed on as `null`: a replay the API marks as
- * stored without its record becomes a receipt, any other one an error.
+ * An upload succeeds only with a document id. A replay the API marks as stored
+ * without its record becomes a receipt; any other success is an error.
  */
 function receiptOrOutcome(result: ApiResult<unknown>, releaseId: number): ApiResult<unknown> {
-  if (!('data' in result) || result.data !== null) return result;
+  if (!('data' in result)) return result;
+  if (result.replayUnavailable !== true && hasDocumentId(result.data)) return result;
   if (result.replayUnavailable === true) {
     return {
       data: {
@@ -338,7 +370,7 @@ function receiptOrOutcome(result: ApiResult<unknown>, releaseId: number): ApiRes
   return {
     error: {
       code: 'UNKNOWN_OUTCOME',
-      message: `The upload returned no record, so its outcome is unknown. List the release's documents with ${DOCUMENT_LIST} before retrying.`,
+      message: `The upload returned no document record, so its outcome is unknown. List the release's documents with ${DOCUMENT_LIST} before retrying.`,
       status: 0,
     },
   };

@@ -363,6 +363,15 @@ describe('review documents', () => {
     });
     expect(below.stdout).toContain('  documents on the release: 19 of 20\n');
     expect(below.stdout).not.toContain('at the limit');
+    // A release can hold more than the limit; it is still at the limit.
+    const over = await runReal(['review', 'documents', '--release', '55'], {
+      env: ENV,
+      fetch: () => json({ ...twenty, data: [...twenty.data, { ...twenty.data[0], id: 999 }] }),
+    });
+    expect(over.stdout).toContain('  documents on the release: 21 of 20\n');
+    expect(over.stdout).toContain(
+      '  at the limit: only an upload answering a listed request is accepted.\n',
+    );
   });
 });
 
@@ -430,10 +439,10 @@ describe('review upload-document', () => {
       "If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments.",
     );
     expect(r.stderr).toContain(
-      'A 409 `idempotency_key_processing` means the outcome is still being settled, which can take about 15 minutes: wait and retry the same way.',
+      'A 409 `idempotency_key_processing` means the first attempt is still running or its outcome is still being settled, which can take 15 minutes or more: wait and retry the same way.',
     );
     expect(r.stderr).toContain(
-      'A retry more than 30 minutes after the first attempt runs as a new upload, so check `labelgrid review documents --release 55` first.',
+      'A retry more than 30 minutes after the first attempt can run as a new upload, so check `labelgrid review documents --release 55` first.',
     );
   });
 
@@ -469,23 +478,36 @@ describe('review upload-document', () => {
       });
     });
 
-    it('an unmarked empty 201 is UNKNOWN_OUTCOME and exits 1, in both modes', async () => {
-      for (const flags of [[], ['--json']]) {
-        const r = await runReal([...flags, '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
-          env: ENV,
-          fetch: () => new Response(null, { status: 201 }),
-        });
-        expect(r.code).toBe(1);
-        expect(r.stderr).toContain('UNKNOWN_OUTCOME');
-        expect(r.stderr).toContain('`labelgrid review documents --release 55`');
-        expect(r.stdout).not.toBe('null\n');
-        if (flags.length > 0) {
-          expect(JSON.parse(r.stdout).error.code).toBe('UNKNOWN_OUTCOME');
+    it('any other success without a document id is UNKNOWN_OUTCOME and exits 1, in both modes', async () => {
+      const responses: Array<() => Response> = [
+        () => new Response(null, { status: 201 }),
+        () => new Response(null, { status: 200 }),
+        () => new Response(null, { status: 204 }),
+        () => new Response('null', { status: 201 }),
+        () => json({ data: null }, 201),
+        () => json({}, 201),
+        () => json({ data: { type: 'rights_proof' } }, 201),
+      ];
+      for (const make of responses) {
+        for (const flags of [[], ['--json']]) {
+          const r = await runReal([...flags, '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+            env: ENV,
+            fetch: make,
+          });
+          expect(r.code).toBe(1);
+          expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+          expect(r.stderr).toContain('`labelgrid review documents --release 55`');
+          if (flags.length > 0) {
+            expect(JSON.parse(r.stdout).error.code).toBe('UNKNOWN_OUTCOME');
+          } else {
+            expect(r.stdout).toBe('');
+          }
         }
       }
     });
   });
 
+  // A regression guard: the error path printed this before the empty-success handling too.
   it('--json: a 409 idempotency_key_processing is a parseable error with its code and status', async () => {
     const r = await runReal(['--json', '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
       env: ENV,
@@ -498,7 +520,8 @@ describe('review upload-document', () => {
   });
 
   it('passes the key, the 20 MiB limit and the identity of the file it sends to core', async () => {
-    const stub = makeStubClient({ result: created });
+    // The client's result carries the API body, `{ data: { id, … } }`.
+    const stub = makeStubClient({ result: { data: created } });
     const record = stub.client.postMultipart.bind(stub.client);
     let atCall: { dev: bigint; ino: bigint; bytes: string } | undefined;
     stub.client.postMultipart = (async (

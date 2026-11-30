@@ -215,7 +215,34 @@ describe('get_release_review view documents', () => {
     const result = toToolResult(r);
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text.length).toBeLessThan(400_000);
-    expect((JSON.parse(result.content[0].text).data as unknown[]).length).toBe(20);
+    // Every row, with all 200 track ids, comes through unchanged.
+    expect(JSON.parse(result.content[0].text).data).toEqual(rows);
+  });
+
+  it('a 204 or a body without a data array is INVALID_RESPONSE, never an empty list', async () => {
+    for (const make of [
+      () => new Response(null, { status: 204 }),
+      () => new Response(JSON.stringify({}), { status: 200 }),
+      () => new Response(JSON.stringify({ upload }), { status: 200 }),
+      () => new Response(JSON.stringify({ data: 'not a list', upload }), { status: 200 }),
+    ]) {
+      const fetchFn = vi.fn(async () => make());
+      const ctx = {
+        ...harness().ctx,
+        client: new LabelGridClient({
+          baseUrl: 'https://api.example.test/api/public',
+          token: 'tok',
+          fetchFn: fetchFn as unknown as typeof fetch,
+          version: 't',
+        }),
+      };
+      const r = await byName('get_release_review').handler(
+        { release_id: 55, view: 'documents' },
+        ctx,
+      );
+      expect('error' in r && r.error.code).toBe('INVALID_RESPONSE');
+      expect(toToolResult(r).isError).toBe(true);
+    }
   });
 
   it('by default keeps upload whole and reduces each document tracks to track_ids', async () => {
@@ -572,10 +599,23 @@ describe('upload_review_document', () => {
     }
   });
 
-  it('describes a 409 idempotency_key_processing and the 30-minute check', () => {
+  it('a success without a document id → UNKNOWN_OUTCOME', async () => {
+    for (const body of ['null', '{"data":null}', '{}', '{"data":{}}', '{"data":{"id":""}}']) {
+      const ctx = rawCtx(() => new Response(body, { status: 201 }));
+      const r = await tool().handler(
+        { release_id: 55, file_path: pdf, type: 'rights_proof', idempotency_key: KEY },
+        ctx,
+      );
+      expect('error' in r && r.error.code).toBe('UNKNOWN_OUTCOME');
+      expect('error' in r && r.error.message).toContain('get_release_review view documents');
+    }
+  });
+
+  it('describes the retry rule, a 409 idempotency_key_processing and the 30-minute check', () => {
     const desc = tool().description;
-    expect(desc).toContain('409');
-    expect(desc).toContain('30 min');
+    expect(desc).toContain('Retry with the same token, key, file and arguments;');
+    expect(desc).toContain('on 409 idempotency_key_processing, wait and retry (can take 15+ min).');
+    expect(desc).toContain('After 30 min, check view documents first.');
   });
 
   it('describes answering a request, a general upload, the retry rule and the limits', () => {
@@ -584,7 +624,7 @@ describe('upload_review_document', () => {
     expect(desc).toContain('answerable_issues');
     expect(desc).toContain('track_ids');
     expect(desc.toLowerCase()).toContain('general');
-    expect(desc.toLowerCase()).toContain('same key');
+    expect(desc.toLowerCase()).toContain('same token, key, file and arguments');
     expect(desc).toMatch(/PDF/);
     expect(desc).toContain('20 MB');
   });

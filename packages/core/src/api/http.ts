@@ -33,11 +33,15 @@ export type ApiError = {
 };
 
 /**
- * `replayUnavailable` is set only on a 201 with an empty body that carries
- * `Idempotency-Response-Unavailable: true`: a replayed request whose stored
- * response kept no body. The request ran; its record was not returned.
+ * The marked replay is its own member: a 201 with a zero-byte body that carries
+ * `Idempotency-Response-Unavailable: true`, a replayed request whose stored
+ * response kept no body. The request ran; its record was not returned, so its
+ * `data` is always null.
  */
-export type ApiResult<T = unknown> = { data: T; replayUnavailable?: true } | { error: ApiError };
+export type ApiResult<T = unknown> =
+  | { data: T; replayUnavailable?: undefined }
+  | { data: null; replayUnavailable: true }
+  | { error: ApiError };
 
 /**
  * The outcome of a raw authenticated GET: either the live {@link Response} (for
@@ -460,9 +464,9 @@ export class LabelGridClient {
     // the counter crosses the ceiling — never buffering the whole oversized body.
     // The request timeout keeps running while the body streams, so a read can
     // also abort here — map that to the same structured TIMEOUT.
-    let text: string | { error: ApiError };
+    let read: { text: string; bytes: number } | { error: ApiError };
     try {
-      text = await this.readBody(res, tooLarge as { error: ApiError });
+      read = await this.readBody(res, tooLarge as { error: ApiError });
     } catch (err) {
       if (
         err instanceof DOMException &&
@@ -484,9 +488,10 @@ export class LabelGridClient {
         },
       };
     }
-    if (typeof text !== 'string') {
-      return text; // the bounded reader returned the too-large error result
+    if ('error' in read) {
+      return read; // the bounded reader returned the too-large error result
     }
+    const { text, bytes } = read;
     let body: unknown = null;
     if (text.length > 0) {
       try {
@@ -499,10 +504,10 @@ export class LabelGridClient {
     if (res.ok) {
       if (
         res.status === 201 &&
-        text.length === 0 &&
+        bytes === 0 &&
         res.headers.get('Idempotency-Response-Unavailable')?.trim().toLowerCase() === 'true'
       ) {
-        return { data: null as T, replayUnavailable: true };
+        return { data: null, replayUnavailable: true };
       }
       return { data: body as T };
     }
@@ -511,13 +516,14 @@ export class LabelGridClient {
 
   /**
    * Reads a response body with the byte ceiling enforced mid-stream. Returns
-   * the decoded text, or the supplied too-large error result when the ceiling
-   * is crossed. Abort/timeout rejections propagate to the caller for mapping.
+   * the decoded text and the number of bytes read (a BOM the decoder drops is
+   * still counted), or the supplied too-large error result when the ceiling is
+   * crossed. Abort/timeout rejections propagate to the caller for mapping.
    */
   private async readBody(
     res: Response,
     tooLarge: { error: ApiError },
-  ): Promise<string | { error: ApiError }> {
+  ): Promise<{ text: string; bytes: number } | { error: ApiError }> {
     if (res.body) {
       const reader = res.body.getReader();
       const chunks: Uint8Array[] = [];
@@ -546,15 +552,16 @@ export class LabelGridClient {
         merged.set(chunk, offset);
         offset += chunk.byteLength;
       }
-      return new TextDecoder('utf-8').decode(merged);
+      return { text: new TextDecoder('utf-8').decode(merged), bytes: total };
     }
     // No readable stream (some test stubs) — fall back to text() and measure
     // the true byte length as a backstop (multi-byte chars exceed char count).
     const text = await res.text();
-    if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes > MAX_RESPONSE_BYTES) {
       return tooLarge;
     }
-    return text;
+    return { text, bytes };
   }
 
   get<T>(path: string, query?: Record<string, unknown>): Promise<ApiResult<T>> {

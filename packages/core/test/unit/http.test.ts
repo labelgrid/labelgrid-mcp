@@ -184,10 +184,31 @@ describe('LabelGridClient replayed response without a record', () => {
           headers: { 'Idempotency-Response-Unavailable': 'false' },
         }),
     ],
+    [
+      'a 201 whose body is only a UTF-8 BOM, with the header',
+      () =>
+        new Response(new Uint8Array([0xef, 0xbb, 0xbf]), {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'true' },
+        }),
+    ],
   ])('%s is not marked', async (_name, make) => {
     const r = await post(make());
     expect(r).toEqual({ data: null });
     expect('replayUnavailable' in r).toBe(false);
+  });
+
+  it('types a marked replay as its own member, whose data is null', () => {
+    // Checked by the compiler, never run: on a marked replay `data` is null.
+    const read = (r: ApiResult<{ id: number }>): number | undefined => {
+      if (!('data' in r)) return undefined;
+      if (r.replayUnavailable === true) {
+        // @ts-expect-error a marked replay carries no record
+        return r.data.id;
+      }
+      return r.data.id;
+    };
+    expect(typeof read).toBe('function');
   });
 });
 
