@@ -170,3 +170,926 @@ export const PENDING_DOCS: Record<string, string> = {
   'GET /releases/{release}/profile-protection': 'get_release_profile_protection',
   'GET /tracks/{track}/files/{assetType}/download-url': 'get_asset',
 };
+
+/**
+ * Constraint drift manifest, read by the API-coverage drift check
+ * (scripts/check-api-coverage.mjs → scripts/lib/constraint-drift.mjs).
+ *
+ * A binding ties an API input of a covered operation to the tool field that
+ * supplies it, and names the constraints (`expect`) both sides must carry and
+ * agree on. An input is `<in>:<name>` (`query:metrics[]`) or
+ * `body(<media type>):<property path>`; `wire` repeats the API input name the
+ * tool's handler sends. `toolOnly` lists values the tool accepts that the API
+ * normalises before validating. `toolLimits` declares a tool-side bound the API
+ * document does not carry, with the value it was reviewed at: the check lists
+ * it while the tool still sets that value and fails when the value changes. For
+ * `items`, the value is the constraint set of the array items
+ * (`{ minimum: 1 }`).
+ */
+export interface ToolLimit {
+  value: number | Record<string, unknown>;
+  reason: string;
+}
+
+export interface ConstraintBinding {
+  op: string;
+  input: string;
+  tool: string;
+  field: string;
+  wire: string;
+  expect: Array<
+    | 'enum'
+    | 'minimum'
+    | 'maximum'
+    | 'exclusiveMinimum'
+    | 'exclusiveMaximum'
+    | 'minItems'
+    | 'maxItems'
+  >;
+  toolOnly?: string[];
+  toolLimits?: Record<string, ToolLimit>;
+}
+
+/** `APPLE_MUSIC` is accepted as an alias and normalised to `ITUNES` before validation. */
+const PLATFORM_ALIAS = ['APPLE_MUSIC'];
+
+const analyticsFilters = (op: string, tool: string): ConstraintBinding[] => [
+  {
+    op,
+    input: 'query:filter[platform]',
+    tool,
+    field: 'platform',
+    wire: 'filter[platform]',
+    expect: ['enum'],
+    toolOnly: PLATFORM_ALIAS,
+  },
+  {
+    op,
+    input: 'query:filter[ugc_platform]',
+    tool,
+    field: 'ugc_platform',
+    wire: 'filter[ugc_platform]',
+    expect: ['enum'],
+  },
+];
+
+export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
+  {
+    op: 'GET /analytics/summary',
+    input: 'query:metrics[]',
+    tool: 'get_analytics',
+    field: 'metrics',
+    wire: 'metrics[]',
+    expect: ['enum'],
+    toolLimits: {
+      minItems: { value: 1, reason: 'at least one section is required' },
+      maxItems: {
+        value: 49,
+        reason: 'one entry per section key, the whole catalog in one request',
+      },
+    },
+  },
+  ...analyticsFilters('GET /analytics/summary', 'get_analytics'),
+  ...analyticsFilters('GET /analytics/leaderboards', 'get_analytics_rankings'),
+  ...analyticsFilters('GET /analytics/placements', 'get_analytics_rankings'),
+  {
+    op: 'GET /analytics/leaderboards',
+    input: 'query:type',
+    tool: 'get_analytics_rankings',
+    field: 'type',
+    wire: 'type',
+    expect: ['enum'],
+  },
+  {
+    op: 'GET /analytics/leaderboards',
+    input: 'query:limit',
+    tool: 'get_analytics_rankings',
+    field: 'limit',
+    wire: 'limit',
+    expect: ['minimum', 'maximum'],
+  },
+  {
+    op: 'GET /analytics/placements',
+    input: 'query:limit',
+    tool: 'get_analytics_rankings',
+    field: 'limit',
+    wire: 'limit',
+    expect: ['minimum', 'maximum'],
+  },
+  {
+    op: 'GET /analytics/summary',
+    input: 'query:filter[release_id]',
+    tool: 'get_analytics',
+    field: 'release_id',
+    wire: 'filter[release_id]',
+    expect: ['minimum'],
+  },
+  ...['GET /analytics/leaderboards', 'GET /analytics/placements'].flatMap(
+    (op): ConstraintBinding[] => [
+      {
+        op,
+        input: 'query:filter[release_id]',
+        tool: 'get_analytics_rankings',
+        field: 'release_id',
+        wire: 'filter[release_id]',
+        expect: ['minimum'],
+      },
+      {
+        op,
+        input: 'query:filter[label_id]',
+        tool: 'get_analytics_rankings',
+        field: 'label_id',
+        wire: 'filter[label_id]',
+        expect: ['minimum'],
+      },
+    ],
+  ),
+  {
+    op: 'GET /stream-radar/flags',
+    input: 'query:page',
+    tool: 'query_artificial_streaming',
+    field: 'page',
+    wire: 'page',
+    expect: ['minimum'],
+  },
+  {
+    op: 'POST /tracks/{track}/licenses',
+    input: 'body(multipart/form-data):type',
+    tool: 'manage_track_license',
+    field: 'type',
+    wire: 'type',
+    expect: ['enum'],
+  },
+  ...['POST /tracks/{track}/licenses', 'POST /tracks/{track}/licenses/{trackLicense}'].map(
+    (op): ConstraintBinding => ({
+      op,
+      input: 'body(multipart/form-data):license_provider',
+      tool: 'manage_track_license',
+      field: 'license_provider',
+      wire: 'license_provider',
+      expect: ['enum'],
+    }),
+  ),
+  {
+    op: 'POST /labels/{label}/enable-beatport',
+    input: 'body(application/json):beatport_genres',
+    tool: 'enable_beatport',
+    field: 'beatport_genres',
+    wire: 'beatport_genres',
+    expect: ['minItems'],
+  },
+  {
+    op: 'POST /releases/{release}/review-documents',
+    input: 'body(multipart/form-data):type',
+    tool: 'upload_review_document',
+    field: 'type',
+    wire: 'type',
+    expect: ['enum'],
+  },
+  {
+    op: 'POST /releases/{release}/review-documents',
+    input: 'body(multipart/form-data):track_ids',
+    tool: 'upload_review_document',
+    field: 'track_ids',
+    wire: 'track_ids',
+    expect: ['maxItems'],
+    toolLimits: {
+      minItems: { value: 1, reason: 'an empty list is refused locally; omit track_ids instead' },
+      items: { value: { minimum: 1 }, reason: 'track ids are positive integers' },
+    },
+  },
+];
+
+/**
+ * API inputs with a constraint that no tool field pins, keyed `<op> <input>`.
+ * `reviewed` is a digest of the API constraint as last reviewed. `reviewedTool`
+ * is a digest of the tool side: the forwarded field's whole schema shape, or,
+ * for a `not-sent` input, the tool's sorted field paths at every depth (a new
+ * field may start sending it). A change on either side fails the check, which prints
+ * the new digest, until the entry is reviewed again.
+ * `node scripts/check-api-coverage.mjs --report-unaccounted` lists the inputs
+ * that have no entry yet.
+ */
+export const CONSTRAINT_UNPINNED: Record<
+  string,
+  {
+    tool: string;
+    field?: string;
+    mode: 'forwarded' | 'not-sent';
+    reviewed: string;
+    reviewedTool: string;
+    reason: string;
+  }
+> = {
+  'GET /analytics/summary query:limit': {
+    tool: 'get_analytics',
+    field: 'limit',
+    mode: 'forwarded',
+    reviewed: 'sha256:e124f13a75b1a367',
+    reviewedTool: 'sha256:99ec9034ff69cd5e',
+    reason: 'the tool does not cap `limit`; the API refuses a larger value',
+  },
+  'GET /analytics/summary query:filter[label_id]': {
+    tool: 'get_analytics',
+    mode: 'not-sent',
+    reviewed: 'sha256:2eef2910a3ce1244',
+    reviewedTool: 'sha256:ec639a773fb855e8',
+    reason: 'the summary tool sends no label filter',
+  },
+  'GET /tracks/{track}/files/{fileType} path:fileType': {
+    tool: 'get_asset',
+    field: 'asset',
+    mode: 'forwarded',
+    reviewed: 'sha256:93b56113e0141ad7',
+    reviewedTool: 'sha256:695447de044721f6',
+    reason: 'routed: the tool maps its `asset` value to this path segment',
+  },
+  'GET /releases/{release}/files/{assetType} path:assetType': {
+    tool: 'get_asset',
+    field: 'asset',
+    mode: 'forwarded',
+    reviewed: 'sha256:02522c258ec0ab53',
+    reviewedTool: 'sha256:695447de044721f6',
+    reason: 'routed: the tool maps its `asset` value to this path segment',
+  },
+  'GET /stream-radar/flags query:per_page': {
+    tool: 'query_artificial_streaming',
+    field: 'per_page',
+    mode: 'forwarded',
+    reviewed: 'sha256:58ec82306dc932d6',
+    reviewedTool: 'sha256:99ec9034ff69cd5e',
+    reason: 'the tool does not cap `per_page`; the API refuses a larger value',
+  },
+  'GET /statements query:group_by': {
+    tool: 'query_financials',
+    field: 'group_by',
+    mode: 'forwarded',
+    reviewed: 'sha256:bbeaf472470c53fa',
+    reviewedTool: 'sha256:00404e686415370f',
+    reason: 'forwarded as given; the API validates it',
+  },
+  'GET /transactions query:group_by': {
+    tool: 'query_financials',
+    field: 'group_by',
+    mode: 'forwarded',
+    reviewed: 'sha256:bbeaf472470c53fa',
+    reviewedTool: 'sha256:00404e686415370f',
+    reason: 'forwarded as given; the API validates it',
+  },
+  'GET /royalties/breakdown query:per_page': {
+    tool: 'query_financials',
+    field: 'per_page',
+    mode: 'forwarded',
+    reviewed: 'sha256:ea25e00a5690b84c',
+    reviewedTool: 'sha256:99ec9034ff69cd5e',
+    reason: 'the tool does not cap `per_page`; the API refuses a larger value',
+  },
+  'GET /royalties/artificial-streams query:dsp': {
+    tool: 'query_artificial_streaming',
+    field: 'filters',
+    mode: 'forwarded',
+    reviewed: 'sha256:f55d7629cf316f71',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `filters`; the API validates it',
+  },
+  'GET /royalties/artificial-streams query:release_id': {
+    tool: 'query_artificial_streaming',
+    field: 'filters',
+    mode: 'forwarded',
+    reviewed: 'sha256:2eef2910a3ce1244',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `filters`; the API validates it',
+  },
+  'GET /royalties/artificial-streams query:per_page': {
+    tool: 'query_artificial_streaming',
+    field: 'per_page',
+    mode: 'forwarded',
+    reviewed: 'sha256:ea25e00a5690b84c',
+    reviewedTool: 'sha256:99ec9034ff69cd5e',
+    reason: 'the tool does not cap `per_page`; the API refuses a larger value',
+  },
+  'POST /labels body(application/json):default_label_share': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:7cd488e327452a59',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /labels/{label} body(application/json):default_label_share': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:7cd488e327452a59',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /labels/{label}/images/{imageType} path:imageType': {
+    tool: 'upload_image',
+    field: 'target',
+    mode: 'forwarded',
+    reviewed: 'sha256:c55754d090125204',
+    reviewedTool: 'sha256:dfe714687c110716',
+    reason: 'routed: the tool maps its `target` value to this path segment',
+  },
+  'POST /artists body(application/json):writers[].percentage_share': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /artists body(application/json):contributors[].ai_contribution': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:0bcdcea90995f425',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /artists/{artist} body(application/json):writers[].percentage_share': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /artists/{artist} body(application/json):contributors[].ai_contribution': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:0bcdcea90995f425',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):content_type': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3064ad7d2bb4934b',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):artists[].position': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:2eef2910a3ce1244',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):artwork_ai_usage': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):cline_year': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):pline_year': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):explicit': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):dsp_configs[].rights_claim_behavior': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:c303457edd096c3a',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):dsp_configs[].exclusive_period': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:7778f344456edb06',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /releases body(application/json):spoken_word_subtype': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:58f6deb18be8ea04',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):content_type': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3064ad7d2bb4934b',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):artists[].position': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:2eef2910a3ce1244',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):artwork_ai_usage': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):cline_year': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):pline_year': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):explicit': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):dsp_configs[].rights_claim_behavior': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:c303457edd096c3a',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):dsp_configs[].exclusive_period': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:7778f344456edb06',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /releases/{release} body(application/json):spoken_word_subtype': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:58f6deb18be8ea04',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):disc': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:e124f13a75b1a367',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):track_num': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a3a346c8df0adf8a',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):composition_type': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a1d9d2b84b2ad781',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):artists[].position': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:2eef2910a3ce1244',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):audio_ai_usage': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):composition_ai_usage': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):video_ai_usage': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):recording_country': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:0d638d3a4cff18ce',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):commercial_samples': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:52fe08f8610961de',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):cline_year': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):pline_year': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):explicit': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):preview_start_time': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:32f9f6ef9bc62490',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):preview_length': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a97697515b6b4548',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):master_splits[].entity_type': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:24aacd61ba9899c9',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):writers[].percentage_share': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):contributors[].ai_contribution': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:0bcdcea90995f425',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):publishers[].percentage_share': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'POST /tracks body(application/json):copyright_owners[].percentage_share': {
+    tool: 'create_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):disc': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:e124f13a75b1a367',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):track_num': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a3a346c8df0adf8a',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):composition_type': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a1d9d2b84b2ad781',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):artists[].position': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:2eef2910a3ce1244',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):audio_ai_usage': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):composition_ai_usage': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):video_ai_usage': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:49f9a341d892e2e7',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):recording_country': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:0d638d3a4cff18ce',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):commercial_samples': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:52fe08f8610961de',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):cline_year': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):pline_year': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3346901e71d5fae5',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):explicit': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):preview_start_time': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:32f9f6ef9bc62490',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):preview_length': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:a97697515b6b4548',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):master_splits[].entity_type': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:24aacd61ba9899c9',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):writers[].percentage_share': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):contributors[].ai_contribution': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:0bcdcea90995f425',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):publishers[].percentage_share': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PATCH /tracks/{track} body(application/json):copyright_owners[].percentage_share': {
+    tool: 'update_catalog_item',
+    field: 'fields',
+    mode: 'forwarded',
+    reviewed: 'sha256:3f51d70d636e545e',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `fields`; the API validates it',
+  },
+  'PUT /releases/{release}/landing-config body(application/json):links_page_enabled': {
+    tool: 'manage_release_links',
+    field: 'config',
+    mode: 'forwarded',
+    reviewed: 'sha256:a6c2735faa0b4802',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `config`; the API validates it',
+  },
+  'PUT /releases/{release}/landing-config body(application/json):config_mode': {
+    tool: 'manage_release_links',
+    field: 'config',
+    mode: 'forwarded',
+    reviewed: 'sha256:249f462e82f92c80',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `config`; the API validates it',
+  },
+  'PUT /releases/{release}/landing-config body(application/json):page_style': {
+    tool: 'manage_release_links',
+    field: 'config',
+    mode: 'forwarded',
+    reviewed: 'sha256:d769656b431796a3',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `config`; the API validates it',
+  },
+  'PUT /releases/{release}/landing-config body(application/json):pre_order_links': {
+    tool: 'manage_release_links',
+    field: 'config',
+    mode: 'forwarded',
+    reviewed: 'sha256:7107ca4a743ba9ee',
+    reviewedTool: 'sha256:31b84d65b2ac1f54',
+    reason: 'forwarded as given in `config`; the API validates it',
+  },
+  'POST /tracks/{track}/files/{fileType}/upload-url path:fileType': {
+    tool: 'upload_asset',
+    field: 'target',
+    mode: 'forwarded',
+    reviewed: 'sha256:93b56113e0141ad7',
+    reviewedTool: 'sha256:a2cba598bc93385a',
+    reason: 'routed: the tool maps its `target` value to this path segment',
+  },
+  'PUT /tracks/{track}/files/{fileType} path:fileType': {
+    tool: 'upload_asset',
+    field: 'target',
+    mode: 'forwarded',
+    reviewed: 'sha256:93b56113e0141ad7',
+    reviewedTool: 'sha256:a2cba598bc93385a',
+    reason: 'routed: the tool maps its `target` value to this path segment',
+  },
+  'DELETE /tracks/{track}/files/{fileType} path:fileType': {
+    tool: 'delete_asset',
+    field: 'target',
+    mode: 'forwarded',
+    reviewed: 'sha256:93b56113e0141ad7',
+    reviewedTool: 'sha256:726542003b2105b6',
+    reason: 'routed: the tool maps its `target` value to this path segment',
+  },
+  'POST /releases/{release}/files/{assetType}/upload-url path:assetType': {
+    tool: 'upload_asset',
+    field: 'target',
+    mode: 'forwarded',
+    reviewed: 'sha256:02522c258ec0ab53',
+    reviewedTool: 'sha256:a2cba598bc93385a',
+    reason: 'routed: the tool maps its `target` value to this path segment',
+  },
+  'PUT /releases/{release}/files/{assetType} path:assetType': {
+    tool: 'upload_asset',
+    field: 'target',
+    mode: 'forwarded',
+    reviewed: 'sha256:02522c258ec0ab53',
+    reviewedTool: 'sha256:a2cba598bc93385a',
+    reason: 'routed: the tool maps its `target` value to this path segment',
+  },
+  'DELETE /releases/{release}/files/{assetType} path:assetType': {
+    tool: 'delete_asset',
+    field: 'target',
+    mode: 'forwarded',
+    reviewed: 'sha256:02522c258ec0ab53',
+    reviewedTool: 'sha256:726542003b2105b6',
+    reason: 'routed: the tool maps its `target` value to this path segment',
+  },
+};
+
+/**
+ * Tool fields whose enum or upper bound is the tool's own (a mode selector, a
+ * routing choice, an output format), keyed `<tool>.<field>`. A field in a form
+ * the check cannot compare (a union, for instance) also pins `reviewedTool`, a
+ * digest of its whole schema shape, so a later change to it fails the check.
+ */
+export type ToolLocalEntry = string | { reason: string; reviewedTool: string };
+
+export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
+  'get_account.view': 'selects which account read to run',
+  'list_reference_data.type': 'selects which reference list to read',
+  'search_catalog.entity': 'selects the catalog endpoint',
+  'search_catalog.response_format': 'output projection',
+  'get_catalog_item.entity': 'selects the catalog endpoint',
+  'get_catalog_item.response_format': 'output projection',
+  'create_catalog_item.entity': 'selects the catalog endpoint',
+  'update_catalog_item.entity': 'selects the catalog endpoint',
+  'delete_catalog_item.entity': 'selects the catalog endpoint',
+  'get_asset.parent': 'selects the asset endpoint',
+  'get_asset.mode': 'selects the asset endpoint',
+  'get_release_review.view': 'selects which review read to run',
+  'get_release_review.response_format': 'output projection',
+  'get_delivery_queue.response_format': 'output projection',
+  'run_release_checks.check': 'selects which check endpoint to call',
+  'manage_release_links.action': 'selects the request method',
+  'get_analytics_rankings.view': 'selects leaderboards or placements',
+  'query_artificial_streaming.view': 'selects the endpoint',
+  'query_artificial_streaming.response_format': 'output projection',
+  'query_financials.view': 'selects the endpoint',
+  'query_financials.response_format': 'output projection',
+  'download_statement.format': 'selects the download endpoint',
+  'list_webhooks.view': 'selects which webhook read to run',
+  'manage_webhook.action': 'selects the request method',
+  'manage_track_license.action': 'selects the request method',
+  'upload_review_document.review_issue_id': {
+    reason: 'a decimal string or a safe integer, sent as a string; the API sets no range on it',
+    reviewedTool: 'sha256:c1c42907a6704a30',
+  },
+};
