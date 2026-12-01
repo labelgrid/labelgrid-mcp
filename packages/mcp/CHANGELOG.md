@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-11-30
+
 ### Changed
 
 - `get_release_review` view `documents` requests the API's summary view, so
