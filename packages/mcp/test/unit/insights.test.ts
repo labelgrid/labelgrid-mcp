@@ -2,6 +2,7 @@ import { LabelGridClient } from '@labelgrid/core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../../src/config.js';
+import { CONSTRAINT_BINDINGS } from '../../src/coverage.js';
 import { insightsTools } from '../../src/tools/insights.js';
 import type { ToolContext, ToolDef } from '../../src/tools/types.js';
 
@@ -519,5 +520,78 @@ describe('query_artificial_streaming', () => {
       ctx,
     );
     expect('data' in r && r.data).toEqual(payload);
+  });
+});
+
+describe('constraint bindings send each field under its wire key', () => {
+  // Every bound field carries a distinct sentinel, so a binding that names the
+  // wrong field, or the wrong wire key, reads another field's value.
+  const SENTINEL: Record<string, unknown> = {
+    metrics: ['downloads'],
+    platform: 'DEEZER',
+    ugc_platform: 'snapchat',
+    type: 'albums',
+    limit: 41,
+    release_id: 42,
+    label_id: 43,
+    page: 44,
+  };
+  const insightsBindings = CONSTRAINT_BINDINGS.filter((b) =>
+    insightsTools.some((t) => t.name === b.tool),
+  );
+
+  async function sentParams(b: (typeof CONSTRAINT_BINDINGS)[number]): Promise<URL> {
+    const path = b.op.slice(b.op.indexOf(' ') + 1);
+    const args: Record<string, unknown> = {
+      start_date: '2026-01-01',
+      end_date: '2026-01-31',
+      metrics: ['streams'],
+    };
+    if (b.tool === 'get_analytics_rankings') {
+      args.view = path.endsWith('/leaderboards') ? 'leaderboards' : 'placements';
+      args.type = 'tracks';
+    }
+    if (b.tool === 'query_artificial_streaming') {
+      args.view = 'flags';
+      args.per_page = 25;
+    }
+    for (const [field, value] of Object.entries(SENTINEL)) {
+      if (field !== 'metrics' && field in byName(b.tool).inputShape) args[field] = value;
+    }
+    args[b.field] = SENTINEL[b.field];
+    const { fetchFn, ctx } = harness();
+    await byName(b.tool).handler(args, ctx);
+    const url = new URL(String(fetchFn.mock.calls[fetchFn.mock.calls.length - 1][0]));
+    expect(url.pathname).toBe(`/api/public${path}`);
+    return url;
+  }
+
+  const expected = (field: string) => {
+    const v = SENTINEL[field];
+    return Array.isArray(v) ? v.map(String) : [String(v)];
+  };
+
+  it('covers every insights binding', () => {
+    expect(insightsBindings.length).toBeGreaterThanOrEqual(16);
+    for (const b of insightsBindings) expect(b.field in SENTINEL).toBe(true);
+  });
+
+  for (const b of insightsBindings) {
+    it(`${b.op} ${b.input} ← ${b.tool}.${b.field}`, async () => {
+      const url = await sentParams(b);
+      expect(url.searchParams.getAll(b.wire)).toEqual(expected(b.field));
+    });
+  }
+
+  it('the per-binding check fails a binding whose field is swapped with another field', async () => {
+    const b = insightsBindings.find(
+      (x) => x.tool === 'get_analytics_rankings' && x.field === 'release_id',
+    );
+    if (!b) throw new Error('release_id binding not found');
+    const swapped = { ...b, field: 'label_id' };
+    const url = await sentParams(swapped);
+    // The wire key carries release_id's sentinel, not the swapped field's.
+    expect(url.searchParams.getAll(swapped.wire)).not.toEqual(expected(swapped.field));
+    expect(url.searchParams.getAll(swapped.wire)).toEqual(expected('release_id'));
   });
 });

@@ -4,8 +4,9 @@
  *   quality-report --release <id>  — the Preflight QC report ([--refresh] re-runs
  *                                    the checks first; the server budgets refreshes)
  *   note --issue <id> --text <t>   — attach a note to a review issue
- *   documents --release <id>       — the release's review documents, and the open
- *                                    requests an upload can answer
+ *   documents --release <id>       — the release's review documents, each with
+ *                                    the ids of the tracks it covers, and the
+ *                                    open requests an upload can answer
  *   upload-document --release <id> --file <path> --type <type>
  *                  [--issue <id>] [--tracks <ids>] [--idempotency-key <key>]
  *                                  — upload a review document (confirmed); a
@@ -42,7 +43,7 @@ import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
 import { fileExistsError, validateOutPath } from '../downloads.js';
 import type { Output } from '../output.js';
-import { printData, renderTable, scrubSecrets } from '../output.js';
+import { printData, printLine, renderTable, scrubSecrets } from '../output.js';
 import { DECIMAL_ID, failWith, requireId, requireRecordRef, runApi } from '../run.js';
 import { downloadUrlInvalid, saveSignedDownload, usableDownloadUrl } from './download.js';
 
@@ -108,6 +109,13 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+/** Whether an upload's response body is `{ data: { id } }`, a stored document's record. */
+function hasDocumentId(body: unknown): boolean {
+  if (!isRecord(body) || !isRecord(body.data)) return false;
+  const id = body.data.id;
+  return (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id !== '');
+}
+
 function idList(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.map((item) => String(isRecord(item) ? item.id : item));
@@ -122,14 +130,16 @@ function scopeText(issue: Record<string, unknown>): string {
 }
 
 /**
- * Human rendering of `GET /releases/{id}/review-documents`: the document rows,
- * then the upload state and each request an upload can answer. Reads only the
- * fields it knows; anything else in the response is ignored here (`--json`
- * prints it all).
+ * Human rendering of `GET /releases/{id}/review-documents?view=summary`: the
+ * document rows, each with the ids of the tracks it covers (`track_ids`, or
+ * `tracks` from an API without the summary view), then the upload state and
+ * each request an upload can answer. Reads only the fields it knows; anything
+ * else in the response is ignored here (`--json` prints it all).
  */
-function renderReviewDocuments(out: Output, payload: unknown): void {
+function renderReviewDocuments(out: Output, payload: unknown, release: string): void {
   const body = isRecord(payload) ? payload : {};
-  const docs = Array.isArray(body.data) ? body.data.filter(isRecord) : [];
+  const listed = Array.isArray(body.data) ? body.data : [];
+  const docs = listed.filter(isRecord);
   const rows = docs.map((d) => ({
     id: d.id,
     type: d.type,
@@ -139,7 +149,10 @@ function renderReviewDocuments(out: Output, payload: unknown): void {
         ? displayName(d.original_filename)
         : d.original_filename,
     size_bytes: d.size_bytes,
-    scope: d.whole_release === true ? 'whole release' : (idList(d.tracks) ?? []).join(', '),
+    scope:
+      d.whole_release === true
+        ? 'whole release'
+        : ((Array.isArray(d.track_ids) ? idList(d.track_ids) : idList(d.tracks)) ?? []).join(', '),
     uploaded_at: d.uploaded_at,
   }));
   const lines = [renderTable(rows), '', 'Upload'];
@@ -154,9 +167,14 @@ function renderReviewDocuments(out: Output, payload: unknown): void {
     if (Array.isArray(upload.accepted_types)) {
       lines.push(`  accepted_types: ${upload.accepted_types.map(String).join(', ')}`);
     }
+    if (typeof upload.max_documents === 'number') {
+      lines.push(`  documents on the release: ${listed.length} of ${upload.max_documents}`);
+    }
     if (typeof upload.documents_this_round === 'number') {
-      const max = typeof upload.max_documents === 'number' ? ` of ${upload.max_documents}` : '';
-      lines.push(`  documents this round: ${upload.documents_this_round}${max}`);
+      lines.push(`  documents this round: ${upload.documents_this_round}`);
+    }
+    if (typeof upload.max_documents === 'number' && listed.length >= upload.max_documents) {
+      lines.push('  at the limit: only an upload answering a listed request is accepted.');
     }
     if (typeof upload.max_file_bytes === 'number') {
       lines.push(`  max file size: ${upload.max_file_bytes} bytes`);
@@ -167,10 +185,9 @@ function renderReviewDocuments(out: Output, payload: unknown): void {
     if (issues.length === 0) {
       lines.push('  answerable requests: none');
     } else {
+      const despite = upload.can_upload === false ? ', even though can_upload is false' : '';
       lines.push(
-        upload.can_upload === false
-          ? '  answerable requests (an upload with --issue <id> is accepted now, even though can_upload is false):'
-          : '  answerable requests:',
+        `  answerable requests (an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request${despite}; \`labelgrid review issues --release ${release}\` shows the tracks):`,
       );
       for (const issue of issues) {
         const label =
@@ -348,27 +365,47 @@ async function uploadReviewDocument(
     );
     ctx.out.stderr.write(
       scrubSecrets(
-        `idempotency key: ${key}. If this upload's outcome is unclear, retry right away with the same --idempotency-key, the same token, file and arguments. If the retry window may have passed, check \`labelgrid review documents\` first. A 409 \`idempotency_key_processing\` means the first attempt is still running: wait and retry with the same key, or check \`labelgrid review documents\`. A new upload, such as one answering a later send-back, needs a new key.\n`,
+        `idempotency key: ${key}. If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments. A 409 \`idempotency_key_processing\` means the first attempt is still running or its outcome is still being settled, which can take 15 minutes or more: wait and retry the same way. A retry more than 30 minutes after the first attempt can run as a new upload, so check \`labelgrid review documents --release ${release}\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
         ctx.out.secrets,
       ),
     );
     const extras: Record<string, string | string[]> = { type: opts.type };
     if (issue !== undefined) extras.review_issue_id = issue;
     if (tracks !== undefined) extras.track_ids = tracks;
-    await runApi(
-      ctx,
-      ctx.client.postMultipart(
-        `/releases/${encodeURIComponent(release)}/review-documents`,
-        copy,
-        'file',
-        extras,
-        {
-          idempotencyKey: key,
-          maxBytes: REVIEW_DOCUMENT_MAX_BYTES,
-          expectIdentity: { dev: snapshot.dev, ino: snapshot.ino },
-        },
-      ),
+    const result = await ctx.client.postMultipart(
+      `/releases/${encodeURIComponent(release)}/review-documents`,
+      copy,
+      'file',
+      extras,
+      {
+        idempotencyKey: key,
+        maxBytes: REVIEW_DOCUMENT_MAX_BYTES,
+        expectIdentity: { dev: snapshot.dev, ino: snapshot.ino },
+      },
     );
+    if ('error' in result) failWith(ctx, result.error);
+    // An upload succeeds only with a document id; a marked replay is reported
+    // as stored, and any other success is an unknown outcome, never `null`.
+    if (result.replayUnavailable === true || !hasDocumentId(result.data)) {
+      const list = `\`labelgrid review documents --release ${release}\``;
+      if (result.replayUnavailable !== true) {
+        failWith(ctx, {
+          code: 'UNKNOWN_OUTCOME',
+          message: `The upload returned no document record, so its outcome is unknown. List the release's documents with ${list} before retrying.`,
+          status: 0,
+        });
+      }
+      if (ctx.out.json) {
+        printData(ctx.out, { stored: true, record_unavailable: true, release_id: release });
+      } else {
+        printLine(
+          ctx.out,
+          `stored; record not returned. List the release's documents with ${list}, and check the request's state before treating it as answered.`,
+        );
+      }
+      return;
+    }
+    printData(ctx.out, result.data);
   } finally {
     stopWatching();
     if (!removeCopy()) {
@@ -458,7 +495,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
   review
     .command('documents')
     .description(
-      "List a release's review documents and the requests an upload can answer (returned in full, within the client's response-size limit)",
+      "List a release's review documents, each with the ids of the tracks it covers, and the requests an upload can answer",
     )
     .requiredOption('--release <id>', 'the release id')
     .action(async (opts: { release: string }, cmd: Command) => {
@@ -466,6 +503,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
       const result = await ctx.client.get(
         `/releases/${encodeURIComponent(release)}/review-documents`,
+        { view: 'summary' },
       );
       if ('error' in result) failWith(ctx, result.error);
       // A 204 or a body without a document list is not an empty inventory.
@@ -480,7 +518,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
         printData(ctx.out, result.data);
         return;
       }
-      renderReviewDocuments(ctx.out, result.data);
+      renderReviewDocuments(ctx.out, result.data, release);
     });
 
   review
