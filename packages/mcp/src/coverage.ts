@@ -169,7 +169,4 @@ export const PENDING_DOCS: Record<string, string> = {
   'GET /releases/{releaseId}/delivery-status': 'get_delivery_queue',
   'GET /releases/{release}/profile-protection': 'get_release_profile_protection',
   'GET /tracks/{track}/files/{assetType}/download-url': 'get_asset',
-  'GET /releases/{release}/review-documents': 'get_release_review',
-  'GET /releases/{release}/review-documents/{reviewDocument}/download': 'get_release_review',
-  'POST /releases/{release}/review-documents': 'upload_review_document',
 };

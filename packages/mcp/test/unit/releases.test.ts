@@ -497,10 +497,11 @@ describe('review-document coverage', () => {
     'POST /releases/{release}/review-documents': 'upload_review_document',
     'GET /releases/{release}/review-documents/{reviewDocument}/download': 'get_release_review',
   };
-  it('maps the three operations in COVERAGE and lists them as pending docs', () => {
+  it('maps the three operations in COVERAGE; they are published, so none is pending', () => {
     for (const [op, toolName] of Object.entries(ops)) {
       expect(COVERAGE[op]).toBe(toolName);
-      expect(PENDING_DOCS[op]).toBe(toolName);
+      // Published in the API document: a missing route must fail the live check again.
+      expect(PENDING_DOCS[op]).toBeUndefined();
     }
   });
 });
