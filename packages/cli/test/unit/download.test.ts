@@ -1,4 +1,5 @@
 import {
+  closeSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -9,7 +10,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { Writable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { streamDownload } from '../../src/downloads.js';
 import { TEST_TOKEN, makeStubClient, run } from '../helpers.js';
 
 let dir: string;
@@ -128,7 +131,12 @@ describe('download --track', () => {
       stub: failingBodyStub(),
     });
     expect(r.code).toBe(1);
-    expect(r.stderr).toContain('WRITE_FAILED');
+    // A source-stream failure names the transfer, with fixed text, not the disk.
+    expect(r.stderr).toContain(
+      'DOWNLOAD_FAILED: The transfer from storage stopped before the file was complete.',
+    );
+    expect(r.stderr).not.toContain('connection reset');
+    expect(r.stderr).not.toContain('WRITE_FAILED');
     expect(existsSync(out)).toBe(false);
     // No `.partial-*` temp sibling remains.
     expect(readdirSync(failDir)).toEqual([]);
@@ -143,11 +151,181 @@ describe('download --track', () => {
       { stub: failingBodyStub() },
     );
     expect(r.code).toBe(1);
-    expect(r.stderr).toContain('WRITE_FAILED');
+    expect(r.stderr).toContain('DOWNLOAD_FAILED');
     // The pre-existing good file is untouched (temp+atomic-rename never truncated it).
     expect(readFileSync(out, 'utf8')).toBe('original-good-bytes');
     // Only the original file remains — no temp sibling.
     expect(readdirSync(failDir)).toEqual(['keepme.wav']);
+  });
+
+  function storageStub(response: () => Response) {
+    return makeStubClient({
+      resultFor: (method, path) =>
+        method === 'get' && path.endsWith('/download-url')
+          ? { data: { download_url: 'https://cdn.example.test/signed-file' } }
+          : undefined,
+      rawResponse: response,
+    });
+  }
+
+  it('a 204 from storage is an error and --force keeps the original file', async () => {
+    const d = mkdtempSync(join(dir, 'status204-'));
+    const out = join(d, 'keepme.wav');
+    writeFileSync(out, 'original-good-bytes');
+    const r = await run(
+      ['download', '--track', '4', '--type', 'audio_24', '--out', out, '--force'],
+      { stub: storageStub(() => new Response(null, { status: 204 })) },
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('DOWNLOAD_FAILED');
+    expect(readFileSync(out, 'utf8')).toBe('original-good-bytes');
+    expect(readdirSync(d)).toEqual(['keepme.wav']);
+  });
+
+  it('an empty 200 from storage is EMPTY_DOWNLOAD and writes no file', async () => {
+    const d = mkdtempSync(join(dir, 'empty200-'));
+    const out = join(d, 'empty.wav');
+    const r = await run(['download', '--track', '4', '--type', 'audio_24', '--out', out], {
+      stub: storageStub(() => new Response(null, { status: 200 })),
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('EMPTY_DOWNLOAD');
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it('the storage fetch does not follow redirects, and a 302 is DOWNLOAD_FAILED', async () => {
+    const d = mkdtempSync(join(dir, 'status302-'));
+    const out = join(d, 'keepme.wav');
+    writeFileSync(out, 'original-good-bytes');
+    const r = await run(
+      ['download', '--track', '4', '--type', 'audio_24', '--out', out, '--force'],
+      {
+        stub: storageStub(
+          () =>
+            new Response('<html>sign in</html>', {
+              status: 302,
+              headers: { Location: 'https://login.example.test/' },
+            }),
+        ),
+      },
+    );
+    expect(r.code).toBe(1);
+    expect((r.calls[1].args[1] as RequestInit).redirect).toBe('manual');
+    expect(r.stderr).toContain('DOWNLOAD_FAILED');
+    expect(readFileSync(out, 'utf8')).toBe('original-good-bytes');
+    expect(readdirSync(d)).toEqual(['keepme.wav']);
+  });
+
+  const SIGNED = 'https://cdn.example.test/signed-file?X-Amz-Signature=SIGdl99qq';
+  const thrown: Array<[string, string, () => Error]> = [
+    [
+      'a network error naming the URL',
+      'NETWORK_ERROR',
+      () => new TypeError(`fetch failed: ${SIGNED}`),
+    ],
+    ['a timeout', 'TIMEOUT', () => new DOMException(`timed out: ${SIGNED}`, 'TimeoutError')],
+  ];
+
+  for (const [name, code, error] of thrown) {
+    it(`a storage fetch that rejects with ${name} is ${code} and leaks no URL`, async () => {
+      const d = mkdtempSync(join(dir, 'throw-'));
+      const stub = makeStubClient({
+        resultFor: (method, path) =>
+          method === 'get' && path.endsWith('/download-url')
+            ? { data: { download_url: SIGNED } }
+            : undefined,
+        rawResponse: () => {
+          throw error();
+        },
+      });
+      for (const flags of [[], ['--json']]) {
+        const r = await run(
+          [...flags, 'download', '--track', '4', '--type', 'audio_24', '--out', join(d, 'x.wav')],
+          { stub },
+        );
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain(code);
+        for (const text of [r.stdout, r.stderr]) {
+          expect(text).not.toContain('SIGdl99qq');
+          expect(text).not.toContain('cdn.example.test');
+        }
+      }
+      expect(readdirSync(d)).toEqual([]);
+    });
+  }
+
+  it('a download_url that is not http(s) is DOWNLOAD_URL_INVALID and is not fetched', async () => {
+    const d = mkdtempSync(join(dir, 'badurl-'));
+    const stub = makeStubClient({
+      resultFor: (method, path) =>
+        method === 'get' && path.endsWith('/download-url')
+          ? { data: { download_url: 'file:///etc/passwd' } }
+          : undefined,
+    });
+    const r = await run(
+      ['download', '--track', '4', '--type', 'audio_24', '--out', join(d, 'x.wav')],
+      { stub },
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('DOWNLOAD_URL_INVALID');
+    expect(r.calls.map((c) => c.method)).toEqual(['get']);
+  });
+
+  it('a dot-segment --track is a usage error and makes no call', async () => {
+    for (const bad of ['..', '.', '4/..', 'abc', '0']) {
+      const r = await run([
+        'download',
+        '--track',
+        bad,
+        '--type',
+        'audio_16',
+        '--out',
+        join(dir, 'dot.wav'),
+      ]);
+      expect(r.code).toBe(2);
+      expect(r.calls).toHaveLength(0);
+    }
+  });
+
+  it('a track public id (a ULID) reaches the route', async () => {
+    const ulid = '01JD3X5Y7Z9ABCDEFGHJKMNPQR';
+    const r = await run(
+      ['download', '--track', ulid, '--type', 'audio_16', '--out', join(dir, 'ulid.wav')],
+      { stub: trackStub() },
+    );
+    expect(r.code).toBe(0);
+    expect(r.calls[0].args[0]).toBe(`/tracks/${ulid}/files/audio_16/download-url`);
+  });
+
+  it('a write failure during a signed-URL download stays WRITE_FAILED', async () => {
+    const d = mkdtempSync(join(dir, 'writefail-'));
+    const out = join(d, 'x.wav');
+    let pulls = 0;
+    // The body delivers one chunk and then waits: only the write side can fail.
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) controller.enqueue(new Uint8Array([1, 2, 3]));
+        return new Promise(() => {});
+      },
+    });
+    const sink = (fd: number) =>
+      new Writable({
+        write(_chunk, _enc, cb) {
+          cb(Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }));
+        },
+        destroy(err, cb) {
+          closeSync(fd);
+          cb(err);
+        },
+      });
+    const result = await streamDownload(out, body, false, undefined, {
+      requireBytes: true,
+      sourceError: { code: 'DOWNLOAD_FAILED', message: 'stopped', status: 0 },
+      openSink: sink,
+    });
+    expect('error' in result && result.error.code).toBe('WRITE_FAILED');
+    expect(readdirSync(d)).toEqual([]);
   });
 
   it('a relative --out is rejected before any call (exit 1, INVALID_PATH)', async () => {

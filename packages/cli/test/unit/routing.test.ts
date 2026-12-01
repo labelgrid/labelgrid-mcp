@@ -335,6 +335,39 @@ describe('review', () => {
       { method: 'post', args: ['/review-issues/77/notes', { note: 'fixed the split' }, undefined] },
     ]);
   });
+
+  it('a dot-segment or non-decimal id is a usage error and makes no call', async () => {
+    for (const bad of ['..', '.', '12/..', 'abc', '0']) {
+      for (const argv of [
+        ['review', 'issues', '--release', bad],
+        ['review', 'quality-report', '--release', bad],
+        ['review', 'quality-report', '--release', bad, '--refresh'],
+        ['review', 'note', '--issue', bad, '--text', 'x'],
+      ]) {
+        const r = await run(argv);
+        expect(r.code).toBe(2);
+        expect(r.calls).toHaveLength(0);
+      }
+    }
+  });
+
+  it('--release takes a public id (a ULID); --issue stays decimal', async () => {
+    const ulid = '01JD3X5Y7Z9ABCDEFGHJKMNPQR';
+    const issues = await run(['review', 'issues', '--release', ulid]);
+    expect(issues.code).toBe(0);
+    expect(issues.calls).toEqual([
+      { method: 'get', args: ['/review-issues', { release_id: ulid }] },
+    ]);
+    const qc = await run(['review', 'quality-report', '--release', ulid, '--refresh']);
+    expect(qc.code).toBe(0);
+    expect(qc.calls).toEqual([
+      { method: 'post', args: [`/releases/${ulid}/quality-report/refresh`, undefined, undefined] },
+      { method: 'get', args: [`/releases/${ulid}/quality-report`, undefined] },
+    ]);
+    const note = await run(['review', 'note', '--issue', ulid, '--text', 'x']);
+    expect(note.code).toBe(2);
+    expect(note.calls).toHaveLength(0);
+  });
 });
 
 describe('beatport enable', () => {

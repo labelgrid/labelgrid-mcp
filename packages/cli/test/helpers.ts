@@ -4,7 +4,7 @@
  * confirmation line — no live network, no real credential store.
  */
 
-import type { ApiResult } from '@labelgrid/core';
+import { type ApiResult, LabelGridClient } from '@labelgrid/core';
 import type { CliClient, ClientOpts } from '../src/context.js';
 import type { TokenStore } from '../src/credentials.js';
 import { runCli } from '../src/program.js';
@@ -53,8 +53,9 @@ export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: C
       path: string,
       filePath: string,
       fieldName: string,
-      extra?: Record<string, string>,
-    ) => record('postMultipart', [path, filePath, fieldName, extra]),
+      extra?: Record<string, string | string[]>,
+      opts?: unknown,
+    ) => record('postMultipart', [path, filePath, fieldName, extra, opts]),
     getRaw: async (path: string, query?: Record<string, unknown>) => {
       calls.push({ method: 'getRaw', args: [path, query] });
       const res = cfg.rawResponse?.(path) ?? new Response(null, { status: 200 });
@@ -149,6 +150,70 @@ export type RunResult = {
   store: TokenStore;
 };
 
+export type FetchCall = { url: string; init: RequestInit };
+
+export type RealRunOpts = {
+  env?: NodeJS.ProcessEnv;
+  /** The confirmation line; ignored when `readLine` is given. */
+  answer?: string;
+  /** Overrides the confirmation reader (e.g. to change a file mid-prompt). */
+  readLine?: () => Promise<string>;
+  /** Replaces re-sending a caught signal to the process (default: a recorder). */
+  resendSignal?: (signal: NodeJS.Signals) => void;
+  /**
+   * Answers every request the REAL core client sends. `io` exposes the output
+   * buffers so a test can assert what was printed before the request left.
+   */
+  fetch: (
+    url: string,
+    init: RequestInit,
+    io: { stdout: Buf; stderr: Buf },
+  ) => Response | Promise<Response>;
+};
+
+export type RealRunResult = {
+  code: number;
+  stdout: string;
+  stderr: string;
+  fetches: FetchCall[];
+};
+
+/**
+ * Runs the real command wiring against the REAL core client, whose transport
+ * is an injected fetch, so headers, multipart parts and options are observed
+ * exactly as they would go on the wire.
+ */
+export async function runReal(argv: string[], opts: RealRunOpts): Promise<RealRunResult> {
+  const stdout = new Buf();
+  const stderr = new Buf();
+  const fetches: FetchCall[] = [];
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const call = { url, init: init ?? {} };
+    fetches.push(call);
+    return opts.fetch(url, call.init, { stdout, stderr });
+  }) as typeof fetch;
+  const code = await runCli(argv, {
+    env: opts.env ?? { LABELGRID_API_TOKEN: TEST_TOKEN },
+    stdout,
+    stderr,
+    tokenStore: memoryStore(),
+    createClient: (o) =>
+      new LabelGridClient({
+        baseUrl: o.baseUrl,
+        token: o.token,
+        version: 'test',
+        fetchFn,
+      }),
+    readLine: opts.readLine ?? (async () => opts.answer ?? ''),
+    stdinIsTTY: false,
+    readSecret: async () => '',
+    // Never signal the test process itself.
+    resendSignal: opts.resendSignal ?? (() => {}),
+  });
+  return { code, stdout: stdout.text, stderr: stderr.text, fetches };
+}
+
 export async function run(argv: string[], opts: RunOpts = {}): Promise<RunResult> {
   const stdout = new Buf();
   const stderr = new Buf();
@@ -169,6 +234,7 @@ export async function run(argv: string[], opts: RunOpts = {}): Promise<RunResult
     // Default to non-TTY so tests never touch the real terminal; opt in per test.
     stdinIsTTY: opts.stdinIsTTY ?? false,
     readSecret: opts.readSecret ?? (async () => opts.answer ?? ''),
+    resendSignal: () => {},
   });
   return { code, stdout: stdout.text, stderr: stderr.text, calls: stub.calls, clientOpts, store };
 }

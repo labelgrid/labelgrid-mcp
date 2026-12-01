@@ -26,6 +26,36 @@ export async function runApi(
   return result.data;
 }
 
+/** A positive decimal id: no sign, no leading zero, no dot segment. */
+export const DECIMAL_ID = /^[1-9][0-9]*$/;
+
+/**
+ * A positive decimal id, or a usage error. Checked before an id goes into a
+ * path, so a value such as `..` can never change the route.
+ */
+export function requireId(cmd: Command, flag: string, value: string): string {
+  if (!DECIMAL_ID.test(value)) {
+    cmd.error(`${flag} must be a positive whole number (received "${value}").`);
+  }
+  return value;
+}
+
+/** A record's public id: a 26-character ULID (no dot, slash or percent can match). */
+const PUBLIC_ID = /^[0-9A-Za-z]{26}$/;
+
+/**
+ * A positive decimal id or a 26-character public id (a ULID), or a usage
+ * error. For the routes that accept either form, such as a release or a track.
+ */
+export function requireRecordRef(cmd: Command, flag: string, value: string): string {
+  if (!DECIMAL_ID.test(value) && !PUBLIC_ID.test(value)) {
+    cmd.error(
+      `${flag} must be a positive whole number or a 26-character public id (received "${value}").`,
+    );
+  }
+  return value;
+}
+
 /** Prints a structured error and throws exit 1 (for locally-detected errors). */
 export function failWith(ctx: CommandContext, error: ApiError): never {
   printApiError(ctx.out, error);

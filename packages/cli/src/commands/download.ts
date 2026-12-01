@@ -3,19 +3,22 @@
  *   --track <id> --type audio_16|audio_24|audio_32|preview_full|preview_clip:
  *     asks the API for a signed download URL, then fetches the bytes from it
  *     directly (the signed URL is the credential — no auth header is sent).
+ *     Redirects are not followed, and only a 200 with a non-empty body is
+ *     saved.
  *   --statement <invoice> --type csv|invoice: an authenticated raw GET of the
  *     statement line items (CSV) or the invoice PDF.
  * Both write to --out with the wx-exclusive/absolute-path discipline
  * (overwrite requires --force).
  */
 
+import type { ApiError } from '@labelgrid/core';
 import type { Command } from 'commander';
 import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
 import { streamDownload, validateOutPath } from '../downloads.js';
 import { printData } from '../output.js';
 import { makeProgress } from '../progress.js';
-import { failWith, runApi } from '../run.js';
+import { failWith, requireRecordRef, runApi } from '../run.js';
 
 /** Reads a numeric Content-Length off a response, or undefined when absent. */
 function contentLength(res: Response): number | undefined {
@@ -34,6 +37,40 @@ const TRACK_ASSETS: Record<string, string> = {
 
 const STATEMENT_TYPES = new Set(['csv', 'invoice']);
 
+/**
+ * The `download_url` of a mint response when it is an http(s) URL, else
+ * undefined. A 204 (no body), a missing or non-string field, or another scheme
+ * is not a usable link.
+ */
+export function usableDownloadUrl(data: unknown): string | undefined {
+  if (data === null || typeof data !== 'object') return undefined;
+  const url = (data as { download_url?: unknown }).download_url;
+  if (typeof url !== 'string') return undefined;
+  let protocol: string;
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    return undefined;
+  }
+  return protocol === 'https:' || protocol === 'http:' ? url : undefined;
+}
+
+/** The error for a mint response without a usable link (never echoes the URL). */
+export function downloadUrlInvalid(): ApiError {
+  return {
+    code: 'DOWNLOAD_URL_INVALID',
+    message: 'The download response did not contain a usable download_url.',
+    status: 0,
+  };
+}
+
+/** A failure of the storage body stream itself, in fixed text. */
+const TRANSFER_STOPPED: ApiError = {
+  code: 'DOWNLOAD_FAILED',
+  message: 'The transfer from storage stopped before the file was complete.',
+  status: 0,
+};
+
 async function downloadTrackAsset(
   ctx: CommandContext,
   trackId: string,
@@ -41,36 +78,52 @@ async function downloadTrackAsset(
   outPath: string,
   force: boolean,
 ): Promise<void> {
-  const minted = await ctx.client.get<{ download_url?: unknown }>(
+  const minted = await ctx.client.get(
     `/tracks/${encodeURIComponent(trackId)}/files/${asset}/download-url`,
   );
   if ('error' in minted) {
     await runApi(ctx, Promise.resolve(minted)); // prints the error + throws
     return;
   }
-  const url = minted.data?.download_url;
-  if (typeof url !== 'string') {
-    failWith(ctx, {
-      code: 'DOWNLOAD_URL_INVALID',
-      message: 'The download-url response did not contain a usable download_url.',
-      status: 0,
-    });
-  }
-  // The signed URL is the credential; fetch it directly with no auth header.
+  const url = usableDownloadUrl(minted.data);
+  if (url === undefined) failWith(ctx, downloadUrlInvalid());
+  await saveSignedDownload(ctx, url, outPath, force);
+}
+
+/**
+ * Fetches a signed storage URL (the URL is the credential, so no auth header is
+ * sent) and streams it to `outPath`. A redirect is not followed, so a 3xx is a
+ * non-200 like any other. Only a 200 with at least one byte is a download;
+ * anything else is an error and nothing is written. No message printed here
+ * contains the URL or a stream's own error text. Prints `{ saved_to, bytes }`
+ * on success.
+ */
+export async function saveSignedDownload(
+  ctx: CommandContext,
+  url: string,
+  outPath: string,
+  force: boolean,
+): Promise<void> {
   let res: Response;
   try {
-    res = await ctx.client.raw(url, { method: 'GET' });
+    res = await ctx.client.raw(url, { method: 'GET', redirect: 'manual' });
   } catch (err) {
+    const timedOut =
+      err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
     failWith(ctx, {
-      code: 'NETWORK_ERROR',
-      message:
-        err instanceof Error
-          ? err.message.replace(/https?:\/\/\S+/gi, '[url]')
-          : 'Network request failed.',
+      code: timedOut ? 'TIMEOUT' : 'NETWORK_ERROR',
+      message: timedOut
+        ? 'Fetching the file from storage timed out.'
+        : 'Fetching the file from storage failed before a response arrived.',
       status: 0,
     });
   }
-  if (!res.ok) {
+  if (res.status !== 200) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // best-effort: the body is discarded either way
+    }
     failWith(ctx, {
       code: 'DOWNLOAD_FAILED',
       message: `Fetching the file from storage failed with status ${res.status}.`,
@@ -78,7 +131,10 @@ async function downloadTrackAsset(
     });
   }
   const progress = makeProgress(ctx.out, contentLength(res));
-  const written = await streamDownload(outPath, res.body, force, progress.onProgress);
+  const written = await streamDownload(outPath, res.body, force, progress.onProgress, {
+    requireBytes: true,
+    sourceError: TRANSFER_STOPPED,
+  });
   progress.done();
   if ('error' in written) failWith(ctx, written.error);
   printData(ctx.out, { saved_to: outPath, bytes: written.bytes });
@@ -121,6 +177,7 @@ export function registerDownload(program: Command, resolved: Resolved): void {
         if ((opts.track === undefined) === (opts.statement === undefined)) {
           cmd.error('Pass exactly one of --track <id> or --statement <invoice>.');
         }
+        if (opts.track !== undefined) requireRecordRef(cmd, '--track', opts.track);
         if (opts.track !== undefined && TRACK_ASSETS[opts.type] === undefined) {
           cmd.error(
             `Invalid --type "${opts.type}" for a track download — expected one of: ${Object.keys(TRACK_ASSETS).join(', ')}.`,

@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ApiError } from '@labelgrid/core';
 
@@ -106,7 +106,16 @@ function unlinkSafe(p: string): void {
   }
 }
 
-function fileExistsError(path: string): ApiError {
+/** The error for a download that delivered no bytes. */
+function emptyDownloadError(): ApiError {
+  return {
+    code: 'EMPTY_DOWNLOAD',
+    message: 'The download returned no bytes, so nothing was written.',
+    status: 0,
+  };
+}
+
+export function fileExistsError(path: string): ApiError {
   return {
     code: 'FILE_EXISTS',
     message: `A file already exists at ${path}. Pass --force to overwrite, or choose a new path.`,
@@ -133,14 +142,27 @@ function writeFailedError(path: string, err: unknown): ApiError {
  *     untouched until the transfer succeeds).
  * On ANY failure the temp sibling is removed. Never buffers the whole file in
  * memory. `onProgress` (when given) is called with the running byte count.
+ * With `requireBytes`, a null body or a zero-byte transfer is EMPTY_DOWNLOAD:
+ * the temp sibling is removed and the destination is never touched.
+ * With `sourceError`, a failure of the body stream itself (a dropped
+ * connection, a timeout) returns that error instead of WRITE_FAILED, so the
+ * stream's own message is never shown; a failure of the write stays
+ * WRITE_FAILED. `openSink` replaces the file write stream on the temp's fd (a
+ * test seam for a failing disk); the sink must close the fd it is given.
  */
 export async function streamDownload(
   path: string,
   body: ReadableStream<Uint8Array> | null,
   force: boolean,
   onProgress?: (bytesSoFar: number) => void,
+  opts: {
+    requireBytes?: boolean;
+    sourceError?: ApiError;
+    openSink?: (fd: number) => Writable;
+  } = {},
 ): Promise<{ bytes: number } | { error: ApiError }> {
   if (body === null) {
+    if (opts.requireBytes === true) return { error: emptyDownloadError() };
     // No body to stream (e.g. an empty response). Without force, exclusive
     // create as usual; with force, go through a temp + atomic rename so the
     // existing file is never truncated ahead of a successful replacement.
@@ -166,8 +188,26 @@ export async function streamDownload(
       onProgress(counted);
     });
   }
-  const tmpResult = await streamToTempSibling(path, source);
-  if ('error' in tmpResult) return tmpResult;
+  const tmpResult = await streamToTempSibling(path, source, opts.openSink);
+  if ('error' in tmpResult) {
+    if (tmpResult.sourceFailed && opts.sourceError !== undefined) {
+      return { error: opts.sourceError };
+    }
+    return { error: tmpResult.error };
+  }
+  if (opts.requireBytes === true) {
+    let size: number;
+    try {
+      size = statSync(tmpResult.tmp).size;
+    } catch (err) {
+      unlinkSafe(tmpResult.tmp);
+      return { error: writeFailedError(path, err) };
+    }
+    if (size === 0) {
+      unlinkSafe(tmpResult.tmp);
+      return { error: emptyDownloadError() };
+    }
+  }
   const moved = finalizeDownload(tmpResult.tmp, path, force);
   return 'error' in moved ? moved : { bytes: moved.bytes };
 }
@@ -175,12 +215,15 @@ export async function streamDownload(
 /**
  * Streams `source` into a temp sibling of `finalPath`, created exclusively
  * ('wx'). A collision with a stale temp (a dead process) is retried once with a
- * random suffix. On a mid-stream failure the partial temp is removed.
+ * random suffix. On a mid-stream failure the partial temp is removed, and
+ * `sourceFailed` says whether the source stream failed first (rather than the
+ * write).
  */
 async function streamToTempSibling(
   finalPath: string,
   source: Readable,
-): Promise<{ tmp: string } | { error: ApiError }> {
+  openSink?: (fd: number) => Writable,
+): Promise<{ tmp: string } | { error: ApiError; sourceFailed: boolean }> {
   const candidates = [
     `${finalPath}.partial-${process.pid}`,
     `${finalPath}.partial-${process.pid}-${randomBytes(6).toString('hex')}`,
@@ -199,20 +242,30 @@ async function streamToTempSibling(
     } catch (err) {
       lastErr = err;
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-        return { error: writeFailedError(finalPath, err) };
+        return { error: writeFailedError(finalPath, err), sourceFailed: false };
       }
     }
   }
   if (tmp === undefined || fd === undefined) {
-    return { error: writeFailedError(finalPath, lastErr) };
+    return { error: writeFailedError(finalPath, lastErr), sourceFailed: false };
   }
-  const ws = createWriteStream(tmp, { fd }); // autoClose closes the fd either way
+  // autoClose closes the fd either way
+  const ws = openSink !== undefined ? openSink(fd) : createWriteStream(tmp, { fd });
+  // pipeline() destroys every stream with the first error, so both streams emit
+  // 'error' whichever failed; the one that emits first is the origin.
+  let firstFailure: 'source' | 'write' | undefined;
+  source.once('error', () => {
+    firstFailure ??= 'source';
+  });
+  ws.once('error', () => {
+    firstFailure ??= 'write';
+  });
   try {
     await pipeline(source, ws);
     return { tmp };
   } catch (err) {
     unlinkSafe(tmp); // we created it, then the transfer failed — drop the partial
-    return { error: writeFailedError(finalPath, err) };
+    return { error: writeFailedError(finalPath, err), sourceFailed: firstFailure === 'source' };
   }
 }
 
