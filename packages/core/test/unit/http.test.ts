@@ -136,6 +136,82 @@ describe('LabelGridClient success bodies', () => {
   });
 });
 
+describe('LabelGridClient replayed response without a record', () => {
+  const post = (res: Response) =>
+    makeClient(vi.fn(async () => res) as unknown as typeof fetch).post('/x', {});
+
+  it.each([['true'], ['TRUE'], ['True']])(
+    'a 201 with an empty body and Idempotency-Response-Unavailable: %s is marked',
+    async (value) => {
+      const r = await post(
+        new Response(null, { status: 201, headers: { 'Idempotency-Response-Unavailable': value } }),
+      );
+      expect(r).toEqual({ data: null, replayUnavailable: true });
+    },
+  );
+
+  it('the header name is matched case-insensitively', async () => {
+    const r = await post(
+      new Response('', { status: 201, headers: { 'idempotency-response-unavailable': 'true' } }),
+    );
+    expect(r).toEqual({ data: null, replayUnavailable: true });
+  });
+
+  it.each([
+    ['a 201 empty body without the header', () => new Response(null, { status: 201 })],
+    [
+      'a 202 empty body with the header',
+      () =>
+        new Response(null, {
+          status: 202,
+          headers: { 'Idempotency-Response-Unavailable': 'true' },
+        }),
+    ],
+    ['a 204', () => new Response(null, { status: 204 })],
+    [
+      'a 201 JSON null body with the header',
+      () =>
+        new Response('null', {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'true' },
+        }),
+    ],
+    [
+      'a 201 empty body with the header set to false',
+      () =>
+        new Response(null, {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'false' },
+        }),
+    ],
+    [
+      'a 201 whose body is only a UTF-8 BOM, with the header',
+      () =>
+        new Response(new Uint8Array([0xef, 0xbb, 0xbf]), {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'true' },
+        }),
+    ],
+  ])('%s is not marked', async (_name, make) => {
+    const r = await post(make());
+    expect(r).toEqual({ data: null });
+    expect('replayUnavailable' in r).toBe(false);
+  });
+
+  it('types a marked replay as its own member, whose data is null', () => {
+    // Checked by the compiler, never run: on a marked replay `data` is null.
+    const read = (r: ApiResult<{ id: number }>): number | undefined => {
+      if (!('data' in r)) return undefined;
+      if (r.replayUnavailable === true) {
+        // @ts-expect-error a marked replay carries no record
+        return r.data.id;
+      }
+      return r.data.id;
+    };
+    expect(typeof read).toBe('function');
+  });
+});
+
 describe('LabelGridClient error normalization', () => {
   it('maps 401 to TOKEN_INVALID with a token suggestion and never throws', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(401, { message: 'Unauthenticated.' }));

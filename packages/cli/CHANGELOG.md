@@ -10,22 +10,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `labelgrid review documents --release <id>` lists a release's review
-  documents, whether an upload is possible now, and each open request an
-  upload can answer, with the document types it accepts and its scope.
+  documents in the API's summary view, each with the ids of the tracks it
+  covers (`track_ids`; against an API without the summary view, rows carry
+  `tracks` and the table reads either). It shows whether an upload is
+  possible now, the documents on the release against `max_documents`, the
+  documents this round, and, at the limit, that only an upload answering a
+  listed request is accepted; then each open request an upload can answer,
+  with the document types it accepts and its scope.
 - `labelgrid review upload-document --release <id> --file <path> --type <type>`
   uploads a PDF, JPG or PNG review document of up to 20 MiB, optionally
   answering a request (`--issue`, the review issue id) for specific tracks
   (`--tracks`). It confirms the exact upload first and sends a private copy
   taken before the prompt, so the bytes sent are the bytes confirmed. It
   prints its idempotency key before sending so an unclear outcome can be
-  retried with `--idempotency-key`.
+  retried with `--idempotency-key` and the same token, file and arguments. A
+  409 `idempotency_key_processing` means the first attempt is still running
+  or its outcome is still being settled, which can take 15 minutes or more; a
+  retry more than 30 minutes after the first attempt can run as a new upload,
+  so check `labelgrid review documents` first. A replay the API marks with
+  `Idempotency-Response-Unavailable: true` is reported as stored without its
+  record (with `--json`,
+  `{ "stored": true, "record_unavailable": true, "release_id": "<id>" }`),
+  exit 0. Any other success without a document id is `UNKNOWN_OUTCOME`,
+  exit 1, pointing to `labelgrid review documents`.
 - `labelgrid review download-document --release <id> --document <id>` prints a
   temporary download link, or with `--out` saves the file without printing the
   link.
 
 ### Changed
 
-- Depends on `@labelgrid/core` 0.4.0 (was 0.3.0).
+- Depends on `@labelgrid/core` 0.4.1 (was 0.3.0).
 
 ### Fixed
 

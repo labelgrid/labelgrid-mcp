@@ -10,6 +10,13 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+### Added
+
+- A 201 with a zero-byte body that carries `Idempotency-Response-Unavailable:
+  true` (a replayed request whose stored response has no body) returns
+  `{ data: null, replayUnavailable: true }`, its own member of `ApiResult`, so
+  its `data` is typed `null`. Every other response is returned as before.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added
