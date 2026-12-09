@@ -302,7 +302,14 @@ describe('manage_track_license', () => {
   it('action=upload → multipart POST /tracks/{t}/licenses with the type field', async () => {
     const { fetchFn, ctx } = harness();
     await byName('manage_track_license').handler(
-      { action: 'upload', track_id: 5, file_path: pdf, type: 'cover', license_id: 'LIC-42' },
+      {
+        action: 'upload',
+        track_id: 5,
+        file_path: pdf,
+        type: 'cover',
+        license_id: 'LIC-42',
+        license_provider: 'licensing_agency',
+      },
       ctx,
     );
     expect(last(fetchFn).init.method).toBe('POST');
@@ -312,17 +319,26 @@ describe('manage_track_license', () => {
     expect(form.get('file')).toBeTruthy();
     expect(form.get('type')).toBe('cover');
     expect(form.get('license_id')).toBe('LIC-42');
+    expect(form.get('license_provider')).toBe('licensing_agency');
   });
 
   it('action=update → multipart POST /tracks/{t}/licenses/{id}', async () => {
     const { fetchFn, ctx } = harness();
     await byName('manage_track_license').handler(
-      { action: 'update', track_id: 5, track_license_id: 8, file_path: pdf },
+      {
+        action: 'update',
+        track_id: 5,
+        track_license_id: 8,
+        file_path: pdf,
+        license_provider: 'direct_from_publisher',
+      },
       ctx,
     );
     expect(last(fetchFn).init.method).toBe('POST');
     expect(last(fetchFn).url).toContain('/tracks/5/licenses/8');
-    expect(last(fetchFn).init.body instanceof FormData).toBe(true);
+    const form = last(fetchFn).init.body as FormData;
+    expect(form instanceof FormData).toBe(true);
+    expect(form.get('license_provider')).toBe('direct_from_publisher');
   });
 
   it('action=delete → DELETE /tracks/{t}/licenses/{id}', async () => {
