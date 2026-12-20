@@ -51,8 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `requirements`.
 - `add_review_issue_note` accepts the review issue id as the decimal string
   the reads return.
-- A tool result never contains the configured API token; it is replaced with
-  `[redacted]`.
+- A tool result, and the log line for a tool call or for a tool that throws,
+  never contain the configured API token; it is replaced with `[redacted]`.
 - `download_statement` on a filesystem without hardlinks never removes a file
   that was already at `save_to_path`, and never writes through a path swapped
   in during the copy.
