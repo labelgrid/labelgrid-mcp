@@ -98,20 +98,35 @@ describe('distribution toolset shape', () => {
     expect(byName('enable_beatport').description.toLowerCase()).toContain('confirm the label');
   });
 
-  it('routes a proof_documents_required refusal to the right upload tool per accepted proof', () => {
+  it('explains a proof_documents_required refusal from its requirements', () => {
     const desc = byName('distribute_release').description;
-    expect(desc).toContain('proof_documents_required');
-    expect(desc).toContain('review_document');
-    expect(desc).toContain('upload_review_document');
-    expect(desc).toContain('review_issue_id');
-    expect(desc).toContain('track_license');
-    expect(desc).toContain('manage_track_license');
-    // Each proof is paired with its own tool, in this order: a swap fails.
     expect(desc).toMatch(
-      /review_document → upload_review_document \(with review_issue_id\); track_license → manage_track_license/,
+      /proof_documents_required carries sendback_at \(latest send-back\) and requirements, one per request code: \{code, issue_ids, missing, document_types\}/,
     );
-    // Any one listed proof is enough.
-    expect(desc).toContain('any one listed proof');
+    expect(desc).toMatch(
+      /add new proof covering every track the request is about \(affected_tracks of each issue in get_release_review view issues; if none are listed, ask, do not guess\)/,
+    );
+    expect(desc).toMatch(
+      /upload_review_document with review_issue_id from issue_ids, a type from document_types \(empty: no document answers it\) and track_ids of the tracks the file covers/,
+    );
+    expect(desc).toMatch(/if missing lists track_license, manage_track_license on each such track/);
+    expect(desc).toMatch(/Branch on error code and requirements, not message/);
+    expect(desc).not.toContain('any one listed proof');
+    expect(desc).not.toContain('any track');
+    // The documents view lists files already uploaded; it is not the source of track ids.
+    expect(desc).not.toMatch(/track_ids per get_release_review view documents/);
+    expect(desc).not.toMatch(/after sendback_at|uploaded after|before the latest/i);
+    expect(desc).not.toMatch(/\b\d{4}\b/);
+  });
+
+  it('manage_track_license states what an upload needs', () => {
+    const desc = byName('manage_track_license').description;
+    expect(desc).toMatch(
+      /`upload` attaches a new license — `file_path` and `type` \(cover\/sample\) required; a cover also needs `original_track_link`/,
+    );
+    expect(desc).toMatch(
+      /a track holds one cover: if the upload is refused because one exists, read list_track_licenses and use `update` only to replace that file/,
+    );
   });
 
   it('carries the immutability caveats in the upload/delete descriptions', () => {
@@ -453,6 +468,54 @@ describe('standalone distribution actions', () => {
         code: 'blocking_issues_open',
         status: 409,
         blocking_issues: blockingIssues,
+      }),
+    });
+  });
+
+  it('distribute_release returns the send-back time and requirements of a proof refusal', async () => {
+    const details = { '9001': ['track_license', 'review_document'] };
+    const sentBackAt = '2026-12-03T10:15:00+00:00';
+    const requirements = [
+      {
+        code: 9001,
+        issue_ids: [9012, 9013],
+        missing: ['track_license', 'review_document'],
+        document_types: ['rights_proof'],
+        extra: ['kept'],
+      },
+    ];
+    const fetchFn = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            message: 'This release still needs supporting documents before it can be resubmitted.',
+            error_code: 'proof_documents_required',
+            details,
+            sendback_at: sentBackAt,
+            requirements,
+          }),
+          { status: 422 },
+        ),
+    );
+    const client = new LabelGridClient({
+      baseUrl: BASE,
+      token: 'tok',
+      fetchFn: fetchFn as unknown as typeof fetch,
+      version: 't',
+    });
+    const { ctx } = harness();
+    const result = await byName('distribute_release').handler(
+      { release_id: 9 },
+      { ...ctx, client },
+    );
+
+    expect(result).toEqual({
+      error: expect.objectContaining({
+        code: 'proof_documents_required',
+        status: 422,
+        details,
+        sendback_at: sentBackAt,
+        requirements,
       }),
     });
   });

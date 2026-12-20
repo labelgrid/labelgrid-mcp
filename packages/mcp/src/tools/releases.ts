@@ -85,7 +85,7 @@ const getReleaseReview: ToolDef = {
   title: 'Get release review results',
   description:
     "Read a release's review. Pick ONE `view`: " +
-    '`issues`: review issues, each with a code (see list_reference_data issue_definitions), severity and whether it blocks distribution. ' +
+    '`issues`: review issues, each with a code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (reply with a note), informational. ' +
     '`quality_report`: the Preflight QC report to check before confirming distribution (an optional add-on; 403 without it). ' +
     '`documents`: review documents and the requests an upload can answer. ' +
     '`document_download`: a temporary link for `review_document_id`, fetched without the LabelGrid token. ' +
@@ -264,10 +264,10 @@ const addReviewIssueNote: ToolDef = {
   gate: 'safe_write',
   title: 'Add a note to a review issue',
   description:
-    'Add a note to a release review issue — to explain a fix or add reviewer context. `review_issue_id` comes from get_release_review view issues.',
+    'Add a note to a release review issue — to explain a fix, add reviewer context, or give a written answer (code metadata.ai-disclosure-understated takes a note, never a document). Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues (response_format detailed) with the notes seen before it, and do not resend if unsure. `review_issue_id` comes from get_release_review view issues.',
   inputShape: {
-    review_issue_id: z.number().int().positive(),
-    note: z.string().describe('The note text to attach to the issue.'),
+    review_issue_id: decimalId,
+    note: z.string().describe('The note text, 10 to 2,000 characters.'),
   },
   annotations: {},
   handler: (args, { client }) =>
@@ -283,7 +283,7 @@ const uploadReviewDocument: ToolDef = {
   gate: 'full_write',
   title: 'Upload a review document',
   description:
-    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass review_issue_id from get_release_review view documents (answerable_issues: accepted types, scope; track scope needs track_ids). Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first.',
+    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass its review_issue_id: get_release_review view documents lists answerable_issues (accepted types, scope), and a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit. track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; a request with scope track is refused without them; otherwise omit only when the file covers the whole release. Never drop review_issue_id to get an upload through. Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first.',
   inputShape: {
     release_id: z.number().int().positive(),
     file_path: z.string(),

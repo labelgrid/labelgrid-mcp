@@ -10,6 +10,11 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- A refused request keeps `sendback_at` and `requirements` on the error when
+  the API sends them, passed through verbatim.
+
 ## [0.4.1] - 2026-12-01
 
 ### Added

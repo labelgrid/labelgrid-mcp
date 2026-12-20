@@ -233,7 +233,8 @@ describe('review documents', () => {
   it('says when an --issue upload is accepted and where the affected tracks are shown', async () => {
     const rule =
       'an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request';
-    const pointer = '`labelgrid review issues --release 55` shows the tracks';
+    const pointer =
+      '`labelgrid review issues --release 55 --json` lists the tracks a request is about (affected_tracks); if it lists none, confirm the tracks before uploading';
     const r = await runReal(['review', 'documents', '--release', '55'], {
       env: ENV,
       fetch: () => json(payload),

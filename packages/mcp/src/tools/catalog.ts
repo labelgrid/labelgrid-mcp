@@ -22,7 +22,7 @@ import {
   assertAllowedExtension,
 } from '@labelgrid/core';
 import { z } from 'zod';
-import { applyProjection } from '../projection.js';
+import { applyCatalogProjection } from '../projection.js';
 import type { ToolDef } from './types.js';
 
 /** Accepted image extensions for the catalog image uploads. */
@@ -94,7 +94,7 @@ const searchCatalog: ToolDef = {
       per_page: args.per_page,
       filter: args.filters,
     });
-    return applyProjection(result, 'search_catalog', args.response_format);
+    return applyCatalogProjection(result, 'search_catalog', args.entity, args.response_format);
   },
 };
 
@@ -114,7 +114,7 @@ const getCatalogItem: ToolDef = {
   handler: async (args, { client }) => {
     const spec = ENTITIES[args.entity as EntityName];
     const result = await client.get(`${spec.path}/${args.id}`);
-    return applyProjection(result, 'get_catalog_item', args.response_format);
+    return applyCatalogProjection(result, 'get_catalog_item', args.entity, args.response_format);
   },
 };
 

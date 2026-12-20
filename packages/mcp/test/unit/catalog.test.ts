@@ -188,6 +188,79 @@ describe('get_catalog_item', () => {
   });
 });
 
+describe('release review status in the concise catalog reads', () => {
+  const releaseRow = () => ({
+    id: 7,
+    title: 'R',
+    review_status: 'approved',
+    customer_review: {
+      state: 'approved',
+      attention_owner: 'none',
+      internal_flag: true,
+      post_approval_ask: {
+        issue_id: '9012',
+        due_at: '2026-12-28T00:00:00+00:00',
+        answered: false,
+        message: null,
+        internal_ref: 'x',
+      },
+    },
+    internal_note: 'drop',
+  });
+  const reviewStatus = {
+    state: 'approved',
+    attention_owner: 'none',
+    post_approval_ask: {
+      issue_id: '9012',
+      due_at: '2026-12-28T00:00:00+00:00',
+      answered: false,
+      message: null,
+    },
+  };
+
+  it('get_catalog_item on a release keeps its review status', async () => {
+    const { ctx } = harness(releaseRow());
+    const r = await byName('get_catalog_item').handler({ entity: 'release', id: 7 }, ctx);
+    const data = ('data' in r ? r.data : null) as Record<string, unknown>;
+    expect(data.customer_review).toEqual(reviewStatus);
+    expect(data).not.toHaveProperty('internal_note');
+  });
+
+  it("search_catalog on releases keeps each row's review status", async () => {
+    const { ctx } = harness({ data: [releaseRow(), { ...releaseRow(), id: 8 }] });
+    const r = await byName('search_catalog').handler({ entity: 'release' }, ctx);
+    const data = ('data' in r ? r.data : null) as { data: Array<Record<string, unknown>> };
+    expect(data.data.map((row) => row.customer_review)).toEqual([reviewStatus, reviewStatus]);
+  });
+
+  it('response_format detailed is verbatim', async () => {
+    const payload = releaseRow();
+    const { ctx } = harness(payload);
+    const r = await byName('get_catalog_item').handler(
+      { entity: 'release', id: 7, response_format: 'detailed' },
+      ctx,
+    );
+    expect('data' in r && r.data).toEqual(payload);
+  });
+
+  it('a writer read is unchanged', async () => {
+    const { ctx } = harness({
+      id: 3,
+      ipi: '00000000000',
+      pro: 'ASCAP',
+      state: 'CA',
+      city: 'Los Angeles',
+    });
+    const r = await byName('get_catalog_item').handler({ entity: 'writer', id: 3 }, ctx);
+    expect('data' in r && r.data).toEqual({
+      id: 3,
+      ipi: '00000000000',
+      pro: 'ASCAP',
+      _projection: 'concise',
+    });
+  });
+});
+
 describe('create_catalog_item', () => {
   for (const [entity, path] of ENTITY_PATHS) {
     it(`entity=${entity} → POST ${path} forwarding the fields object as the body`, async () => {

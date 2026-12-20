@@ -30,6 +30,10 @@ export type ApiError = {
   blocking_issues?: unknown;
   /** Structured validation detail passed through verbatim from the API (422). */
   errors_structured?: unknown;
+  /** The latest send-back of a refused resubmission, passed through verbatim. */
+  sendback_at?: unknown;
+  /** What each open review request still needs, passed through verbatim. */
+  requirements?: unknown;
 };
 
 /**
@@ -102,6 +106,8 @@ type ServerErrorParts = {
   errors_structured?: unknown;
   details?: unknown;
   blocking_issues?: unknown;
+  sendback_at?: unknown;
+  requirements?: unknown;
 };
 
 /**
@@ -120,6 +126,8 @@ function extractServerError(body: unknown): ServerErrorParts {
   const errorsStructured = record.errors_structured;
   const details = record.details;
   const blockingIssues = record.blocking_issues;
+  const sentBackAt = record.sendback_at;
+  const requirements = record.requirements;
   const topLevelCode =
     typeof record.error_code === 'string'
       ? record.error_code
@@ -147,6 +155,8 @@ function extractServerError(body: unknown): ServerErrorParts {
       errors_structured: errorsStructured,
       details,
       blocking_issues: blockingIssues,
+      sendback_at: sentBackAt,
+      requirements,
     };
   }
   // Shape: { error: 'string' }
@@ -158,6 +168,8 @@ function extractServerError(body: unknown): ServerErrorParts {
       errors_structured: errorsStructured,
       details,
       blocking_issues: blockingIssues,
+      sendback_at: sentBackAt,
+      requirements,
     };
   }
   // Shapes: { message } and/or { errors } and/or top-level { code }
@@ -169,6 +181,8 @@ function extractServerError(body: unknown): ServerErrorParts {
     errors_structured: errorsStructured,
     details,
     blocking_issues: blockingIssues,
+    sendback_at: sentBackAt,
+    requirements,
   };
   // Derive a message from the first validation error when none was given.
   if (parts.message === undefined && errors !== null && typeof errors === 'object') {
@@ -201,6 +215,8 @@ function normalizeError(res: Response, body: unknown): ApiError {
     ...(server.errors !== undefined ? { errors: server.errors } : {}),
     ...(server.details !== undefined ? { details: server.details } : {}),
     ...(server.blocking_issues !== undefined ? { blocking_issues: server.blocking_issues } : {}),
+    ...(server.sendback_at !== undefined ? { sendback_at: server.sendback_at } : {}),
+    ...(server.requirements !== undefined ? { requirements: server.requirements } : {}),
     ...extra,
   });
 

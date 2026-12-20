@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { CONCISE_ALLOWLISTS, applyProjection, projectConcise } from '../../src/projection.js';
+import {
+  CONCISE_ALLOWLISTS,
+  RELEASE_REVIEW_FIELDS,
+  applyCatalogProjection,
+  applyProjection,
+  projectConcise,
+} from '../../src/projection.js';
 
 describe('projectConcise', () => {
   it('keeps allowlisted keys and drops everything else', () => {
@@ -223,6 +229,13 @@ describe('per-tool allowlists', () => {
     expect([...CONCISE_ALLOWLISTS.get_catalog_item]).toEqual(expected);
   });
 
+  it('declares the release review fields', () => {
+    expect(RELEASE_REVIEW_FIELDS).toEqual({
+      customer_review: ['state', 'attention_owner', 'post_approval_ask'],
+      post_approval_ask: ['issue_id', 'due_at', 'answered', 'message'],
+    });
+  });
+
   it('declares the other [proj] tool allowlists from the build contract', () => {
     expect([...CONCISE_ALLOWLISTS.get_release_review]).toEqual([
       'code',
@@ -232,6 +245,11 @@ describe('per-tool allowlists', () => {
       'requires_feedback',
       'message',
       'created_at',
+      'level',
+      'custom_description',
+      'verdict',
+      'awaiting_explanation',
+      'customer_reason',
     ]);
     expect([...CONCISE_ALLOWLISTS.get_delivery_queue]).toEqual([
       'state',
@@ -343,6 +361,181 @@ describe('applyProjection', () => {
   it('passes error results through untouched', () => {
     const error = { code: 'NOT_FOUND', message: 'nope', status: 404 };
     const r = applyProjection({ error }, 'search_catalog', undefined);
+    expect('error' in r && r.error).toBe(error);
+  });
+});
+
+describe('applyCatalogProjection', () => {
+  const unanswered = () => ({
+    id: 7,
+    title: 'R',
+    review_status: 'approved',
+    customer_review: {
+      state: 'approved',
+      attention_owner: 'none',
+      internal_flag: true,
+      post_approval_ask: {
+        issue_id: '9012',
+        due_at: '2026-12-28T00:00:00+00:00',
+        answered: false,
+        message: null,
+        internal_ref: 'x',
+      },
+    },
+    internal_note: 'drop',
+  });
+  const unansweredProjected = {
+    id: 7,
+    title: 'R',
+    review_status: 'approved',
+    customer_review: {
+      state: 'approved',
+      attention_owner: 'none',
+      post_approval_ask: {
+        issue_id: '9012',
+        due_at: '2026-12-28T00:00:00+00:00',
+        answered: false,
+        message: null,
+      },
+    },
+  };
+
+  it("keeps the documented fields of a release's customer_review on a concise get_catalog_item", () => {
+    const r = applyCatalogProjection(
+      { data: unanswered() },
+      'get_catalog_item',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({ ...unansweredProjected, _projection: 'concise' });
+  });
+
+  it('keeps an explicit null post_approval_ask', () => {
+    const review = { state: 'in_review', attention_owner: 'labelgrid', post_approval_ask: null };
+    const r = applyCatalogProjection(
+      { data: { id: 8, customer_review: review } },
+      'get_catalog_item',
+      'release',
+      'concise',
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 8,
+      customer_review: review,
+      _projection: 'concise',
+    });
+  });
+
+  it('keeps customer_review on every concise search_catalog release row', () => {
+    const answered = {
+      id: 9,
+      customer_review: {
+        state: 'approved',
+        attention_owner: 'none',
+        post_approval_ask: {
+          issue_id: '9013',
+          due_at: '2026-12-28T00:00:00+00:00',
+          answered: true,
+          message: 'Thank you. We are reviewing your answer.',
+        },
+      },
+    };
+    const none = {
+      id: 10,
+      customer_review: { state: 'approved', attention_owner: 'none', post_approval_ask: null },
+    };
+    const meta = { current_page: 1, total: 3, per_page: 25 };
+    const r = applyCatalogProjection(
+      { data: { data: [unanswered(), answered, none], meta } },
+      'search_catalog',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      data: [unansweredProjected, answered, none],
+      meta,
+      _projection: 'concise',
+    });
+  });
+
+  it("does not print a writer's address state in the concise view", () => {
+    const r = applyCatalogProjection(
+      { data: { id: 3, ipi: '00000000000', pro: 'ASCAP', state: 'CA', city: 'Los Angeles' } },
+      'get_catalog_item',
+      'writer',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 3,
+      ipi: '00000000000',
+      pro: 'ASCAP',
+      _projection: 'concise',
+    });
+  });
+
+  it('does not treat a same-named object outside a release row as review status', () => {
+    const r = applyCatalogProjection(
+      {
+        data: {
+          id: 5,
+          title: 'T',
+          customer_review: { state: 'x' },
+          release: {
+            id: 7,
+            title: 'R',
+            customer_review: {
+              state: 'approved',
+              attention_owner: 'none',
+              post_approval_ask: null,
+            },
+          },
+        },
+      },
+      'get_catalog_item',
+      'track',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 5,
+      title: 'T',
+      customer_review: {},
+      release: { id: 7, title: 'R', customer_review: {} },
+      _projection: 'concise',
+    });
+  });
+
+  it('does not pick a customer_review nested below a release row', () => {
+    const r = applyCatalogProjection(
+      { data: { id: 7, tracks: [{ id: 5, customer_review: { state: 'x' } }] } },
+      'get_catalog_item',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 7,
+      tracks: [{ id: 5, customer_review: {} }],
+      _projection: 'concise',
+    });
+  });
+
+  it('leaves a non-object customer_review to the generic walk', () => {
+    const r = applyCatalogProjection(
+      { data: { id: 7, title: 'R', customer_review: 'approved' } },
+      'get_catalog_item',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({ id: 7, title: 'R', _projection: 'concise' });
+  });
+
+  it('returns the verbatim response in detailed mode', () => {
+    const data = unanswered();
+    const r = applyCatalogProjection({ data }, 'get_catalog_item', 'release', 'detailed');
+    expect('data' in r && r.data).toBe(data);
+  });
+
+  it('passes errors through', () => {
+    const error = { code: 'NOT_FOUND', message: 'nope', status: 404 };
+    const r = applyCatalogProjection({ error }, 'get_catalog_item', 'release', undefined);
     expect('error' in r && r.error).toBe(error);
   });
 });

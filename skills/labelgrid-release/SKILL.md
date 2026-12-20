@@ -172,6 +172,39 @@ The server enforces the account's weekly submission limit.
   passes it only when the user has explicitly instructed distributing that exact
   release, never on its own initiative.
 
+**If distribution is refused for missing proof:**
+
+- `proof_documents_required` means the release was sent back and still needs proof. The
+  error carries `sendback_at` (the latest send-back) and `requirements`, one entry per
+  request code: `issue_ids`, `missing`, `document_types`.
+- For every id in `issue_ids`, read the issue (`get_release_review`, `view: 'issues'`):
+  its `affected_tracks` are the tracks the request is about. Then read
+  `view: 'documents'`: `upload.answerable_issues` gives, per listed request, the accepted
+  types and the `scope`. The `track_ids` on the documents in that view belong to files
+  already uploaded. Never copy them into a new upload.
+- Add NEW proof for each request, covering every track it is about. A review document:
+  `upload_review_document` with `review_issue_id`, an accepted `type`, and `track_ids`
+  for exactly the tracks the file covers. A request whose `scope` is `track` is refused
+  without `track_ids`: always list the tracks the file covers for it. For any other
+  request, leave `track_ids` out only when the file covers the whole release: a document
+  with no tracks counts for every track. If an upload without `track_ids` is refused
+  because a track link is required, the request is track-scoped: pass its tracks. A licence,
+  when `missing` lists `track_license`: `manage_track_license` with `action: 'upload'`
+  and `type` on each of those tracks (a cover also needs `original_track_link`; a track
+  holds one cover, so if one exists check `list_track_licenses` and decide with the user
+  whether to replace it before using `update`). When `missing` lists both, either
+  answers.
+- A request can be missing from `answerable_issues` although the refusal lists
+  `review_document` for it. Then use the refusal's `issue_ids` and `document_types`. If
+  that upload is refused, use the licence route when `missing` lists `track_license`;
+  otherwise report the refusal to the user. Never drop `review_issue_id` to get an
+  upload through: a general upload does not answer the request.
+- A document judged insufficient does not answer a request (`view: 'documents'` shows
+  `verdict` and `verdict_reason`). Uploading the same file again does not help.
+- If the issue lists no affected tracks, do not pick a track. The refusal message may
+  name the tracks; show it to the user and confirm before asking for or uploading a
+  file. Never branch on the message text.
+
 ### Step 8 — Track delivery
 
 Watch the per-outlet delivery pipeline (statuses such as pending review, processing,
@@ -200,11 +233,34 @@ cannot change.
 ### Review issues after submission
 
 - MCP: `get_release_review` with `view: 'issues'` — each issue carries a `code` (see
-  `list_reference_data` `type: 'issue_definitions'`), severity, and whether it blocks
-  distribution. Explain a fix or add context with `add_review_issue_note`
-  (`review_issue_id` comes from the issues view).
+  `list_reference_data` `type: 'issue_definitions'`), severity, and a `level`. Explain a
+  fix or add context with `add_review_issue_note` (`review_issue_id` comes from the
+  issues view).
 - CLI: `labelgrid review issues --release <release-id>` and
   `labelgrid review note --issue <issue-id> --text "<note>"`.
+- Route on `level`: `blocking` (fix it, or answer it when it asks for an answer),
+  `answered` (your reply is in and LabelGrid acts next: do not add the same answer
+  again, even though `requires_feedback` is still true), `requires_feedback` (reply with
+  a note), `informational`. The issue with code `metadata.ai-disclosure-understated` is
+  answered with a note saying how the audio was made, never with a document. Some issues
+  take neither a note nor a document and must be fixed on the release.
+- Notes carry `verdict`, `awaiting_explanation` and `customer_reason`. A null `verdict`
+  with `awaiting_explanation: true` is a decision whose explanation is pending.
+- A note is 10 to 2,000 characters and every call appends one. After a call whose
+  outcome you did not see, read the issue with `response_format: 'detailed'` and compare
+  with the note ids and text you saw before the call. If you cannot tell whether your
+  note is there (an older note with the same text, or other new notes), report it as
+  unresolved and do not resend.
+- Proof of rights on an approved release: `customer_review.post_approval_ask` on the
+  release (`issue_id`, `due_at`, `answered`). `attention_owner` stays `none`, so check
+  the field itself. Before any write: read the release again and require a non-null
+  `post_approval_ask`; read `view: 'issues'` and require the issue with that id to have
+  `status` `confirmed`; read its `custom_description` and check it still says what the
+  user approved. If the request is closed, or its text changed, stop and tell the user.
+  The request can list several numbered items (files to upload, questions to answer in
+  a note): do each one. `answered: true` only means a first answer arrived; it does not
+  mean every item is done, and a later item can be added. A document for a later request
+  needs a new `idempotency_key`.
 
 ### Taking a release down
 

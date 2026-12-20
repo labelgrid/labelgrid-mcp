@@ -33,8 +33,11 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 // Raised again from 8600 for the review-document tools: the upload tool's
 // required input schema alone is ~155 tokens, and with the new views the
 // catalog sits at ~8763 after trimming the new text. Same rule again.
+// Raised again from 8950 for the review guidance (which argument comes from
+// which read, what an upload and a note need), which measures ~9165, and for
+// the tool family in the same release.
 // Trim before raising this again.
-const BUDGET_TOKENS = 8950;
+const BUDGET_TOKENS = 10050;
 
 const PACKAGES = resolve(new URL('.', import.meta.url).pathname, '../packages');
 

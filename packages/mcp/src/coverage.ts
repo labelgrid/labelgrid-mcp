@@ -1096,6 +1096,10 @@ export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'list_webhooks.view': 'selects which webhook read to run',
   'manage_webhook.action': 'selects the request method',
   'manage_track_license.action': 'selects the request method',
+  'add_review_issue_note.review_issue_id': {
+    reason: 'a decimal string or a safe integer, sent in the path; the API sets no range on it',
+    reviewedTool: 'sha256:c1c42907a6704a30',
+  },
   'upload_review_document.review_issue_id': {
     reason: 'a decimal string or a safe integer, sent as a string; the API sets no range on it',
     reviewedTool: 'sha256:c1c42907a6704a30',
