@@ -10,6 +10,8 @@ import type { ToolContext } from '../../src/tools/types.js';
 const faults = vi.hoisted(() => ({
   link: undefined as string | undefined,
   copy: undefined as string | undefined,
+  swapAt: undefined as string | undefined,
+  swapTo: undefined as string | undefined,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -24,6 +26,19 @@ vi.mock('node:fs', async (importOriginal) => {
     copyFileSync: (...args: Parameters<typeof actual.copyFileSync>) => {
       if (faults.copy !== undefined) throw fail(faults.copy);
       return actual.copyFileSync(...args);
+    },
+    writeSync: (...args: unknown[]) => {
+      if (faults.copy !== undefined) throw fail(faults.copy);
+      return (actual.writeSync as (...a: unknown[]) => number)(...args);
+    },
+    // Swaps the freshly created destination for a symlink, as a racing process could.
+    openSync: (p: fs.PathLike, flags?: unknown, mode?: unknown) => {
+      const fd = (actual.openSync as (...a: unknown[]) => number)(p, flags, mode);
+      if (faults.swapTo !== undefined && flags === 'wx' && String(p) === faults.swapAt) {
+        actual.unlinkSync(p);
+        actual.symlinkSync(faults.swapTo, p);
+      }
+      return fd;
     },
   };
 });
@@ -62,6 +77,33 @@ describe('publishing a downloaded file without hardlinks', () => {
   afterEach(() => {
     faults.link = undefined;
     faults.copy = undefined;
+    faults.swapAt = undefined;
+    faults.swapTo = undefined;
+  });
+
+  it('the copy fallback never writes through a symlink swapped in after the create', async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'lgmcp-final-')));
+    const outside = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'lgmcp-outside-')));
+    const victim = join(outside, 'keep.txt');
+    fs.writeFileSync(victim, 'keep me');
+    const savePath = join(dir, 'statement.pdf');
+    faults.link = 'EXDEV';
+    faults.swapAt = savePath;
+    faults.swapTo = victim;
+    const r = await download.handler(
+      {
+        format: 'artist_statement_pdf',
+        account_id: ACCOUNT,
+        period: '2026-03',
+        save_to_path: savePath,
+      },
+      context(dir),
+    );
+    expect('error' in r && r.error.code).toBe('WRITE_FAILED');
+    expect(fs.readFileSync(victim, 'utf8')).toBe('keep me');
+    expect(fs.lstatSync(savePath).isSymbolicLink()).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   });
 
   it('a failed copy over an existing file is FILE_EXISTS and leaves that file intact', async () => {
