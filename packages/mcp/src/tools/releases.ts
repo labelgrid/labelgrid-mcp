@@ -266,7 +266,7 @@ const addReviewIssueNote: ToolDef = {
   description:
     'Add a note to a release review issue — to explain a fix, add reviewer context, or give a written answer (code metadata.ai-disclosure-understated takes a note, never a document). Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues (response_format detailed) with the notes seen before it, and do not resend if unsure. `review_issue_id` comes from get_release_review view issues.',
   inputShape: {
-    review_issue_id: z.number().int().positive(),
+    review_issue_id: decimalId,
     note: z.string().describe('The note text, 10 to 2,000 characters.'),
   },
   annotations: {},
