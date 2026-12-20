@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WRITE_ACK_TIMEOUT_MS, writeAndWait } from '../../src/output.js';
-import { knownTokens } from '../../src/program.js';
+import { knownTokens, runCli } from '../../src/program.js';
 import { VERSION } from '../../src/version.js';
 import { Buf, TEST_TOKEN, makeStubClient, memoryStore, run } from '../helpers.js';
 
@@ -468,5 +468,26 @@ describe('unexpected-error output is scrubbed', () => {
     expect(r.stderr).toContain('NOT_FOUND: nope');
     expect(r.stderr).not.toContain('[redacted]');
     expect(r.stderr).not.toContain('UNEXPECTED_ERROR');
+  });
+
+  it('an unexpected error ends with exit 1 when stderr cannot be written', async () => {
+    const code = runCli(['auth', 'whoami'], {
+      env: { LABELGRID_API_TOKEN: TEST_TOKEN },
+      stdout: new Buf(),
+      stderr: {
+        write() {
+          throw new Error('EIO');
+        },
+      },
+      tokenStore: memoryStore(),
+      createClient: () => {
+        throw new Error('boom');
+      },
+      readLine: async () => '',
+      stdinIsTTY: false,
+      readSecret: async () => '',
+      resendSignal: () => {},
+    });
+    await expect(code).resolves.toBe(1);
   });
 });
