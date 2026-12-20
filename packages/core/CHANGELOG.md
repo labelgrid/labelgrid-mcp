@@ -24,15 +24,16 @@ server and CLI — there are no API-stability promises before 1.0.
   covers a plan without Artist Royalties and a refused token), and
   `createArtistExpense`, `updateArtistExpense`, `commitArtistExpense` and
   `deleteArtistExpense`, each done only when its response shows the write, and
-  otherwise `UNKNOWN_OUTCOME` saying what to read before acting again.
-  A create is done only on a 201 whose uncommitted record shows every field
-  sent; an edit only when the record shows every field sent, a cleared
-  account or release included. The writes send only the editable fields,
-  refuse an empty edit or an expense id that is not a positive integer without
-  a request, and report a request that throws as `UNKNOWN_OUTCOME`. A lost
-  create says to send it again within 24 hours with the same idempotency key,
-  fields and token, and after that to look for it among committed and
-  uncommitted expenses. `hasAtMostTwoDecimals` checks an artist split.
+  otherwise `UNKNOWN_OUTCOME` saying what to read before acting again. A
+  create is done only on a 201 whose uncommitted record shows every field sent
+  and no account that was not sent; an edit only when the record shows every
+  field sent, a cleared account or release included. The writes send only the
+  editable fields, refuse an empty edit or an expense id that is not a
+  positive integer without a request, and report a request that throws as
+  `UNKNOWN_OUTCOME`. A lost create says to send it again within 24 hours with
+  the same idempotency key, fields and token, and after that to look for it
+  among committed and uncommitted expenses. `hasAtMostTwoDecimals` checks an
+  artist split.
 - `exchange()` sends an `idempotencyKey` given without `idempotency: true`.
 
 ### Changed

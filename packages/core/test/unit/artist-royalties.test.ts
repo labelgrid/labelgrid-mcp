@@ -80,6 +80,27 @@ function headerOf(call: Call, name: string): string | undefined {
 const expenseText = (fields: string) =>
   `{"id":${EXPENSE_ID},"expense_number":"E0041","date":"2026-01-02 00:00:00","category":"Expense","amount":100,"artist_split_percentage":null,"description":"Mixing","committed":false,"account_id":"${ACCOUNT}","release_id":null,"account":{"account_number":"${ACCOUNT}","artist":{"id":5,"name":"Ada"}},"release":null${fields}}`;
 
+const REL = 'a8Xk29QpLm';
+
+/** An uncommitted expense on release `REL` with no account, then each replacement in `over`. */
+function onRelease(over: Record<string, string>): string {
+  let text = expenseText('')
+    .replace(`"account_id":"${ACCOUNT}"`, '"account_id":null')
+    .replace(
+      `"account":{"account_number":"${ACCOUNT}","artist":{"id":5,"name":"Ada"}}`,
+      '"account":null',
+    )
+    .replace('"release_id":null', `"release_id":"${REL}"`)
+    .replace('"release":null', `"release":{"id":42,"public_id":"${REL}","title":"Tide"}`);
+  for (const [from, to] of Object.entries(over)) {
+    if (!text.includes(from)) throw new Error(`onRelease: ${from} is not in the record`);
+    text = text.replace(from, to);
+  }
+  return text;
+}
+
+const relBody = { date: '2026-01-02', category: 'Expense', amount: 100, release_id: REL };
+
 describe('artist royalties checks', () => {
   it('isArtistAccountId accepts a UUID in either case', () => {
     expect(isArtistAccountId(ACCOUNT)).toBe(true);
@@ -237,6 +258,63 @@ describe('createArtistExpense', () => {
     const { client, calls } = clientWith(() => raw(201, expenseText('')));
     await createArtistExpense(client, { ...body, commit: true } as typeof body, KEY, READ_BACK);
     expect(JSON.parse(String(calls[0].init.body))).toStrictEqual(body);
+  });
+
+  it("a create is not done when the record's release id is not a string", async () => {
+    const created = [
+      onRelease({ '"release_id":"a8Xk29QpLm"': '"release_id":["a8Xk29QpLm"]' }),
+      onRelease({ '"public_id":"a8Xk29QpLm"': '"public_id":["a8Xk29QpLm"]' }),
+    ];
+    for (const response of created) {
+      const { client } = clientWith(() => raw(201, response));
+      const error = errorOf(await createArtistExpense(client, relBody, KEY, READ_BACK));
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.message).toContain('release_id');
+    }
+    const edited = onRelease({
+      '"id":42': '"id":[42]',
+      '"release_id":"a8Xk29QpLm"': '"release_id":"zzz"',
+      '"public_id":"a8Xk29QpLm"': '"public_id":"zzz"',
+    });
+    const { client } = clientWith(() => raw(200, edited));
+    const error = errorOf(
+      await updateArtistExpense(client, EXPENSE_ID, { release_id: '42' }, READ_BACK),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.message).toContain('release_id');
+
+    const good = clientWith(() => raw(201, onRelease({})));
+    expect(dataOf(await createArtistExpense(good.client, relBody, KEY, READ_BACK)).id).toBe(
+      EXPENSE_ID,
+    );
+  });
+
+  it('a create that sent no account is not done when the record shows one', async () => {
+    const accountShown = `"account":{"account_number":"${ACCOUNT}","artist":{"id":5,"name":"Ada"}}`;
+    const cases = [
+      onRelease({
+        '"account_id":null': `"account_id":"${ACCOUNT}"`,
+        '"account":null': accountShown,
+      }),
+      onRelease({ '"account":null': accountShown }),
+    ];
+    for (const response of cases) {
+      const { client } = clientWith(() => raw(201, response));
+      const error = errorOf(await createArtistExpense(client, relBody, KEY, READ_BACK));
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.message).toContain('an account that was not sent');
+      expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+      expect(error.message).toContain('do not send the create again');
+      expect(error.details).toEqual({ expense_id: EXPENSE_ID });
+    }
+    const omitted = onRelease({ '"account_id":null,': '', '"account":null,': '' });
+    expect(omitted).not.toContain('"account');
+    for (const response of [onRelease({}), omitted]) {
+      const { client } = clientWith(() => raw(201, response));
+      expect(dataOf(await createArtistExpense(client, relBody, KEY, READ_BACK)).id).toBe(
+        EXPENSE_ID,
+      );
+    }
   });
 
   it('a 2xx without an expense id is UNKNOWN_OUTCOME', async () => {

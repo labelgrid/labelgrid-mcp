@@ -193,8 +193,8 @@ function unknownOutcome(message: string, status: number, cause?: string): ApiRes
 
 /**
  * Creates an expense under the caller's idempotency key. Done only on a 201
- * whose uncommitted record shows every sent field; a replay of an earlier
- * request is marked as one.
+ * whose uncommitted record shows every sent field and no account that was not
+ * sent; a replay of an earlier request is marked as one.
  */
 export async function createArtistExpense(
   client: ExchangeClient,
@@ -274,6 +274,19 @@ export async function createArtistExpense(
       },
     };
   }
+  // An expense with an account goes to that account: a create that sent none
+  // is not done when its record shows one.
+  const shown = (value: unknown) => value !== undefined && value !== null;
+  if (body.account_id === undefined && (shown(expense.account_id) || shown(expense.account))) {
+    return {
+      error: {
+        code: 'UNKNOWN_OUTCOME',
+        message: `The create returned expense ${id}, but its record shows an account that was not sent. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
+        status,
+        details: { expense_id: id },
+      },
+    };
+  }
   return result;
 }
 
@@ -319,17 +332,16 @@ function showsField(
       if (sent === null) {
         return got === null && (expense.release === null || expense.release === undefined);
       }
-      if (got === null || got === undefined) return false;
-      const present = (value: unknown) => value !== undefined && value !== null;
-      if (release !== undefined && present(release.public_id)) {
-        if (String(got) !== String(release.public_id)) return false;
-      }
+      // The record names its release by public id, a string; a nested public
+      // id, when present, is that same string.
+      if (typeof got !== 'string') return false;
+      const publicId = release?.public_id;
+      if (publicId !== undefined && publicId !== null && publicId !== got) return false;
       const s = String(sent);
+      const nestedId = release?.id;
       return (
-        String(got) === s ||
-        (release !== undefined &&
-          ((present(release.public_id) && String(release.public_id) === s) ||
-            (present(release.id) && String(release.id) === s)))
+        got === s ||
+        ((typeof nestedId === 'number' || typeof nestedId === 'string') && String(nestedId) === s)
       );
     }
     case 'description':
