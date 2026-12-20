@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `distribute_release`, `upload_review_document`, `manage_track_license`,
+  `add_review_issue_note` and `get_release_review` say which read each
+  argument comes from and what each write needs: a proof refusal is answered
+  with new proof for every track a request is about, taken from the issue's
+  `affected_tracks`; a licence upload needs `type`, and a cover also needs
+  `original_track_link`; a note is 10 to 2,000 characters and each call
+  appends one; an issue's `level` says whether it still needs an answer.
+- Concise `get_catalog_item` and `search_catalog` keep a release's review
+  status (`customer_review`: `state`, `attention_owner` and
+  `post_approval_ask`).
+- Concise `get_release_review` issues keep `level`, `custom_description` and
+  each note's `verdict`, `awaiting_explanation` and `customer_reason`.
+
+### Fixed
+
+- A `proof_documents_required` refusal returns `sendback_at` and
+  `requirements`.
+- `add_review_issue_note` accepts the review issue id as the decimal string
+  the reads return.
+
 ## [0.10.1] - 2026-12-01
 
 ### Changed
