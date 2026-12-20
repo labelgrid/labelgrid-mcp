@@ -10,7 +10,7 @@
  * protocol errors).
  */
 
-import { type ApiResult, type LabelGridClient, log } from '@labelgrid/core';
+import { type ApiResult, type LabelGridClient, log, redactSecrets } from '@labelgrid/core';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
@@ -159,7 +159,7 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         }
         const logged = tool.logArgs ? tool.logArgs(args ?? {}) : (args ?? {});
         log('info', `tool ${tool.name}`, {
-          args: maskDeep(logged, config.token),
+          args: maskDeep(redactSecrets(logged), config.token),
           duration_ms: Date.now() - startedAt,
         });
         return maskToken(toToolResult(result) as CallToolResult, config.token);

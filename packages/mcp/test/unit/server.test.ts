@@ -376,6 +376,22 @@ describe('buildServer tool invocation', () => {
     }
   });
 
+  it('the log line keeps hiding a value under a secret-named argument', async () => {
+    const tool: ToolDef = {
+      ...accountTools[0],
+      name: 'takes_token_id',
+      inputShape: { token_id: z.number() },
+      handler: async () => ({ data: { ok: true } }),
+    };
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(config(), fetchFn as unknown as typeof fetch, [tool]);
+    await client.callTool({ name: 'takes_token_id', arguments: { token_id: 987654 } });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool takes_token_id');
+    expect(written).not.toContain('987654');
+  });
+
   it('errors when calling a gated-off tool and never invokes its handler', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connect(config({ writes: false }), fetchFn as unknown as typeof fetch);
