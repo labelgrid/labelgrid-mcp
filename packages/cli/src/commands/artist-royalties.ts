@@ -138,17 +138,20 @@ type Recipient =
 
 type Preview = { expense: Record<string, unknown>; recipient: Recipient };
 
+/** What a preview read proves: the preview, that the expense is already committed, or what it lacks. */
+type Proof = Preview | { alreadyCommitted: true } | { lacks: string };
+
 /**
  * Checks that a preview read proves what the prompt states: the same id, not
  * committed, a date, a known category, a numeric amount, a split that is a
  * number or an explicit null, and a recipient whose two forms agree. Returns
  * what it lacks otherwise.
  */
-function provePreview(data: unknown, expenseId: number): Preview | { lacks: string } {
+function provePreview(data: unknown, expenseId: number): Proof {
   const expense = record(data);
   if (expense === undefined) return { lacks: 'an expense record' };
   if (expense.id !== expenseId) return { lacks: `expense ${expenseId}` };
-  if (expense.committed === true) return { lacks: 'an expense that is not committed yet' };
+  if (expense.committed === true) return { alreadyCommitted: true };
   if (expense.committed !== false) return { lacks: 'whether it is committed' };
   if (typeof expense.date !== 'string' || expense.date === '') return { lacks: 'a date' };
   if (!(ARTIST_EXPENSE_CATEGORIES as readonly unknown[]).includes(expense.category)) {
@@ -265,6 +268,13 @@ async function readPreview(ctx: CommandContext, expenseId: number): Promise<Prev
   const read = withAccessHint(await ctx.client.get(artistRoyaltyPaths.expense(expenseId)));
   if ('error' in read) fail(ctx, read.error);
   const proved = provePreview(read.data, expenseId);
+  if ('alreadyCommitted' in proved) {
+    fail(ctx, {
+      code: 'ALREADY_COMMITTED',
+      message: `Expense ${expenseId} is already committed; this command sent no commit.`,
+      status: 0,
+    });
+  }
   if ('lacks' in proved) {
     fail(ctx, {
       code: 'PREVIEW_INCOMPLETE',

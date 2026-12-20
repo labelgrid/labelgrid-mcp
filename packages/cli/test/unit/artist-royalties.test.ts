@@ -1180,6 +1180,46 @@ describe('artist-royalties commit-expense', () => {
     expect(second.stderr).toContain('PREVIEW_INCOMPLETE');
   });
 
+  it('commit-expense says when a preview read shows the expense committed', async () => {
+    const line = `ALREADY_COMMITTED: Expense ${EXPENSE_ID} is already committed; this command sent no commit.`;
+    const already = { data: { ...EXPENSE, committed: true } };
+    const cases: Array<[string[], ApiResult<unknown> | Array<ApiResult<unknown>>]> = [
+      [ar('commit-expense', String(EXPENSE_ID)), already],
+      [ar('commit-expense', String(EXPENSE_ID)), [{ data: EXPENSE }, already]],
+      [['--json', ...ar('commit-expense', String(EXPENSE_ID))], already],
+    ];
+    for (const [argv, reads] of cases) {
+      const r = await run(argv, { answer: 'y', stub: commitStub(reads, COMMITTED) });
+      expect(writes(r)).toBe(0);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(line);
+      expect(r.stderr).not.toContain('PREVIEW_INCOMPLETE');
+      if (argv[0] === '--json') expect(JSON.parse(r.stdout).error.code).toBe('ALREADY_COMMITTED');
+    }
+
+    const other = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: { ...EXPENSE, id: OTHER_EXPENSE_ID, committed: true } }, COMMITTED),
+    });
+    expect(other.stderr).toContain('PREVIEW_INCOMPLETE');
+    expect(other.stderr).not.toContain('ALREADY_COMMITTED');
+
+    const yes = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
+      clientCfg: {
+        exchange: () => ({
+          result: {
+            error: { code: 'VALIDATION_FAILED', message: 'Already committed.', status: 422 },
+          },
+          status: 422,
+        }),
+      },
+    });
+    expect(yes.calls.map((c) => c.method)).toEqual(['exchange']);
+    expect(yes.stderr).toContain('VALIDATION_FAILED');
+    expect(yes.stderr).not.toContain('ALREADY_COMMITTED');
+    expect(yes.code).toBe(1);
+  });
+
   it('commit-expense shows API text escaped', async () => {
     const title = 'A\nB\x1b[31mC\u202eD';
     const r = await run(ar('commit-expense', String(EXPENSE_ID)), {

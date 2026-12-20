@@ -24,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmation and stops with `PREVIEW_STALE` if its terms or recipient
   changed; this narrows the window before the commit but does not close it,
   and a commit whose result differs from the preview exits 1 with
-  `COMMITTED_WITH_CHANGES`. `create-expense` sends nothing until its
-  idempotency key is written to stderr (`KEY_NOT_SHOWN` otherwise).
-  `update-expense` takes `--clear-split` and `--clear-description`. Text from
-  the API is printed with control characters escaped. `download-statement`
-  writes nothing unless the download ends as a complete PDF.
+  `COMMITTED_WITH_CHANGES`. Without `--yes`, an expense that either read shows
+  as already committed stops with `ALREADY_COMMITTED`. `create-expense` sends
+  nothing until its idempotency key is written to stderr (`KEY_NOT_SHOWN`
+  otherwise). `update-expense` takes `--clear-split` and
+  `--clear-description`. Text from the API is printed with control characters
+  escaped. `download-statement` writes nothing unless the download ends as a
+  complete PDF.
 
 ### Changed
 
