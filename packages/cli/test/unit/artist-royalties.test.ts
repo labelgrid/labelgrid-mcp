@@ -434,6 +434,14 @@ describe('artist-royalties reads', () => {
     }
   });
 
+  it('a --token value that extends the env token is masked whole in a usage error', async () => {
+    const longer = `${TEST_TOKEN}xyz`;
+    const r = await run(ar('account', longer, '--token', longer));
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('(received "[redacted]")');
+    expect(r.stderr).not.toContain('xyz');
+  });
+
   it('--json prints a 15-digit balance digit for digit', async () => {
     for (const balance of ['1234567.12345678', '-9999999.99999999']) {
       const r = await runReal(['--json', ...ar('account', ACCOUNT)], {
@@ -818,6 +826,21 @@ describe('artist-royalties expense writes', () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('KEY_NOT_SHOWN');
     expect(r.stderr).not.toContain(TEST_TOKEN);
+    expect(r.stderr).toContain('if an earlier request was made with this key');
+    expect(r.stderr).toContain('every page');
+  });
+
+  it('create-expense sends nothing when the token overlaps the end of its key', async () => {
+    const r = await runReal(
+      ar(...CREATE, '--amount', '100', '--account', ACCOUNT, '--idempotency-key', TEST_TOKEN),
+      {
+        env: { ...ENV, LABELGRID_API_TOKEN: `${TEST_TOKEN}.` },
+        fetch: () => json(EXPENSE, 201),
+      },
+    );
+    expect(r.fetches).toHaveLength(0);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('KEY_NOT_SHOWN');
   });
 
   it('create-expense ties the retry window to the first request with the key', async () => {

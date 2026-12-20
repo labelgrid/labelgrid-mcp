@@ -584,22 +584,20 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
       const ctx = context(resolved, cmd);
       const key = opts.idempotencyKey ?? randomUUID();
       // The key printed must be the key sent.
-      if (scrubSecrets(key, ctx.out.secrets) !== key) {
+      const keyField = `idempotency key: ${key}. `;
+      const keyLine = scrubSecrets(
+        `${keyField}If the outcome is unclear, send the same create again with this --idempotency-key and the same flags and token, within 24 hours of the first request made with this key; after that, or when you do not know when that was, look for the expense with ${READ_BACK.list}.\n`,
+        ctx.out.secrets,
+      );
+      if (!keyLine.startsWith(keyField)) {
         fail(ctx, {
           code: 'KEY_NOT_SHOWN',
-          message:
-            'The idempotency key contains the API token and would be masked in the output, so nothing was sent. Pass a different --idempotency-key.',
+          message: `The idempotency key overlaps the API token and would be masked in the output, so nothing was sent. Pass a different --idempotency-key; if an earlier request was made with this key, first look for the expense with ${READ_BACK.list}.`,
           status: 0,
         });
       }
       try {
-        await writeAndWait(
-          ctx.out.stderr,
-          scrubSecrets(
-            `idempotency key: ${key}. If the outcome is unclear, send the same create again with this --idempotency-key and the same flags and token, within 24 hours of the first request made with this key; after that, or when you do not know when that was, look for the expense with ${READ_BACK.list}.\n`,
-            ctx.out.secrets,
-          ),
-        );
+        await writeAndWait(ctx.out.stderr, keyLine);
       } catch {
         fail(ctx, {
           code: 'KEY_NOT_SHOWN',

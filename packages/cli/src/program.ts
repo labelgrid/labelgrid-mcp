@@ -122,10 +122,10 @@ export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Co
       writeOut: (s) => resolved.stdout.write(s),
       writeErr: (s) =>
         resolved.stderr.write(
-          argvSecrets.reduce(
-            (text, secret) => redactToken(text, secret),
-            redactToken(s, redactionToken()),
-          ),
+          [redactionToken(), ...argvSecrets]
+            .filter((secret): secret is string => secret !== undefined && secret !== '')
+            .sort((a, b) => b.length - a.length)
+            .reduce((text, secret) => redactToken(text, secret), s),
         ),
     });
 
