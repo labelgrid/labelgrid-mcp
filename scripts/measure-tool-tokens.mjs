@@ -35,7 +35,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 // catalog sits at ~8763 after trimming the new text. Same rule again.
 // Raised again from 8950 for the review guidance (which argument comes from
 // which read, what an upload and a note need) and the tool family that follows
-// in the same release. The guidance lands first and measures ~9171, so it
+// in the same release. The guidance lands first and measures ~9165, so it
 // carries the line; the tool family then finds the value already set.
 // Trim before raising this again.
 const BUDGET_TOKENS = 10050;
