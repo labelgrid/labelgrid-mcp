@@ -311,6 +311,80 @@ describe('LabelGridClient error normalization', () => {
     }
   });
 
+  describe('a 422 proof refusal', () => {
+    const message = 'This release still needs supporting documents before it can be resubmitted.';
+    const details = { '9001': ['track_license', 'review_document'] };
+    const sentBackAt = '2026-12-03T10:15:00+00:00';
+    const requirements = [
+      {
+        code: 9001,
+        issue_ids: [9012, 9013],
+        missing: ['track_license', 'review_document'],
+        document_types: ['rights_proof'],
+        extra: ['kept'],
+      },
+    ];
+
+    it('passes through the send-back time and requirements of a 422 proof refusal', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(422, {
+          message,
+          error_code: 'proof_documents_required',
+          details,
+          sendback_at: sentBackAt,
+          requirements,
+        }),
+      );
+      const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases/9/distribute');
+      expect(isOk(r)).toBe(false);
+      if (!isOk(r)) {
+        expect(r.error).toMatchObject({
+          code: 'proof_documents_required',
+          status: 422,
+          details,
+          sendback_at: sentBackAt,
+        });
+        // Entries arrive whole, including a key this client does not know.
+        expect(r.error.requirements).toEqual(requirements);
+      }
+    });
+
+    it('passes them through on the nested error shape too', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(422, {
+          error: { code: 'proof_documents_required', message },
+          details,
+          sendback_at: sentBackAt,
+          requirements,
+        }),
+      );
+      const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases/9/distribute');
+      expect(isOk(r)).toBe(false);
+      if (!isOk(r)) {
+        expect(r.error).toMatchObject({
+          code: 'proof_documents_required',
+          status: 422,
+          message,
+          details,
+          sendback_at: sentBackAt,
+        });
+        expect(r.error.requirements).toEqual(requirements);
+      }
+    });
+
+    it('adds neither key to an error that does not carry them', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(422, { message: 'The given data was invalid.', errors: { title: ['x'] } }),
+      );
+      const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases', {});
+      expect(isOk(r)).toBe(false);
+      if (!isOk(r)) {
+        expect('sendback_at' in r.error).toBe(false);
+        expect('requirements' in r.error).toBe(false);
+      }
+    });
+  });
+
   it('maps 422 to VALIDATION_FAILED with errors and errors_structured passthrough', async () => {
     const fetchFn = vi.fn(async () =>
       jsonResponse(422, {

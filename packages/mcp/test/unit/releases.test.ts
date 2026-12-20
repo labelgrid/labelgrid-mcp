@@ -130,6 +130,74 @@ describe('get_release_review', () => {
     expect(data.data).toEqual([{ id: 4, code: 'artwork_low_res', severity: 'error' }]);
   });
 
+  it("keeps level, the request text and each note's verdict fields in the concise issues view", async () => {
+    const reason =
+      'The uploaded document could not be read. Please re-upload it as a PDF or a high-resolution image.';
+    const note = (id: number, extra: Record<string, unknown>) => ({
+      id,
+      author_role: 'customer',
+      text: 'See the attached licence.',
+      submitted_at: '2026-12-05T09:00:00+00:00',
+      ...extra,
+    });
+    const payload = {
+      data: [
+        {
+          id: '4',
+          code: 'artwork_low_res',
+          level: 'blocking',
+          requires_feedback: true,
+          custom_description: 'Please send the licence for track 2.',
+          internal_blob: 'x',
+          notes: [],
+        },
+        {
+          id: '5',
+          code: 'artwork_low_res',
+          level: 'answered',
+          requires_feedback: true,
+          custom_description: null,
+          notes: [
+            note(1, { verdict: 'rejected', awaiting_explanation: false, customer_reason: reason }),
+            note(2, { verdict: null, awaiting_explanation: true, customer_reason: reason }),
+            note(3, { verdict: null, awaiting_explanation: false, customer_reason: null }),
+          ],
+        },
+      ],
+    };
+    const { ctx } = harness(payload);
+    const r = await byName('get_release_review').handler({ release_id: 77, view: 'issues' }, ctx);
+    const data = ('data' in r ? r.data : null) as Record<string, unknown>;
+    expect(data.data).toEqual([
+      {
+        id: '4',
+        code: 'artwork_low_res',
+        level: 'blocking',
+        requires_feedback: true,
+        custom_description: 'Please send the licence for track 2.',
+        notes: [],
+      },
+      {
+        id: '5',
+        code: 'artwork_low_res',
+        level: 'answered',
+        requires_feedback: true,
+        custom_description: null,
+        notes: [
+          { id: 1, verdict: 'rejected', awaiting_explanation: false, customer_reason: reason },
+          { id: 2, verdict: null, awaiting_explanation: true, customer_reason: reason },
+          { id: 3, verdict: null, awaiting_explanation: false, customer_reason: null },
+        ],
+      },
+    ]);
+  });
+
+  it('get_release_review explains level', () => {
+    expect(byName('get_release_review').description).toMatch(
+      /`level`: blocking \(fix or answer it\), answered \(waiting on LabelGrid; do not answer again\), requires_feedback \(reply with a note\), informational/,
+    );
+  });
+
   it("response_format='detailed' returns the verbatim response", async () => {
     const payload = { data: [{ id: 4, internal_blob: 'kept' }] };
     const { ctx } = harness(payload);
@@ -628,6 +696,17 @@ describe('upload_review_document', () => {
     expect(desc).toMatch(/PDF/);
     expect(desc).toContain('20 MB');
   });
+
+  it('upload_review_document names the source of each argument', () => {
+    const desc = tool().description;
+    expect(desc).toMatch(
+      /track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; omit only when the file covers the whole release/,
+    );
+    expect(desc).toMatch(
+      /a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit/,
+    );
+    expect(desc).toMatch(/Never drop review_issue_id to get an upload through/);
+  });
 });
 
 describe('review-document coverage', () => {
@@ -825,5 +904,38 @@ describe('add_review_issue_note', () => {
     expect(lastInit(fetchFn).method).toBe('POST');
     expect(lastUrl(fetchFn)).toContain('/review-issues/12/notes');
     expect(lastBody(fetchFn)).toEqual({ note: 'fixed it' });
+  });
+
+  it('routes the understated AI disclosure issue to a note', () => {
+    const desc = byName('add_review_issue_note').description;
+    expect(desc).toMatch(/code metadata\.ai-disclosure-understated takes a note, never a document/);
+    expect(desc).not.toContain('DOCUMENT_ISSUE_NOT_ACCEPTING');
+  });
+
+  it('accepts the decimal-string id the reads return, through validation and into the URL', async () => {
+    const schema = z.object(byName('add_review_issue_note').inputShape);
+    const note = 'The sample is cleared for this release.';
+    const parsed = schema.safeParse({ review_issue_id: '9007199254740993', note });
+    expect(parsed.success).toBe(true);
+    const { fetchFn, ctx } = harness();
+    await byName('add_review_issue_note').handler(
+      (parsed.data ?? {}) as Record<string, unknown>,
+      ctx,
+    );
+    const path = new URL(lastUrl(fetchFn)).pathname;
+    expect(path.endsWith('/review-issues/9007199254740993/notes')).toBe(true);
+    expect(lastBody(fetchFn)).toEqual({ note });
+    expect(schema.safeParse({ review_issue_id: 12, note }).success).toBe(true);
+    for (const bad of ['012', '1.5', '', '9012/notes', 0, -1, 1.5]) {
+      expect(schema.safeParse({ review_issue_id: bad, note }).success).toBe(false);
+    }
+  });
+
+  it('says a note call appends and how to reconcile an unobserved one', () => {
+    const tool = byName('add_review_issue_note');
+    expect(tool.description).toMatch(
+      /Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues \(response_format detailed\) with the notes seen before it, and do not resend if unsure/,
+    );
+    expect(tool.inputShape.note.description).toBe('The note text, 10 to 2,000 characters.');
   });
 });

@@ -56,6 +56,73 @@ describe('toToolResult', () => {
     expect(JSON.parse(r.content[0].text)).toEqual({ error });
   });
 
+  describe('a proof refusal', () => {
+    const sentBackAt = '2026-12-03T10:15:00+00:00';
+    const requirements = [
+      {
+        code: 9001,
+        issue_ids: [9012, 9013],
+        missing: ['track_license', 'review_document'],
+        document_types: ['rights_proof'],
+        extra: ['kept'],
+      },
+    ];
+    const refusal = {
+      code: 'proof_documents_required',
+      message: 'This release still needs supporting documents before it can be resubmitted.',
+      status: 422,
+      details: { '9001': ['track_license', 'review_document'] },
+      sendback_at: sentBackAt,
+      requirements,
+    };
+
+    it('keeps the send-back time and requirements of a proof refusal in the tool text', () => {
+      const r = toToolResult({ error: refusal });
+      expect(r.isError).toBe(true);
+      expect(JSON.parse(r.content[0].text)).toEqual({ error: refusal });
+    });
+
+    it('marks oversized requirements as truncated, keeps the send-back time and points to the review reads', () => {
+      const huge = Array.from({ length: 6_000 }, (_, i) => ({
+        code: 9001,
+        issue_ids: [i],
+        missing: ['review_document'],
+        document_types: ['x'.repeat(100)],
+      }));
+      expect(JSON.stringify(huge).length).toBeGreaterThan(400_000);
+      const r = toToolResult({ error: { ...refusal, requirements: huge } });
+      expect(r.content[0].text.length).toBeLessThanOrEqual(400_000);
+      expect(r.isError).toBe(true);
+      const parsed = JSON.parse(r.content[0].text).error;
+      expect(parsed.code).toBe('proof_documents_required');
+      expect(parsed.requirements).toBe('[truncated]');
+      expect(parsed.sendback_at).toBe(sentBackAt);
+      expect(parsed.suggestion).toContain('get_release_review');
+      expect(parsed.suggestion).toMatch(/do not repeat/i);
+    });
+
+    it('keeps requirements whole when only the message is oversized', () => {
+      const r = toToolResult({ error: { ...refusal, message: 'm'.repeat(500_000) } });
+      expect(r.content[0].text.length).toBeLessThanOrEqual(400_000);
+      expect(r.isError).toBe(true);
+      const parsed = JSON.parse(r.content[0].text).error;
+      expect(parsed.code).toBe('proof_documents_required');
+      expect(parsed.requirements).toEqual(requirements);
+      expect(parsed.sendback_at).toBe(sentBackAt);
+      expect(parsed.message).toMatch(/\[truncated\]$/);
+    });
+
+    it('keeps requirements whole when unrelated diagnostics are oversized', () => {
+      const r = toToolResult({ error: { ...refusal, errors: 'e'.repeat(500_000) } });
+      expect(r.content[0].text.length).toBeLessThanOrEqual(400_000);
+      expect(r.isError).toBe(true);
+      const parsed = JSON.parse(r.content[0].text).error;
+      expect(parsed.errors).toBe('[truncated]');
+      expect(parsed.requirements).toEqual(requirements);
+      expect(parsed.sendback_at).toBe(sentBackAt);
+    });
+  });
+
   it('flags an error result with isError', () => {
     const r = toToolResult({ error: { code: 'X', message: 'boom', status: 400 } });
     expect(r.isError).toBe(true);
