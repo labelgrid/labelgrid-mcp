@@ -1,0 +1,1010 @@
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ARTIST_ROYALTIES_ACCESS_HINT, type ApiResult } from '@labelgrid/core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type ExchangeReply,
+  type RunResult,
+  TEST_TOKEN,
+  makeStubClient,
+  run,
+  runReal,
+} from '../helpers.js';
+
+const API = 'https://api.example.test/api/public';
+const ENV = { LABELGRID_API_TOKEN: TEST_TOKEN, LABELGRID_API_URL: API };
+const ACCOUNT = '3f2b6c1e-9a4d-4c8b-a1e2-0f5d7c9b8a61';
+const OTHER_ACCOUNT = '9c1d2e3f-4a5b-4c6d-8e7f-a0b1c2d3e4f5';
+const MONTH = '2026-01';
+const QUARTER = 'Q12026';
+const EXPENSE_ID = 41;
+const OTHER_EXPENSE_ID = 42;
+/** A release public id: a 26-character ULID. */
+const RELEASE = '01JD3X5Y7Z9ABCDEFGHJKMNPQR';
+const OTHER_RELEASE = '01JD3X5Y7Z9ABCDEFGHJKMNPQS';
+const KEY = 'key-0001-abcd';
+const EXPENSES_PATH = '/artist-royalties/expenses';
+const EXPENSE_PATH = `${EXPENSES_PATH}/${EXPENSE_ID}`;
+const PDF_PATH = `/artist-royalties/accounts/${ACCOUNT}/statements/${MONTH}/pdf`;
+const PDF_BYTES = '%PDF-1.7\nstatement body\n%%EOF\n';
+const UNAUTHENTICATED = { code: 'TOKEN_INVALID', message: 'Unauthenticated.', status: 401 };
+
+/** An uncommitted expense on an artist account, as the API returns it. */
+const EXPENSE: Record<string, unknown> = {
+  id: EXPENSE_ID,
+  expense_number: 'E0041',
+  date: '2026-01-02 00:00:00',
+  category: 'Expense',
+  amount: 100,
+  artist_split_percentage: null,
+  description: 'Mixing',
+  committed: false,
+  account_id: ACCOUNT,
+  release_id: null,
+  account: { account_number: ACCOUNT, artist: { id: 5, name: 'Ada' } },
+  release: null,
+};
+
+/** An uncommitted expense on a release, as the API returns it. */
+const RELEASE_EXPENSE: Record<string, unknown> = {
+  ...EXPENSE,
+  account_id: null,
+  account: null,
+  release_id: RELEASE,
+  release: { id: 9, public_id: RELEASE, title: 'Night Drive' },
+};
+
+let dir: string;
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'lg-cli-artist-royalties-'));
+});
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+function ar(...args: string[]): string[] {
+  return ['artist-royalties', ...args];
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function header(init: RequestInit, name: string): string | null {
+  return new Headers(init.headers as HeadersInit | undefined).get(name);
+}
+
+function pdf(body: BodyInit | null, contentType = 'application/pdf', status = 200): Response {
+  return new Response(body, { status, headers: { 'Content-Type': contentType } });
+}
+
+/** A usage error: exit 2, no request, and the command itself was recognised. */
+function expectUsage(r: RunResult, mention?: string): void {
+  expect(r.code).toBe(2);
+  expect(r.calls).toEqual([]);
+  expect(r.stderr).not.toContain('unknown command');
+  if (mention !== undefined) expect(r.stderr).toContain(mention);
+}
+
+/** The opts object of the n-th exchange call. */
+function exchangeOpts(
+  r: RunResult,
+  n = 0,
+): { body?: Record<string, unknown> } & Record<string, unknown> {
+  const calls = r.calls.filter((c) => c.method === 'exchange');
+  return calls[n].args[2] as { body?: Record<string, unknown> } & Record<string, unknown>;
+}
+
+function writes(r: RunResult): number {
+  return r.calls.filter((c) => c.method === 'exchange').length;
+}
+
+/** A stub whose GET of the expense returns `preview` and whose PATCH returns `committed`. */
+function commitStub(preview: ApiResult<unknown>, committed?: ApiResult<unknown>) {
+  return makeStubClient({
+    resultFor: (method, path) => {
+      if (path !== EXPENSE_PATH) return undefined;
+      if (method === 'get') return preview;
+      if (method === 'patch') return committed;
+      return undefined;
+    },
+  });
+}
+
+function without(record: Record<string, unknown>, key: string): Record<string, unknown> {
+  const { [key]: _omitted, ...rest } = record;
+  return rest;
+}
+
+describe('artist-royalties reads', () => {
+  it('accounts routes the search and paging', async () => {
+    const r = await run(ar('accounts', '--search', 'ada', '--page', '2', '--per-page', '10'));
+    expect(r.code).toBe(0);
+    expect(r.calls).toEqual([
+      {
+        method: 'get',
+        args: [
+          '/artist-royalties/accounts',
+          { page: '2', per_page: '10', filter: { search: 'ada' } },
+        ],
+      },
+    ]);
+  });
+
+  it('account routes to the account path', async () => {
+    const r = await run(ar('account', ACCOUNT));
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0].method).toBe('get');
+    expect(r.calls[0].args[0]).toBe(`/artist-royalties/accounts/${ACCOUNT}`);
+    expect(r.calls[0].args[1]).toBeUndefined();
+  });
+
+  it('statements derives the type from the period, and sends none without one', async () => {
+    const month = await run(
+      ar('statements', '--account', ACCOUNT, '--period', MONTH, '--search', 'jan', '--page', '1'),
+    );
+    expect(month.code).toBe(0);
+    expect(month.calls).toEqual([
+      {
+        method: 'get',
+        args: [
+          '/artist-royalties/statements',
+          {
+            page: '1',
+            filter: { account_id: ACCOUNT, type: 'month', period: MONTH, search: 'jan' },
+          },
+        ],
+      },
+    ]);
+
+    const quarter = await run(ar('statements', '--period', QUARTER, '--per-page', '5'));
+    expect(quarter.code).toBe(0);
+    expect(quarter.calls[0].args).toEqual([
+      '/artist-royalties/statements',
+      { per_page: '5', filter: { type: 'quarter', period: QUARTER } },
+    ]);
+
+    const none = await run(ar('statements'));
+    expect(none.code).toBe(0);
+    expect(none.calls[0].args[0]).toBe('/artist-royalties/statements');
+    const query = none.calls[0].args[1] as { filter?: Record<string, unknown> } | undefined;
+    expect(query?.filter?.type).toBeUndefined();
+    expect(query?.filter?.period).toBeUndefined();
+  });
+
+  it('statement routes to the account statement for the period', async () => {
+    const r = await run(ar('statement', ACCOUNT, '--period', QUARTER));
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0].method).toBe('get');
+    expect(r.calls[0].args[0]).toBe(`/artist-royalties/accounts/${ACCOUNT}/statements/${QUARTER}`);
+  });
+
+  it('transactions routes the account, the date range and paging', async () => {
+    const r = await run(
+      ar(
+        'transactions',
+        '--account',
+        ACCOUNT,
+        '--start-date',
+        '2026-01-01',
+        '--end-date',
+        '2026-03-31',
+        '--page',
+        '3',
+        '--per-page',
+        '50',
+      ),
+    );
+    expect(r.code).toBe(0);
+    expect(r.calls).toEqual([
+      {
+        method: 'get',
+        args: [
+          `/artist-royalties/accounts/${ACCOUNT}/transactions`,
+          {
+            page: '3',
+            per_page: '50',
+            filter: { start_date: '2026-01-01', end_date: '2026-03-31' },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('expenses routes every filter', async () => {
+    const r = await run(
+      ar(
+        'expenses',
+        '--account',
+        ACCOUNT,
+        '--search',
+        'mix',
+        '--start-date',
+        '2026-01-01',
+        '--end-date',
+        '2026-01-31',
+        '--status',
+        'uncommitted',
+        '--page',
+        '2',
+        '--per-page',
+        '25',
+      ),
+    );
+    expect(r.code).toBe(0);
+    expect(r.calls).toEqual([
+      {
+        method: 'get',
+        args: [
+          EXPENSES_PATH,
+          {
+            page: '2',
+            per_page: '25',
+            filter: {
+              account_id: ACCOUNT,
+              search: 'mix',
+              start_date: '2026-01-01',
+              end_date: '2026-01-31',
+              committed_status: 'uncommitted',
+            },
+          },
+        ],
+      },
+    ]);
+    const committed = await run(ar('expenses', '--status', 'committed'));
+    expect(committed.code).toBe(0);
+    const query = committed.calls[0].args[1] as { filter: Record<string, unknown> };
+    expect(query.filter.committed_status).toBe('committed');
+  });
+
+  it('expense routes to the expense path', async () => {
+    const r = await run(ar('expense', String(EXPENSE_ID)), {
+      clientCfg: { result: { data: EXPENSE } },
+    });
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0].method).toBe('get');
+    expect(r.calls[0].args[0]).toBe(EXPENSE_PATH);
+    expect(r.stdout).toContain('E0041');
+  });
+
+  it('statement without --period is a usage error', async () => {
+    expectUsage(await run(ar('statement', ACCOUNT)), '--period');
+  });
+
+  it('transactions without --account is a usage error', async () => {
+    expectUsage(await run(ar('transactions')), '--account');
+  });
+
+  it('--status open is a usage error', async () => {
+    expectUsage(await run(ar('expenses', '--status', 'open')), '--status');
+  });
+
+  it('a numeric or malformed account is a usage error naming account_number', async () => {
+    for (const argv of [
+      ar('account', '42'),
+      ar('account', 'not-an-account'),
+      ar('statement', '42', '--period', MONTH),
+      ar('transactions', '--account', '42'),
+      ar('statements', '--account', 'abc'),
+      ar('expenses', '--account', '42'),
+      ar('download-statement', '42', '--period', MONTH, '--out', join(dir, 'never.pdf')),
+    ]) {
+      expectUsage(await run(argv), 'account_number');
+    }
+  });
+
+  it('a malformed period is a usage error', async () => {
+    for (const period of ['2026-1', '2026-13', 'Q52026', 'Q1-2026', '202601']) {
+      expectUsage(await run(ar('statement', ACCOUNT, '--period', period)), 'period');
+      expectUsage(await run(ar('statements', '--period', period)), 'period');
+    }
+  });
+
+  it('an expense id of .., 7/commit or 20 digits is a usage error', async () => {
+    for (const id of ['..', '7/commit', '12345678901234567890']) {
+      expectUsage(await run(ar('expense', id)));
+      expectUsage(await run(ar('update-expense', id, '--amount', '5')));
+      expectUsage(await run(ar('delete-expense', id, '--yes')));
+      expectUsage(await run(ar('commit-expense', id, '--yes')));
+    }
+  });
+
+  it('--json prints a 15-digit balance digit for digit', async () => {
+    for (const balance of ['1234567.12345678', '-9999999.99999999']) {
+      const r = await runReal(['--json', ...ar('account', ACCOUNT)], {
+        env: ENV,
+        fetch: () =>
+          new Response(`{"account_number":"${ACCOUNT}","current_balance":${balance}}`, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      });
+      expect(r.code).toBe(0);
+      expect(r.fetches[0].url).toBe(`${API}/artist-royalties/accounts/${ACCOUNT}`);
+      expect(r.stdout).toMatch(
+        new RegExp(`"current_balance":\\s*${balance.replace('.', '\\.')}\\b`),
+      );
+    }
+  });
+
+  it("a statement's totals as numbers", async () => {
+    const body =
+      '{"opening_balance":1250.5,"closing_balance":980.25,"total_credits":0,"total_debits":270.25,"transactions":[]}';
+    const r = await runReal(['--json', ...ar('statement', ACCOUNT, '--period', MONTH)], {
+      env: ENV,
+      fetch: () =>
+        new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    });
+    expect(r.code).toBe(0);
+    expect(r.fetches[0].url).toBe(
+      `${API}/artist-royalties/accounts/${ACCOUNT}/statements/${MONTH}`,
+    );
+    expect(r.stdout).toMatch(/"opening_balance":\s*1250\.5\b/);
+    expect(r.stdout).toMatch(/"closing_balance":\s*980\.25\b/);
+    expect(r.stdout).toMatch(/"total_credits":\s*0\b/);
+    expect(r.stdout).toMatch(/"total_debits":\s*270\.25\b/);
+    expect(r.stdout).not.toContain('"1250.5"');
+    expect(r.stdout).not.toContain('"980.25"');
+  });
+
+  it('a 401 shows the advice in human mode and in --json', async () => {
+    const clientCfg = { result: { error: UNAUTHENTICATED } };
+
+    const human = await run(ar('accounts'), { clientCfg });
+    expect(human.code).toBe(1);
+    expect(human.stderr).toContain('UNAUTHORIZED: Unauthenticated.');
+    const lines = human.stderr.split('\n');
+    const advice = lines.find((l) => l.includes(ARTIST_ROYALTIES_ACCESS_HINT));
+    expect(advice).toBeDefined();
+    expect(advice).not.toContain('UNAUTHORIZED');
+
+    const asJson = await run(['--json', ...ar('accounts')], { clientCfg });
+    expect(asJson.code).toBe(1);
+    const parsed = JSON.parse(asJson.stdout) as { error: Record<string, unknown> };
+    expect(parsed.error.code).toBe('UNAUTHORIZED');
+    expect(parsed.error.message).toBe('Unauthenticated.');
+    expect(parsed.error.suggestion).toBe(ARTIST_ROYALTIES_ACCESS_HINT);
+  });
+
+  it('a 401 on download-statement shows the advice in human mode and in --json', async () => {
+    const d = mkdtempSync(join(dir, 'pdf401-'));
+    const out = join(d, 'statement.pdf');
+    const clientCfg = { rawResponse: () => json({ message: 'Unauthenticated.' }, 401) };
+    const argv = ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out);
+
+    const human = await run(argv, { clientCfg });
+    expect(human.code).toBe(1);
+    expect(human.stderr).toContain('UNAUTHORIZED: Unauthenticated.');
+    const advice = human.stderr.split('\n').find((l) => l.includes(ARTIST_ROYALTIES_ACCESS_HINT));
+    expect(advice).toBeDefined();
+    expect(advice).not.toContain('UNAUTHORIZED');
+
+    const asJson = await run(['--json', ...argv], { clientCfg });
+    expect(asJson.code).toBe(1);
+    const parsed = JSON.parse(asJson.stdout) as { error: Record<string, unknown> };
+    expect(parsed.error.code).toBe('UNAUTHORIZED');
+    expect(parsed.error.suggestion).toBe(ARTIST_ROYALTIES_ACCESS_HINT);
+    expect(readdirSync(d)).toEqual([]);
+  });
+});
+
+describe('artist-royalties download-statement', () => {
+  it('download-statement writes the PDF with an authenticated raw GET', async () => {
+    const d = mkdtempSync(join(dir, 'pdf-ok-'));
+    const out = join(d, 'statement.pdf');
+    const r = await runReal(
+      ['--json', ...ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out)],
+      { env: ENV, fetch: () => pdf(PDF_BYTES) },
+    );
+    expect(r.code).toBe(0);
+    expect(r.fetches).toHaveLength(1);
+    expect(r.fetches[0].url).toBe(`${API}${PDF_PATH}`);
+    expect(r.fetches[0].init.method).toBe('GET');
+    expect(header(r.fetches[0].init, 'Authorization')).toBe(`Bearer ${TEST_TOKEN}`);
+    expect(readFileSync(out, 'utf8')).toBe(PDF_BYTES);
+    expect(readdirSync(d)).toEqual(['statement.pdf']);
+    const printed = JSON.parse(r.stdout) as { saved_to: string; bytes: number };
+    expect(realpathSync(printed.saved_to)).toBe(realpathSync(out));
+    expect(printed.bytes).toBe(Buffer.byteLength(PDF_BYTES));
+    expect(r.stdout).not.toContain(TEST_TOKEN);
+    expect(r.stderr).not.toContain(TEST_TOKEN);
+  });
+
+  it('never overwrites without --force', async () => {
+    const d = mkdtempSync(join(dir, 'pdf-exists-'));
+    const out = join(d, 'statement.pdf');
+    writeFileSync(out, 'old statement');
+    const r = await run(ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out), {
+      clientCfg: { rawResponse: () => pdf(PDF_BYTES) },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('FILE_EXISTS');
+    expect(readFileSync(out, 'utf8')).toBe('old statement');
+    expect(readdirSync(d)).toEqual(['statement.pdf']);
+  });
+
+  it('a relative --out is refused before any call', async () => {
+    const r = await run(
+      ar('download-statement', ACCOUNT, '--period', MONTH, '--out', 'statement.pdf'),
+      { clientCfg: { rawResponse: () => pdf(PDF_BYTES) } },
+    );
+    expect(r.code).not.toBe(0);
+    expect(r.calls).toEqual([]);
+    expect(r.stderr).not.toContain('unknown command');
+    expect(r.stderr).toContain('absolute');
+  });
+
+  it('an HTTP error is a structured error (exit 1)', async () => {
+    const d = mkdtempSync(join(dir, 'pdf-404-'));
+    const out = join(d, 'statement.pdf');
+    const clientCfg = {
+      rawResponse: () => json({ message: 'No statement for that period.' }, 404),
+    };
+    const argv = ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out);
+    const human = await run(argv, { clientCfg });
+    expect(human.code).toBe(1);
+    expect(human.calls[0]).toEqual({ method: 'getRaw', args: [PDF_PATH, undefined] });
+    expect(human.stderr).toContain('NOT_FOUND: No statement for that period.');
+    const asJson = await run(['--json', ...argv], { clientCfg });
+    expect(asJson.code).toBe(1);
+    const parsed = JSON.parse(asJson.stdout) as { error: Record<string, unknown> };
+    expect(parsed.error.code).toBe('NOT_FOUND');
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  /** Answers that must never be published as the statement. */
+  const failures: Array<[string, () => Response]> = [
+    ['a 204', () => pdf(null, 'application/pdf', 204)],
+    ['zero bytes', () => pdf('')],
+    ['text/html', () => pdf(PDF_BYTES, 'text/html')],
+    ['application/pdfx', () => pdf(PDF_BYTES, 'application/pdfx')],
+    ['HTML labelled application/pdf', () => pdf('<html><body>Sign in</body></html>')],
+    [
+      'a body that fails midway',
+      () =>
+        pdf(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('%PDF-1.7\npartial'));
+              controller.error(new Error('connection reset mid-stream'));
+            },
+          }),
+        ),
+    ],
+  ];
+
+  it('with --force, an existing file survives every failure', async () => {
+    for (const [name, response] of failures) {
+      const d = mkdtempSync(join(dir, 'pdf-force-fail-'));
+      const out = join(d, 'statement.pdf');
+      writeFileSync(out, 'old statement');
+      const r = await run(
+        ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out, '--force'),
+        { clientCfg: { rawResponse: response } },
+      );
+      expect(r.code, name).toBe(1);
+      expect(readFileSync(out, 'utf8'), name).toBe('old statement');
+      expect(readdirSync(d), name).toEqual(['statement.pdf']);
+    }
+  });
+
+  it('without --force, the same failures write nothing', async () => {
+    for (const [name, response] of failures) {
+      const d = mkdtempSync(join(dir, 'pdf-fail-'));
+      const out = join(d, 'statement.pdf');
+      const r = await run(ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out), {
+        clientCfg: { rawResponse: response },
+      });
+      expect(r.code, name).toBe(1);
+      expect(r.calls[0]?.method, name).toBe('getRaw');
+      expect(readdirSync(d), name).toEqual([]);
+    }
+  });
+
+  it('with --force, a real PDF replaces the file', async () => {
+    const d = mkdtempSync(join(dir, 'pdf-replace-'));
+    const out = join(d, 'statement.pdf');
+    writeFileSync(out, 'old statement');
+    const r = await run(
+      ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out, '--force'),
+      { clientCfg: { rawResponse: () => pdf(PDF_BYTES, 'application/pdf; charset=binary') } },
+    );
+    expect(r.code).toBe(0);
+    expect(readFileSync(out, 'utf8')).toBe(PDF_BYTES);
+    expect(readdirSync(d)).toEqual(['statement.pdf']);
+  });
+});
+
+describe('artist-royalties expense writes', () => {
+  const CREATE = ['create-expense', '--date', '2026-01-02', '--category', 'Expense'];
+  const created = (data: unknown): ExchangeReply => ({ result: { data }, status: 201 });
+
+  it('create-expense sends the typed fields and the given key', async () => {
+    const r = await run(
+      ar(
+        ...CREATE,
+        '--amount',
+        '100.50',
+        '--account',
+        ACCOUNT,
+        '--split',
+        '50',
+        '--description',
+        'Mixing',
+        '--idempotency-key',
+        KEY,
+      ),
+      { clientCfg: { exchange: () => created(EXPENSE) } },
+    );
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0].method).toBe('exchange');
+    expect(r.calls[0].args[0]).toBe('POST');
+    expect(r.calls[0].args[1]).toBe(EXPENSES_PATH);
+    const opts = exchangeOpts(r);
+    expect(opts.idempotency).toBe(true);
+    expect(opts.idempotencyKey).toBe(KEY);
+    expect(opts.body).toStrictEqual({
+      date: '2026-01-02',
+      category: 'Expense',
+      amount: 100.5,
+      account_id: ACCOUNT,
+      artist_split_percentage: 50,
+      description: 'Mixing',
+    });
+    expect(r.stdout).toContain('E0041');
+
+    const onRelease = await run(
+      ar(...CREATE, '--amount', '20', '--release', RELEASE, '--idempotency-key', KEY),
+      { clientCfg: { exchange: () => created(RELEASE_EXPENSE) } },
+    );
+    expect(onRelease.code).toBe(0);
+    expect(exchangeOpts(onRelease).body).toStrictEqual({
+      date: '2026-01-02',
+      category: 'Expense',
+      amount: 20,
+      release_id: RELEASE,
+    });
+  });
+
+  it('create-expense without --idempotency-key prints its key before the request', async () => {
+    let stderrAtRequest: string | undefined;
+    const r = await runReal(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      env: ENV,
+      fetch: (_url, _init, io) => {
+        stderrAtRequest = io.stderr.text;
+        return json(EXPENSE, 201);
+      },
+    });
+    expect(r.code).toBe(0);
+    expect(r.fetches).toHaveLength(1);
+    expect(r.fetches[0].init.method).toBe('POST');
+    const printed = /^idempotency key: ([A-Za-z0-9_-]{8,128})/m.exec(stderrAtRequest ?? '');
+    expect(printed).not.toBeNull();
+    expect(header(r.fetches[0].init, 'Idempotency-Key')).toBe(printed?.[1]);
+
+    // The request leaves and nothing comes back: the key is already on stderr.
+    const lost = await run(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      clientCfg: {
+        exchange: () => {
+          throw new Error('connection dropped after send');
+        },
+      },
+    });
+    expect(lost.code).not.toBe(0);
+    expect(writes(lost)).toBe(1);
+    const sentKey = exchangeOpts(lost).idempotencyKey as string;
+    expect(sentKey).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    expect(lost.stderr).toMatch(new RegExp(`^idempotency key: ${sentKey}`, 'm'));
+  });
+
+  it('create-expense prints a receipt for a marked replay', async () => {
+    const r = await run(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      clientCfg: {
+        exchange: () => ({ result: { data: null, replayUnavailable: true }, status: 201 }),
+      },
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('record_unavailable');
+  });
+
+  it('create-expense marks an ordinary replay', async () => {
+    const r = await run(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      clientCfg: { exchange: () => ({ ...created(EXPENSE), replayed: true }) },
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('replayed');
+    expect(r.stdout).toContain('E0041');
+  });
+
+  it('create-expense fails with UNKNOWN_OUTCOME (exit 1) on a success without an id', async () => {
+    const r = await run(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      clientCfg: { exchange: () => created({ ok: true }) },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+  });
+
+  it('create-expense without --account or --release is a usage error', async () => {
+    expectUsage(await run(ar(...CREATE, '--amount', '100')), '--account');
+  });
+
+  it('create-expense refuses an unknown --category', async () => {
+    expectUsage(
+      await run(
+        ar(
+          'create-expense',
+          '--date',
+          '2026-01-02',
+          '--category',
+          'Snacks',
+          '--amount',
+          '5',
+          '--account',
+          ACCOUNT,
+        ),
+      ),
+      '--category',
+    );
+  });
+
+  it('create-expense refuses a malformed --amount', async () => {
+    for (const amount of ['', 'abc', '0x10', '1e3', '10.005', '0']) {
+      expectUsage(await run(ar(...CREATE, '--amount', amount, '--account', ACCOUNT)), '--amount');
+    }
+  });
+
+  it('create-expense refuses a --split outside 0 to 100', async () => {
+    for (const split of ['-1', '101', 'abc']) {
+      expectUsage(
+        await run(ar(...CREATE, '--amount', '5', '--account', ACCOUNT, '--split', split)),
+        '--split',
+      );
+    }
+  });
+
+  it('create-expense refuses an empty or spaced --release', async () => {
+    for (const release of ['', 'a b']) {
+      expectUsage(await run(ar(...CREATE, '--amount', '5', '--release', release)), '--release');
+    }
+  });
+
+  it('create-expense refuses a --date with a time', async () => {
+    expectUsage(
+      await run(
+        ar(
+          'create-expense',
+          '--date',
+          '2026-01-01T10:00:00',
+          '--category',
+          'Expense',
+          '--amount',
+          '5',
+          '--account',
+          ACCOUNT,
+        ),
+      ),
+      '--date',
+    );
+  });
+
+  it('create-expense refuses a malformed --idempotency-key', async () => {
+    for (const key of ['short', 'has spaces in it', 'x'.repeat(129)]) {
+      expectUsage(
+        await run(ar(...CREATE, '--amount', '5', '--account', ACCOUNT, '--idempotency-key', key)),
+        '--idempotency-key',
+      );
+    }
+  });
+
+  it('create-expense sends a negative amount for an Adjustment', async () => {
+    const r = await run(
+      ar(
+        'create-expense',
+        '--date',
+        '2026-01-02',
+        '--category',
+        'Adjustment',
+        '--amount',
+        '-5',
+        '--account',
+        ACCOUNT,
+      ),
+      {
+        clientCfg: { exchange: () => created({ ...EXPENSE, category: 'Adjustment', amount: -5 }) },
+      },
+    );
+    expect(r.code).toBe(0);
+    expect(exchangeOpts(r).body).toMatchObject({ category: 'Adjustment', amount: -5 });
+  });
+
+  it('update-expense sends only the flags given', async () => {
+    const r = await run(
+      ar('update-expense', String(EXPENSE_ID), '--amount', '250.5', '--description', 'Mixed again'),
+      {
+        clientCfg: {
+          resultFor: (method, path) =>
+            method === 'patch' && path === EXPENSE_PATH
+              ? { data: { ...EXPENSE, amount: 250.5, description: 'Mixed again' } }
+              : undefined,
+        },
+      },
+    );
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0].args[0]).toBe('PATCH');
+    expect(r.calls[0].args[1]).toBe(EXPENSE_PATH);
+    expect(exchangeOpts(r).body).toStrictEqual({ amount: 250.5, description: 'Mixed again' });
+  });
+
+  it('update-expense: with no flag it is a usage error naming commit-expense', async () => {
+    expectUsage(await run(ar('update-expense', String(EXPENSE_ID))), 'commit-expense');
+  });
+
+  it('update-expense: it has no --commit option', async () => {
+    expectUsage(await run(ar('update-expense', String(EXPENSE_ID), '--commit')), '--commit');
+    expectUsage(
+      await run(ar('update-expense', String(EXPENSE_ID), '--amount', '5', '--commit')),
+      '--commit',
+    );
+    const control = await run(ar('update-expense', String(EXPENSE_ID), '--amount', '5'), {
+      clientCfg: { result: { data: { ...EXPENSE, amount: 5 } } },
+    });
+    expect(control.code).toBe(0);
+    expect(exchangeOpts(control).body).toStrictEqual({ amount: 5 });
+  });
+
+  it("update-expense: --release '' makes no call", async () => {
+    expectUsage(await run(ar('update-expense', String(EXPENSE_ID), '--release', '')), '--release');
+  });
+
+  it('update-expense --release R1 --clear-account sends account_id null', async () => {
+    const r = await run(
+      ar('update-expense', String(EXPENSE_ID), '--release', 'R1', '--clear-account'),
+      {
+        clientCfg: {
+          result: {
+            data: { ...EXPENSE, account_id: null, account: null, release_id: 'R1', release: null },
+          },
+        },
+      },
+    );
+    expect(r.code).toBe(0);
+    expect(exchangeOpts(r).body).toStrictEqual({ release_id: 'R1', account_id: null });
+  });
+
+  it('update-expense: --account with --clear-account is a usage error', async () => {
+    expectUsage(
+      await run(ar('update-expense', String(EXPENSE_ID), '--account', ACCOUNT, '--clear-account')),
+      '--clear-account',
+    );
+  });
+
+  it('update-expense fails when the response does not show the change', async () => {
+    const unchanged = await run(ar('update-expense', String(EXPENSE_ID), '--amount', '250'), {
+      clientCfg: { result: { data: EXPENSE } },
+    });
+    expect(unchanged.code).toBe(1);
+    expect(writes(unchanged)).toBe(1);
+    expect(unchanged.stderr).toContain('UNKNOWN_OUTCOME');
+
+    const otherId = await run(ar('update-expense', String(EXPENSE_ID), '--amount', '250'), {
+      clientCfg: { result: { data: { ...EXPENSE, id: OTHER_EXPENSE_ID, amount: 250 } } },
+    });
+    expect(otherId.code).toBe(1);
+    expect(otherId.stderr).toContain('UNKNOWN_OUTCOME');
+  });
+
+  it('delete-expense is confirm-gated', async () => {
+    const declined = await run(ar('delete-expense', String(EXPENSE_ID)), { answer: '' });
+    expect(declined.code).toBe(1);
+    expect(declined.calls).toEqual([]);
+    expect(declined.stderr).toContain('Type y to confirm');
+    expect(declined.stderr).not.toContain('unknown command');
+
+    const confirmed = await run(ar('delete-expense', String(EXPENSE_ID)), { answer: 'y' });
+    expect(confirmed.code).toBe(0);
+    expect(confirmed.calls).toHaveLength(1);
+    expect(confirmed.calls[0].args.slice(0, 2)).toEqual(['DELETE', EXPENSE_PATH]);
+
+    const yes = await run(ar('delete-expense', String(EXPENSE_ID), '--yes'));
+    expect(yes.code).toBe(0);
+    expect(yes.calls).toHaveLength(1);
+    expect(yes.calls[0].method).toBe('exchange');
+    expect(yes.calls[0].args.slice(0, 2)).toEqual(['DELETE', EXPENSE_PATH]);
+  });
+
+  it('delete-expense: a 200 with a body is UNKNOWN_OUTCOME (exit 1)', async () => {
+    const r = await run(ar('delete-expense', String(EXPENSE_ID), '--yes'), {
+      clientCfg: { exchange: () => ({ result: { data: EXPENSE }, status: 200 }) },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+  });
+
+  it('delete-expense: a 202 likewise', async () => {
+    const r = await run(ar('delete-expense', String(EXPENSE_ID), '--yes'), {
+      clientCfg: { exchange: () => ({ result: { data: { queued: true } }, status: 202 }) },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+  });
+});
+
+describe('artist-royalties commit-expense', () => {
+  const COMMITTED = { data: { ...EXPENSE, committed: true } };
+
+  /** The stderr written before the confirmation question. */
+  function beforePrompt(stderr: string): string {
+    const at = stderr.indexOf('Type y to confirm');
+    expect(at).toBeGreaterThanOrEqual(0);
+    return stderr.slice(0, at);
+  }
+
+  it('commit-expense is confirm-gated and sends exactly { commit: true }', async () => {
+    const declined = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: '',
+      stub: commitStub({ data: EXPENSE }, COMMITTED),
+    });
+    expect(declined.code).toBe(1);
+    expect(declined.calls).toHaveLength(1);
+    expect(declined.calls[0].method).toBe('get');
+    expect(declined.calls[0].args[0]).toBe(EXPENSE_PATH);
+
+    const confirmed = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, COMMITTED),
+    });
+    expect(confirmed.code).toBe(0);
+    expect(confirmed.calls.map((c) => c.method)).toEqual(['get', 'exchange']);
+    expect(confirmed.calls[1].args).toStrictEqual([
+      'PATCH',
+      EXPENSE_PATH,
+      { body: { commit: true } },
+    ]);
+
+    const yes = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
+      stub: commitStub({ data: EXPENSE }, COMMITTED),
+    });
+    expect(yes.code).toBe(0);
+    expect(yes.calls).toHaveLength(1);
+    expect(yes.calls[0].method).toBe('exchange');
+    expect(yes.calls[0].args).toStrictEqual(['PATCH', EXPENSE_PATH, { body: { commit: true } }]);
+  });
+
+  it('commit-expense names the terms and the recipient', async () => {
+    const onAccount = {
+      ...EXPENSE,
+      category: 'Mastering',
+      amount: 1250.75,
+      artist_split_percentage: 25,
+    };
+    const a = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: '',
+      stub: commitStub({ data: onAccount }),
+    });
+    const shown = beforePrompt(a.stderr);
+    const lines = shown.split('\n');
+    expect(shown).toContain('2026-01-02');
+    expect(shown).toContain('Mastering');
+    expect(shown).toContain('1250.75');
+    expect(lines.some((l) => /split/i.test(l) && l.includes('25'))).toBe(true);
+    expect(shown).toContain(ACCOUNT);
+    expect(shown).toContain('Ada');
+    expect(shown).toContain('as stored');
+    expect(shown).toContain('cannot be undone');
+    expect(writes(a)).toBe(0);
+
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: '',
+      stub: commitStub({ data: RELEASE_EXPENSE }),
+    });
+    const onRelease = beforePrompt(r.stderr);
+    expect(onRelease).toContain('Night Drive');
+    expect(onRelease).toContain(RELEASE);
+    expect(onRelease).toContain('as they are when the commit is posted');
+    expect(onRelease.split('\n').some((l) => /split/i.test(l) && l.includes('not set'))).toBe(true);
+    expect(writes(r)).toBe(0);
+  });
+
+  it('commit-expense makes no write for a preview that proves too little', async () => {
+    const accountMismatch = { ...EXPENSE, account_id: OTHER_ACCOUNT };
+    const releaseMismatch = { ...RELEASE_EXPENSE, release_id: OTHER_RELEASE };
+    const cases: Array<[string, ApiResult<unknown>]> = [
+      ['the read fails', { error: { code: 'NOT_FOUND', message: 'Not found.', status: 404 } }],
+      ['another id', { data: { ...EXPENSE, id: OTHER_EXPENSE_ID } }],
+      ['committed missing', { data: without(EXPENSE, 'committed') }],
+      ['committed: true', { data: { ...EXPENSE, committed: true } }],
+      ['no date', { data: without(EXPENSE, 'date') }],
+      ['an unknown category', { data: { ...EXPENSE, category: 'Snacks' } }],
+      ['a non-numeric amount', { data: { ...EXPENSE, amount: 'abc' } }],
+      ['split absent', { data: without(EXPENSE, 'artist_split_percentage') }],
+      [
+        'no account and no release',
+        { data: { ...EXPENSE, account_id: null, account: null, release_id: null, release: null } },
+      ],
+      ['account_id differs from the account', { data: accountMismatch }],
+      ['release_id differs from the release', { data: releaseMismatch }],
+    ];
+    for (const [name, preview] of cases) {
+      const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+        answer: 'y',
+        stub: commitStub(preview, COMMITTED),
+      });
+      expect(r.calls[0]?.method, name).toBe('get');
+      expect(writes(r), name).toBe(0);
+      expect(r.code, name).toBe(1);
+    }
+
+    // An explicit null split is a known term, not a missing one.
+    const nullSplit = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, COMMITTED),
+    });
+    expect(nullSplit.code).toBe(0);
+    expect(writes(nullSplit)).toBe(1);
+  });
+
+  it('commit-expense shows API text escaped', async () => {
+    const title = 'A\nB\x1b[31mC\u202eD';
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: '',
+      stub: commitStub({
+        data: { ...RELEASE_EXPENSE, release: { id: 9, public_id: RELEASE, title } },
+      }),
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('Type y to confirm');
+    expect(r.stderr).toContain('A\\x0aB\\x1b[31mC\\u{202e}D');
+    // No raw control, format or separator character other than the line breaks.
+    expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(r.stderr.replaceAll('\n', ''))).toBe(false);
+    const lines = r.stderr.split('\n');
+    const titleLine = lines.find((l) => l.includes('A\\x0aB'));
+    expect(titleLine).toBeDefined();
+    expect(lines.some((l) => l.startsWith('B'))).toBe(false);
+    for (const term of ['2026-01-02', 'Expense', '100']) {
+      expect(titleLine).not.toContain(term);
+      expect(lines.some((l) => l.includes(term) && l !== titleLine)).toBe(true);
+    }
+    expect(writes(r)).toBe(0);
+  });
+
+  it('commit-expense reports a term that changed between the preview and the commit', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, { data: { ...EXPENSE, committed: true, amount: 500 } }),
+    });
+    expect(writes(r)).toBe(1);
+    const changed = r.stderr
+      .split('\n')
+      .find((l) => l.includes('amount') && l.includes('100') && l.includes('500'));
+    expect(changed).toBeDefined();
+  });
+
+  it('commit-expense with a lost response fails with UNKNOWN_OUTCOME and says to read the expense', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
+      clientCfg: {
+        exchange: () => ({
+          result: { error: { code: 'NETWORK_ERROR', message: 'x', status: 0 } },
+          status: 0,
+        }),
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(writes(r)).toBe(1);
+    expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+    expect(r.stderr).toContain(`labelgrid artist-royalties expense ${EXPENSE_ID}`);
+  });
+});

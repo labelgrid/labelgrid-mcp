@@ -8,11 +8,13 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   createWriteStream,
   constants as fsConstants,
   linkSync,
   openSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -115,6 +117,30 @@ function emptyDownloadError(): ApiError {
   };
 }
 
+/** The error for a download whose first bytes are not the expected file signature. */
+function signatureError(): ApiError {
+  return {
+    code: 'DOWNLOAD_FAILED',
+    message: 'The download is not the expected file type, so nothing was written.',
+    status: 0,
+  };
+}
+
+/** Whether a file's first bytes equal `signature` (false when it cannot be read). */
+function startsWith(path: string, signature: Buffer): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const head = Buffer.alloc(signature.length);
+    const read = readSync(fd, head, 0, signature.length, 0);
+    return read === signature.length && head.equals(signature);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 export function fileExistsError(path: string): ApiError {
   return {
     code: 'FILE_EXISTS',
@@ -144,6 +170,9 @@ function writeFailedError(path: string, err: unknown): ApiError {
  * memory. `onProgress` (when given) is called with the running byte count.
  * With `requireBytes`, a null body or a zero-byte transfer is EMPTY_DOWNLOAD:
  * the temp sibling is removed and the destination is never touched.
+ * With `signature`, the finished temp file must start with those bytes, else
+ * it is removed and DOWNLOAD_FAILED is returned, again leaving the destination
+ * untouched.
  * With `sourceError`, a failure of the body stream itself (a dropped
  * connection, a timeout) returns that error instead of WRITE_FAILED, so the
  * stream's own message is never shown; a failure of the write stays
@@ -157,6 +186,7 @@ export async function streamDownload(
   onProgress?: (bytesSoFar: number) => void,
   opts: {
     requireBytes?: boolean;
+    signature?: Buffer;
     sourceError?: ApiError;
     openSink?: (fd: number) => Writable;
   } = {},
@@ -207,6 +237,10 @@ export async function streamDownload(
       unlinkSafe(tmpResult.tmp);
       return { error: emptyDownloadError() };
     }
+  }
+  if (opts.signature !== undefined && !startsWith(tmpResult.tmp, opts.signature)) {
+    unlinkSafe(tmpResult.tmp);
+    return { error: signatureError() };
   }
   const moved = finalizeDownload(tmpResult.tmp, path, force);
   return 'error' in moved ? moved : { bytes: moved.bytes };

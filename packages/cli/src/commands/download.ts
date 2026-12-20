@@ -140,6 +140,77 @@ export async function saveSignedDownload(
   printData(ctx.out, { saved_to: outPath, bytes: written.bytes });
 }
 
+/** What an authenticated download must prove before its file is published. */
+export type AuthenticatedDownloadOpts = {
+  /** Only a status 200 with exactly this media type (parameters allowed) is saved. */
+  mediaType?: string;
+  /** A response with no bytes is an error and nothing is written. */
+  requireBytes?: boolean;
+  /** The file must start with these bytes, checked before it is moved into place. */
+  signature?: Buffer;
+  /** Prints an error and ends the command (defaults to the plain error line). */
+  fail?: (error: ApiError) => never;
+};
+
+/** The media type of a response, without parameters, in lower case. */
+function mediaTypeOf(res: Response): string {
+  return (res.headers.get('Content-Type') ?? '').split(';')[0].trim().toLowerCase();
+}
+
+/**
+ * An authenticated raw GET of `apiPath`, streamed to `outPath`. With
+ * `opts.mediaType`, anything but a status 200 of that media type is
+ * DOWNLOAD_FAILED and its body is discarded. The file is written to a temp
+ * sibling and moved into place only after every check passes, so with
+ * `force` an existing file survives every failure. Prints
+ * `{ saved_to, bytes }` on success.
+ */
+export async function saveAuthenticatedDownload(
+  ctx: CommandContext,
+  apiPath: string,
+  outPath: string,
+  force: boolean,
+  opts: AuthenticatedDownloadOpts = {},
+): Promise<void> {
+  const fail: (error: ApiError) => never =
+    opts.fail ?? ((error: ApiError): never => failWith(ctx, error));
+  const result = await ctx.client.getRaw(apiPath);
+  if (!result.ok) fail(result.error);
+  const res = result.res;
+  if (opts.mediaType !== undefined && (res.status !== 200 || mediaTypeOf(res) !== opts.mediaType)) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // best-effort: the body is discarded either way
+    }
+    fail({
+      code: 'DOWNLOAD_FAILED',
+      message:
+        res.status !== 200
+          ? `The download answered status ${res.status}, not 200, so nothing was written.`
+          : `The download is not ${opts.mediaType}, so nothing was written.`,
+      status: res.status,
+    });
+  }
+  const progress = makeProgress(ctx.out, contentLength(res));
+  const written = await streamDownload(
+    outPath,
+    res.body,
+    force,
+    progress.onProgress,
+    opts.requireBytes === true || opts.signature !== undefined
+      ? {
+          requireBytes: opts.requireBytes,
+          signature: opts.signature,
+          sourceError: TRANSFER_STOPPED,
+        }
+      : {},
+  );
+  progress.done();
+  if ('error' in written) fail(written.error);
+  printData(ctx.out, { saved_to: outPath, bytes: written.bytes });
+}
+
 async function downloadStatementFile(
   ctx: CommandContext,
   invoice: string,
@@ -151,13 +222,7 @@ async function downloadStatementFile(
     type === 'csv'
       ? `/statements/${encodeURIComponent(invoice)}/csv`
       : `/statements/${encodeURIComponent(invoice)}/invoice`;
-  const result = await ctx.client.getRaw(path);
-  if (!result.ok) failWith(ctx, result.error);
-  const progress = makeProgress(ctx.out, contentLength(result.res));
-  const written = await streamDownload(outPath, result.res.body, force, progress.onProgress);
-  progress.done();
-  if ('error' in written) failWith(ctx, written.error);
-  printData(ctx.out, { saved_to: outPath, bytes: written.bytes });
+  await saveAuthenticatedDownload(ctx, path, outPath, force);
 }
 
 export function registerDownload(program: Command, resolved: Resolved): void {

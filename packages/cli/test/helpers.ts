@@ -24,6 +24,9 @@ export class Buf {
 
 export type Call = { method: string; args: unknown[] };
 
+/** What client.exchange answers: the result, the HTTP status, and the replay mark. */
+export type ExchangeReply = { result: ApiResult<unknown>; status: number; replayed?: boolean };
+
 export type StubCfg = {
   /** The result every JSON-path method returns (default { data: { ok: true } }). */
   result?: ApiResult<unknown>;
@@ -31,6 +34,18 @@ export type StubCfg = {
   resultFor?: (method: string, path: string) => ApiResult<unknown> | undefined;
   /** Response factory for client.raw (default an empty 200). */
   rawResponse?: (url: string) => Response;
+  /**
+   * Answers client.exchange; the call is recorded before this runs, so a
+   * throw models a request that was sent but never answered. Return
+   * undefined to fall back to `resultFor`/`result` (looked up with the
+   * lower-cased method) with status 204 for DELETE, 201 for POST, 200
+   * otherwise, or the error's own status.
+   */
+  exchange?: (
+    method: string,
+    path: string,
+    opts?: unknown,
+  ) => ExchangeReply | undefined | Promise<ExchangeReply | undefined>;
 };
 
 export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: Call[] } {
@@ -49,6 +64,24 @@ export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: C
     patch: async (path: string, body?: unknown) => record('patch', [path, body]),
     put: async (path: string, body?: unknown, opts?: unknown) => record('put', [path, body, opts]),
     delete: async (path: string) => record('delete', [path]),
+    exchange: async (method: string, path: string, opts?: unknown) => {
+      calls.push({ method: 'exchange', args: [method, path, opts] });
+      const reply = await cfg.exchange?.(method, path, opts);
+      if (reply !== undefined) {
+        return { result: reply.result, status: reply.status, replayed: reply.replayed ?? false };
+      }
+      const result = pick(method.toLowerCase(), path);
+      const verb = method.toUpperCase();
+      const status =
+        'error' in result
+          ? result.error.status
+          : verb === 'DELETE'
+            ? 204
+            : verb === 'POST'
+              ? 201
+              : 200;
+      return { result, status, replayed: false };
+    },
     postMultipart: async (
       path: string,
       filePath: string,

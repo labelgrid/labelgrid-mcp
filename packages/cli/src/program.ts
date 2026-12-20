@@ -8,6 +8,7 @@
 
 import { Command, CommanderError, Option } from 'commander';
 import { registerAnalytics } from './commands/analytics.js';
+import { registerArtistRoyalties } from './commands/artist-royalties.js';
 import { registerAsset } from './commands/asset.js';
 import { registerAuth } from './commands/auth.js';
 import { registerCatalog, registerTrack } from './commands/catalog.js';
@@ -67,6 +68,7 @@ export function buildProgram(deps: CliDeps = {}): Command {
   registerStatement(program, resolved);
   registerTransactions(program, resolved);
   registerRoyalties(program, resolved);
+  registerArtistRoyalties(program, resolved);
   registerAnalytics(program, resolved);
   registerWebhook(program, resolved);
   registerReview(program, resolved);

@@ -6,7 +6,13 @@
  */
 
 import { readFileSync } from 'node:fs';
-import type { ApiError, ApiResult } from '@labelgrid/core';
+import {
+  type ApiError,
+  type ApiResult,
+  isArtistAccountId,
+  isExpenseId,
+  statementPeriodType,
+} from '@labelgrid/core';
 import type { Command } from 'commander';
 import type { CommandContext } from './context.js';
 import { apiFailure } from './errors.js';
@@ -36,6 +42,75 @@ export const DECIMAL_ID = /^[1-9][0-9]*$/;
 export function requireId(cmd: Command, flag: string, value: string): string {
   if (!DECIMAL_ID.test(value)) {
     cmd.error(`${flag} must be a positive whole number (received "${value}").`);
+  }
+  return value;
+}
+
+/** An artist account's `account_number` (a UUID), or a usage error. */
+export function requireAccountId(cmd: Command, flag: string, value: string): string {
+  if (!isArtistAccountId(value)) {
+    cmd.error(`${flag} must be an artist account's account_number, a UUID (received "${value}").`);
+  }
+  return value;
+}
+
+/** A statement period, `YYYY-MM` or a quarter such as `Q12026`, or a usage error. */
+export function requirePeriod(cmd: Command, flag: string, value: string): string {
+  if (statementPeriodType(value) === undefined) {
+    cmd.error(`${flag} must be YYYY-MM or a quarter such as Q12026 (received "${value}").`);
+  }
+  return value;
+}
+
+/** An expense id: a positive whole number that is a safe integer, or a usage error. */
+export function requireExpenseId(cmd: Command, flag: string, value: string): number {
+  requireId(cmd, flag, value);
+  const id = Number(value);
+  if (!isExpenseId(id)) {
+    cmd.error(`${flag} is too large to be an expense id (received "${value}").`);
+  }
+  return id;
+}
+
+const DECIMAL = /^-?\d+(\.\d+)?$/;
+
+/**
+ * A decimal number such as `12.50` or `-5`, or a usage error. The text is
+ * checked before any conversion, so `0x10`, `1e3` and a blank are refused.
+ */
+export function requireDecimal(
+  cmd: Command,
+  flag: string,
+  value: string,
+  rules: { maxDecimals: number; min: number; max: number; nonZero?: boolean },
+): number {
+  const dot = value.indexOf('.');
+  const decimals = dot === -1 ? 0 : value.length - dot - 1;
+  if (!DECIMAL.test(value) || decimals > rules.maxDecimals) {
+    cmd.error(
+      `${flag} must be a number with at most ${rules.maxDecimals} decimals (received "${value}").`,
+    );
+  }
+  const n = Number(value);
+  if (n < rules.min || n > rules.max) {
+    cmd.error(`${flag} must be between ${rules.min} and ${rules.max} (received "${value}").`);
+  }
+  if (rules.nonZero === true && n === 0) {
+    cmd.error(`${flag} must not be zero.`);
+  }
+  return n;
+}
+
+/** A value that matches a pattern, or a usage error naming what was expected. */
+export function requirePattern(
+  cmd: Command,
+  flag: string,
+  value: string,
+  pattern: RegExp,
+  what: string,
+): string {
+  if (!pattern.test(value)) {
+    cmd.error(`${flag} must be ${what} (received "${value}").`);
   }
   return value;
 }

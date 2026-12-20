@@ -1,0 +1,598 @@
+/**
+ * `labelgrid artist-royalties` — artist accounts, their statements and
+ * transactions, and artist expenses:
+ *   accounts | account | statements | statement | download-statement |
+ *   transactions | expenses | expense — reads;
+ *   create-expense | update-expense | delete-expense | commit-expense — writes.
+ * Every id is checked before it goes into a path. A write is reported as done
+ * only when its response proves it; anything else is UNKNOWN_OUTCOME with what
+ * to read before acting again. `delete-expense` and `commit-expense` prompt.
+ */
+
+import { randomUUID } from 'node:crypto';
+import {
+  ARTIST_EXPENSE_CATEGORIES,
+  type ApiError,
+  type ApiResult,
+  EXPENSE_DATE_PATTERN,
+  type ExpenseReadBack,
+  IDEMPOTENCY_KEY_PATTERN,
+  RELEASE_REF_PATTERN,
+  accessHintError,
+  artistRoyaltyPaths,
+  commitArtistExpense,
+  createArtistExpense,
+  deleteArtistExpense,
+  statementPeriodType,
+  updateArtistExpense,
+  withAccessHint,
+} from '@labelgrid/core';
+import { type Command, Option } from 'commander';
+import { confirmOrAbort } from '../confirm.js';
+import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
+import { buildContext } from '../context.js';
+import { displayText } from '../display.js';
+import { validateOutPath } from '../downloads.js';
+import { apiFailure } from '../errors.js';
+import { printApiError, printData, scrubSecrets } from '../output.js';
+import {
+  requireAccountId,
+  requireDecimal,
+  requireExpenseId,
+  requirePattern,
+  requirePeriod,
+} from '../run.js';
+import { saveAuthenticatedDownload } from './download.js';
+
+const GROUP = 'labelgrid artist-royalties';
+
+const READ_BACK: ExpenseReadBack = {
+  one: (id) => `\`${GROUP} expense ${id}\``,
+  list: `\`${GROUP} expenses --status uncommitted\``,
+};
+
+const AMOUNT_RULES = { maxDecimals: 2, min: -99999999.99, max: 99999999.99, nonZero: true };
+const SPLIT_RULES = { maxDecimals: 2, min: 0, max: 100 };
+const PDF_SIGNATURE = Buffer.from('%PDF-', 'latin1');
+
+/** The terms a commit preview shows and compares with the committed record. */
+const TERMS = [
+  'date',
+  'category',
+  'amount',
+  'artist_split_percentage',
+  'account_id',
+  'release_id',
+] as const;
+
+/**
+ * Prints a structured error, then (outside `--json`) its suggestion on its
+ * own line, and ends the command with exit 1.
+ */
+function fail(ctx: CommandContext, error: ApiError): never {
+  printApiError(ctx.out, error);
+  if (!ctx.out.json && error.suggestion !== undefined) {
+    ctx.out.stderr.write(`${scrubSecrets(error.suggestion, ctx.out.secrets)}\n`);
+  }
+  throw apiFailure();
+}
+
+/** Prints a result's data, or fails with its error (a 401 gains the access advice). */
+function show(ctx: CommandContext, result: ApiResult<unknown>): unknown {
+  const checked = withAccessHint(result);
+  if ('error' in checked) fail(ctx, checked.error);
+  printData(ctx.out, checked.data);
+  return checked.data;
+}
+
+function context(resolved: Resolved, cmd: Command): CommandContext {
+  return buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
+}
+
+function paging(opts: { page?: string; perPage?: string }): Record<string, unknown> {
+  return { page: opts.page, per_page: opts.perPage };
+}
+
+/** A term as shown to a person: API text escaped, a null as "not set". */
+function term(value: unknown): string {
+  if (value === null || value === undefined) return 'not set';
+  return displayText(typeof value === 'string' ? value : JSON.stringify(value));
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** Who receives a committed expense, as the preview proved it. */
+type Recipient =
+  | { kind: 'account'; number: string; artist: unknown }
+  | { kind: 'release'; title: unknown; publicId: string };
+
+type Preview = { expense: Record<string, unknown>; recipient: Recipient };
+
+/**
+ * Checks that a preview read proves what the prompt states: the same id, not
+ * committed, a date, a known category, a numeric amount, a split that is a
+ * number or an explicit null, and a recipient whose two forms agree. Returns
+ * what it lacks otherwise.
+ */
+function provePreview(data: unknown, expenseId: number): Preview | { lacks: string } {
+  const expense = record(data);
+  if (expense === undefined) return { lacks: 'an expense record' };
+  if (expense.id !== expenseId) return { lacks: `expense ${expenseId}` };
+  if (expense.committed === true) return { lacks: 'an expense that is not committed yet' };
+  if (expense.committed !== false) return { lacks: 'whether it is committed' };
+  if (typeof expense.date !== 'string' || expense.date === '') return { lacks: 'a date' };
+  if (!(ARTIST_EXPENSE_CATEGORIES as readonly unknown[]).includes(expense.category)) {
+    return { lacks: 'a known category' };
+  }
+  if (typeof expense.amount !== 'number' || !Number.isFinite(expense.amount)) {
+    return { lacks: 'a numeric amount' };
+  }
+  const split = expense.artist_split_percentage;
+  if (
+    !('artist_split_percentage' in expense) ||
+    (split !== null && (typeof split !== 'number' || !Number.isFinite(split)))
+  ) {
+    return { lacks: 'a split percentage or an explicit null' };
+  }
+  const account = record(expense.account);
+  if (account !== undefined) {
+    const number = account.account_number;
+    if (
+      typeof number !== 'string' ||
+      typeof expense.account_id !== 'string' ||
+      number.toLowerCase() !== expense.account_id.toLowerCase()
+    ) {
+      return { lacks: 'an account_id that matches its account' };
+    }
+    return {
+      expense,
+      recipient: { kind: 'account', number, artist: record(account.artist)?.name },
+    };
+  }
+  const release = record(expense.release);
+  if (release === undefined) return { lacks: 'an account or a release' };
+  const publicId = release.public_id;
+  if (
+    typeof publicId !== 'string' ||
+    expense.release_id === null ||
+    expense.release_id === undefined ||
+    String(expense.release_id) !== publicId
+  ) {
+    return { lacks: 'a release_id that matches its release' };
+  }
+  return { expense, recipient: { kind: 'release', title: release.title, publicId } };
+}
+
+/** Prints the terms of a preview, one per line, on stderr. */
+function printTerms(ctx: CommandContext, expenseId: number, preview: Preview): void {
+  const e = preview.expense;
+  const r = preview.recipient;
+  const lines = [
+    `expense ${expenseId}`,
+    `date: ${term(e.date)}`,
+    `category: ${term(e.category)}`,
+    `amount: ${term(e.amount)}`,
+    `split: ${e.artist_split_percentage === null ? 'not set' : `${term(e.artist_split_percentage)}%`}`,
+    r.kind === 'account'
+      ? `account: ${term(r.number)} (${term(r.artist)})`
+      : `release: ${term(r.title)} (${term(r.publicId)})`,
+  ];
+  ctx.out.stderr.write(scrubSecrets(`${lines.join('\n')}\n`, ctx.out.secrets));
+}
+
+function commitPrompt(expenseId: number, r: Recipient): string {
+  const asStored = `commit artist expense ${expenseId} as stored when the request is made`;
+  return r.kind === 'account'
+    ? `${asStored}, to account ${term(r.number)} (${term(r.artist)}): this applies it to the artist's balance and cannot be undone`
+    : `${asStored}, split among the artists on release ${term(r.title)} (${term(r.publicId)}) as they are when the commit is posted: this applies it to their balances and cannot be undone`;
+}
+
+function sameTerm(field: (typeof TERMS)[number], before: unknown, after: unknown): boolean {
+  if (field === 'account_id' && typeof before === 'string' && typeof after === 'string') {
+    return before.toLowerCase() === after.toLowerCase();
+  }
+  return JSON.stringify(before ?? null) === JSON.stringify(after ?? null);
+}
+
+/** Names, on stderr, each term that differs between the preview and the committed record. */
+function reportChangedTerms(
+  ctx: CommandContext,
+  before: Record<string, unknown>,
+  after: unknown,
+): void {
+  const committed = record(after);
+  if (committed === undefined) return;
+  for (const field of TERMS) {
+    if (!sameTerm(field, before[field], committed[field])) {
+      ctx.out.stderr.write(
+        scrubSecrets(
+          `${field} changed between the preview and the commit: was ${term(before[field])}, now ${term(committed[field])}.\n`,
+          ctx.out.secrets,
+        ),
+      );
+    }
+  }
+}
+
+type ExpenseFlags = {
+  date?: string;
+  category?: string;
+  amount?: string;
+  account?: string;
+  release?: string;
+  split?: string;
+  description?: string;
+};
+
+/** The request body from the typed flags given; each is checked first. */
+function expenseBody(cmd: Command, opts: ExpenseFlags): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (opts.date !== undefined) {
+    body.date = requirePattern(
+      cmd,
+      '--date',
+      opts.date,
+      EXPENSE_DATE_PATTERN,
+      'a date as YYYY-MM-DD',
+    );
+  }
+  if (opts.category !== undefined) body.category = opts.category;
+  if (opts.amount !== undefined) {
+    body.amount = requireDecimal(cmd, '--amount', opts.amount, AMOUNT_RULES);
+  }
+  if (opts.account !== undefined)
+    body.account_id = requireAccountId(cmd, '--account', opts.account);
+  if (opts.release !== undefined) {
+    body.release_id = requirePattern(
+      cmd,
+      '--release',
+      opts.release,
+      RELEASE_REF_PATTERN,
+      'a release id or public id: 1 to 64 letters or digits',
+    );
+  }
+  if (opts.split !== undefined) {
+    body.artist_split_percentage = requireDecimal(cmd, '--split', opts.split, SPLIT_RULES);
+  }
+  if (opts.description !== undefined) body.description = opts.description;
+  return body;
+}
+
+function categoryOption(): Option {
+  return new Option('--category <category>', 'expense category').choices([
+    ...ARTIST_EXPENSE_CATEGORIES,
+  ]);
+}
+
+export function registerArtistRoyalties(program: Command, resolved: Resolved): void {
+  const group = program
+    .command('artist-royalties')
+    .description('Artist accounts, statements, transactions and expenses');
+
+  group
+    .command('accounts')
+    .description('List your artist accounts and their balances')
+    .option('--search <text>', 'search by artist name')
+    .option('--page <n>', '1-based page number')
+    .option('--per-page <n>', 'items per page')
+    .action(async (opts: { search?: string; page?: string; perPage?: string }, cmd: Command) => {
+      const ctx = context(resolved, cmd);
+      show(
+        ctx,
+        await ctx.client.get(artistRoyaltyPaths.accounts(), {
+          ...paging(opts),
+          filter: { search: opts.search },
+        }),
+      );
+    });
+
+  group
+    .command('account <account>')
+    .description('Retrieve one artist account by its account_number')
+    .action(async (account: string, _opts: unknown, cmd: Command) => {
+      requireAccountId(cmd, 'account', account);
+      const ctx = context(resolved, cmd);
+      show(ctx, await ctx.client.get(artistRoyaltyPaths.account(account)));
+    });
+
+  group
+    .command('statements')
+    .description('List artist accounts that have statements')
+    .option('--account <account>', 'an account_number')
+    .option('--period <period>', 'YYYY-MM or a quarter such as Q12026')
+    .option('--search <text>', 'search by artist name')
+    .option('--page <n>', '1-based page number')
+    .option('--per-page <n>', 'items per page')
+    .action(
+      async (
+        opts: {
+          account?: string;
+          period?: string;
+          search?: string;
+          page?: string;
+          perPage?: string;
+        },
+        cmd: Command,
+      ) => {
+        if (opts.account !== undefined) requireAccountId(cmd, '--account', opts.account);
+        if (opts.period !== undefined) requirePeriod(cmd, '--period', opts.period);
+        const ctx = context(resolved, cmd);
+        show(
+          ctx,
+          await ctx.client.get(artistRoyaltyPaths.statements(), {
+            ...paging(opts),
+            filter: {
+              account_id: opts.account,
+              type: opts.period === undefined ? undefined : statementPeriodType(opts.period),
+              period: opts.period,
+              search: opts.search,
+            },
+          }),
+        );
+      },
+    );
+
+  group
+    .command('statement <account>')
+    .description("Retrieve one artist account's statement for a period")
+    .requiredOption('--period <period>', 'YYYY-MM or a quarter such as Q12026')
+    .action(async (account: string, opts: { period: string }, cmd: Command) => {
+      requireAccountId(cmd, 'account', account);
+      requirePeriod(cmd, '--period', opts.period);
+      const ctx = context(resolved, cmd);
+      const result = await ctx.client.get(artistRoyaltyPaths.statement(account, opts.period));
+      if ('error' in result && result.error.code === 'RESPONSE_TOO_LARGE') {
+        fail(ctx, {
+          ...result.error,
+          suggestion: `Download it as a PDF instead: ${GROUP} download-statement ${account} --period ${opts.period} --out <absolute path>.`,
+        });
+      }
+      show(ctx, result);
+    });
+
+  group
+    .command('download-statement <account>')
+    .description("Download an artist account's statement for a period as a PDF")
+    .requiredOption('--period <period>', 'YYYY-MM or a quarter such as Q12026')
+    .requiredOption('--out <path>', 'absolute path to write the PDF to')
+    .option('--force', 'overwrite an existing file at --out')
+    .action(
+      async (
+        account: string,
+        opts: { period: string; out: string; force?: boolean },
+        cmd: Command,
+      ) => {
+        requireAccountId(cmd, 'account', account);
+        requirePeriod(cmd, '--period', opts.period);
+        const ctx = context(resolved, cmd);
+        const validated = validateOutPath(opts.out);
+        if ('code' in validated) fail(ctx, validated);
+        await saveAuthenticatedDownload(
+          ctx,
+          artistRoyaltyPaths.statementPdf(account, opts.period),
+          validated.canonicalPath,
+          opts.force === true,
+          {
+            mediaType: 'application/pdf',
+            requireBytes: true,
+            signature: PDF_SIGNATURE,
+            fail: (error) => fail(ctx, accessHintError(error)),
+          },
+        );
+      },
+    );
+
+  group
+    .command('transactions')
+    .description("List one artist account's transactions")
+    .requiredOption('--account <account>', 'an account_number')
+    .option('--start-date <date>', 'from this date (YYYY-MM-DD)')
+    .option('--end-date <date>', 'up to this date (YYYY-MM-DD)')
+    .option('--page <n>', '1-based page number')
+    .option('--per-page <n>', 'items per page')
+    .action(
+      async (
+        opts: {
+          account: string;
+          startDate?: string;
+          endDate?: string;
+          page?: string;
+          perPage?: string;
+        },
+        cmd: Command,
+      ) => {
+        requireAccountId(cmd, '--account', opts.account);
+        const ctx = context(resolved, cmd);
+        show(
+          ctx,
+          await ctx.client.get(artistRoyaltyPaths.transactions(opts.account), {
+            ...paging(opts),
+            filter: { start_date: opts.startDate, end_date: opts.endDate },
+          }),
+        );
+      },
+    );
+
+  group
+    .command('expenses')
+    .description(
+      'List artist expenses; --account also lists expenses on releases that artist appears on',
+    )
+    .option('--account <account>', 'an account_number')
+    .option('--search <text>', 'search text')
+    .option('--start-date <date>', 'from this date (YYYY-MM-DD)')
+    .option('--end-date <date>', 'up to this date (YYYY-MM-DD)')
+    .addOption(
+      new Option('--status <status>', 'committed or uncommitted').choices([
+        'committed',
+        'uncommitted',
+      ]),
+    )
+    .option('--page <n>', '1-based page number')
+    .option('--per-page <n>', 'items per page')
+    .action(
+      async (
+        opts: {
+          account?: string;
+          search?: string;
+          startDate?: string;
+          endDate?: string;
+          status?: string;
+          page?: string;
+          perPage?: string;
+        },
+        cmd: Command,
+      ) => {
+        if (opts.account !== undefined) requireAccountId(cmd, '--account', opts.account);
+        const ctx = context(resolved, cmd);
+        show(
+          ctx,
+          await ctx.client.get(artistRoyaltyPaths.expenses(), {
+            ...paging(opts),
+            filter: {
+              account_id: opts.account,
+              search: opts.search,
+              start_date: opts.startDate,
+              end_date: opts.endDate,
+              committed_status: opts.status,
+            },
+          }),
+        );
+      },
+    );
+
+  group
+    .command('expense <id>')
+    .description('Retrieve one artist expense')
+    .action(async (id: string, _opts: unknown, cmd: Command) => {
+      const expenseId = requireExpenseId(cmd, 'id', id);
+      const ctx = context(resolved, cmd);
+      show(ctx, await ctx.client.get(artistRoyaltyPaths.expense(expenseId)));
+    });
+
+  group
+    .command('create-expense')
+    .description(
+      'Create an artist expense, not committed. Without --idempotency-key a new key is made and printed before the request',
+    )
+    .requiredOption('--date <date>', 'YYYY-MM-DD')
+    .addOption(categoryOption().makeOptionMandatory())
+    .requiredOption(
+      '--amount <amount>',
+      'not zero, at most 2 decimals; negative only for Adjustment',
+    )
+    .option('--account <account>', 'the account_number that receives it')
+    .option('--release <release>', 'a release id or public id; its artists receive it')
+    .option('--split <percent>', 'artist split percentage, 0 to 100')
+    .option('--description <text>', 'description')
+    .option('--idempotency-key <key>', 'your key, reused only to retry this same create')
+    .action(async (opts: ExpenseFlags & { idempotencyKey?: string }, cmd: Command) => {
+      const body = expenseBody(cmd, opts);
+      if (body.account_id === undefined && body.release_id === undefined) {
+        cmd.error('Pass --account or --release.');
+      }
+      if (opts.idempotencyKey !== undefined) {
+        requirePattern(
+          cmd,
+          '--idempotency-key',
+          opts.idempotencyKey,
+          IDEMPOTENCY_KEY_PATTERN,
+          '8 to 128 letters, digits, _ or -',
+        );
+      }
+      const ctx = context(resolved, cmd);
+      const key = opts.idempotencyKey ?? randomUUID();
+      ctx.out.stderr.write(
+        scrubSecrets(
+          `idempotency key: ${key}. If the outcome is unclear, look for the expense with ${READ_BACK.list} first, and retry only with the same --idempotency-key, flags and token.\n`,
+          ctx.out.secrets,
+        ),
+      );
+      show(ctx, await createArtistExpense(ctx.client, body, key, READ_BACK));
+    });
+
+  group
+    .command('update-expense <id>')
+    .description('Edit an artist expense that is not committed; only the flags given are sent')
+    .option('--date <date>', 'YYYY-MM-DD')
+    .addOption(categoryOption())
+    .option('--amount <amount>', 'not zero, at most 2 decimals; negative only for Adjustment')
+    .option('--account <account>', 'the account_number that receives it')
+    .option('--clear-account', 'remove the account')
+    .option('--release <release>', 'a release id or public id')
+    .option('--clear-release', 'remove the release')
+    .option('--split <percent>', 'artist split percentage, 0 to 100')
+    .option('--description <text>', 'description')
+    .action(
+      async (
+        id: string,
+        opts: ExpenseFlags & { clearAccount?: boolean; clearRelease?: boolean },
+        cmd: Command,
+      ) => {
+        const expenseId = requireExpenseId(cmd, 'id', id);
+        if (opts.account !== undefined && opts.clearAccount === true) {
+          cmd.error('Pass --account or --clear-account, not both.');
+        }
+        if (opts.release !== undefined && opts.clearRelease === true) {
+          cmd.error('Pass --release or --clear-release, not both.');
+        }
+        const body = expenseBody(cmd, opts);
+        if (opts.clearAccount === true) body.account_id = null;
+        if (opts.clearRelease === true) body.release_id = null;
+        if (Object.keys(body).length === 0) {
+          cmd.error(
+            `Pass at least one field to change. To commit an expense, use \`${GROUP} commit-expense\`.`,
+          );
+        }
+        const ctx = context(resolved, cmd);
+        show(ctx, await updateArtistExpense(ctx.client, expenseId, body, READ_BACK));
+      },
+    );
+
+  group
+    .command('delete-expense <id>')
+    .description('Delete an artist expense that is not committed (prompts; --yes skips)')
+    .action(async (id: string, _opts: unknown, cmd: Command) => {
+      const expenseId = requireExpenseId(cmd, 'id', id);
+      const ctx = context(resolved, cmd);
+      await confirmOrAbort(ctx.out, `delete artist expense ${expenseId}`, ctx.yes, ctx.readLine);
+      show(ctx, await deleteArtistExpense(ctx.client, expenseId, READ_BACK));
+    });
+
+  group
+    .command('commit-expense <id>')
+    .description(
+      "Commit an artist expense as stored: applies it to the artist's balance and cannot be undone. Reads it and prompts first; --yes sends the commit directly, without the read or the prompt",
+    )
+    .action(async (id: string, _opts: unknown, cmd: Command) => {
+      const expenseId = requireExpenseId(cmd, 'id', id);
+      const ctx = context(resolved, cmd);
+      let preview: Preview | undefined;
+      if (!ctx.yes) {
+        const read = withAccessHint(await ctx.client.get(artistRoyaltyPaths.expense(expenseId)));
+        if ('error' in read) fail(ctx, read.error);
+        const proved = provePreview(read.data, expenseId);
+        if ('lacks' in proved) {
+          fail(ctx, {
+            code: 'PREVIEW_INCOMPLETE',
+            message: `The expense read before the commit does not show ${proved.lacks}, so nothing was committed. Read it with ${READ_BACK.one(expenseId)}.`,
+            status: 0,
+          });
+        }
+        preview = proved;
+        printTerms(ctx, expenseId, preview);
+        await confirmOrAbort(
+          ctx.out,
+          commitPrompt(expenseId, preview.recipient),
+          false,
+          ctx.readLine,
+        );
+      }
+      const committed = show(ctx, await commitArtistExpense(ctx.client, expenseId, READ_BACK));
+      if (preview !== undefined) reportChangedTerms(ctx, preview.expense, committed);
+    });
+}

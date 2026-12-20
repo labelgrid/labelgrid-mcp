@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `labelgrid artist-royalties`: artist accounts and balances, statements
+  (`statement`, and `download-statement` for the PDF), an account's
+  transactions, and artist expenses (`expenses`, `expense`). Expenses that are
+  not committed can be created, edited and deleted (`create-expense`,
+  `update-expense`, `delete-expense`); `commit-expense` applies one to the
+  artist's balance after showing its terms and recipient and asking to
+  confirm. A write is reported as done only when its response shows it;
+  otherwise the command fails with `UNKNOWN_OUTCOME` and says what to read
+  first. A refused token on these commands prints `UNAUTHORIZED` with advice.
+
 ### Changed
 
 - With `--json`, a refused `release distribute` prints `sendback_at` and
