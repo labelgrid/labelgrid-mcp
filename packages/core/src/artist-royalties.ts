@@ -202,6 +202,9 @@ export async function createArtistExpense(
   idempotencyKey: string,
   readBack: ExpenseReadBack,
 ): Promise<ApiResult<unknown>> {
+  if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+    return invalidSelector('The idempotency key must be 8 to 128 letters, digits, _ or -.');
+  }
   const body = pickExpenseFields(input);
   const { result, status, replayed } = await safeExchange(
     client,
@@ -209,7 +212,7 @@ export async function createArtistExpense(
     artistRoyaltyPaths.expenses(),
     { body, idempotency: true, idempotencyKey },
   );
-  const lost = `so the expense may have been created. Within 24 hours, send the same create again with the same idempotency key, fields and token: the API returns the expense it created, or creates it once. After 24 hours, look for it with ${readBack.list}, among committed and uncommitted expenses, before creating it again.`;
+  const lost = `so the expense may have been created. Within 24 hours of the first request made with this idempotency key, send the same create again with the same idempotency key, fields and token: the API returns the expense it created, or creates it once. After that, or when you do not know when that first request was made, look for it with ${readBack.list}, among committed and uncommitted expenses, before creating it again.`;
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
@@ -217,8 +220,7 @@ export async function createArtistExpense(
       return {
         error: {
           ...error,
-          suggestion:
-            'A request with this idempotency key is still running. Wait, then retry with the same idempotency key, fields and token.',
+          suggestion: `A request with this idempotency key is still running. Wait, then retry with the same idempotency key, fields and token, within 24 hours of the first request made with this key. After that, or when you do not know when that was, look for the expense with ${readBack.list}, among committed and uncommitted expenses; when it is not listed, wait and look again before creating it again.`,
         },
       };
     }

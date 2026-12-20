@@ -344,6 +344,10 @@ describe('createArtistExpense', () => {
       expect(error.message).toContain(READ_BACK.list);
       expect(error.message).toContain('among committed and uncommitted expenses');
       expect(error.message).toContain('Within 24 hours');
+      expect(error.message).toContain(
+        'Within 24 hours of the first request made with this idempotency key',
+      );
+      expect(error.message).toContain('do not know when');
       expect(error.message.indexOf('same idempotency key')).toBeLessThan(
         error.message.indexOf(READ_BACK.list),
       );
@@ -360,6 +364,11 @@ describe('createArtistExpense', () => {
     expect(error.code).toBe('idempotency_key_processing');
     expect(error.suggestion).toContain('Wait');
     expect(error.suggestion).toContain('same idempotency key');
+    expect(error.suggestion).toContain('same idempotency key, fields and token');
+    expect(error.suggestion).toContain('within 24 hours of the first request made with this key');
+    expect(error.suggestion).toContain(READ_BACK.list);
+    expect(error.suggestion).toContain('committed and uncommitted');
+    expect(error.suggestion).toContain('wait and look again');
 
     const other = clientWith(() =>
       raw(409, '{"message":"Conflict.","error_code":"other_conflict"}'),
@@ -523,6 +532,18 @@ describe('the writes check their input', () => {
     for (const attempt of attempts) {
       const { client, calls } = clientWith(() => raw(200, expenseText('')));
       const error = errorOf(await attempt(client));
+      expect(error.code).toBe('INVALID_SELECTOR');
+      expect(error.status).toBe(0);
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it('a create without a valid idempotency key is refused without a request', async () => {
+    for (const key of [undefined, null, '', 'short', 'has space 1']) {
+      const { client, calls } = clientWith(() => raw(201, expenseText('')));
+      const error = errorOf(
+        await createArtistExpense(client, { amount: 1 }, key as unknown as string, READ_BACK),
+      );
       expect(error.code).toBe('INVALID_SELECTOR');
       expect(error.status).toBe(0);
       expect(calls).toHaveLength(0);
