@@ -586,7 +586,7 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
       // The key printed must be the key sent.
       const keyField = `idempotency key: ${key}. `;
       const keyLine = scrubSecrets(
-        `${keyField}If the outcome is unclear, send the same create again with this --idempotency-key and the same flags and token, within 24 hours of the first request made with this key; after that, or when you do not know when that was, look for the expense with ${READ_BACK.list}.\n`,
+        `${keyField}If the outcome is unclear, look for the expense with ${READ_BACK.list} first; when it is not listed and the first request made with this key was under 24 hours ago, send the same create again with this --idempotency-key and the same flags and token.\n`,
         ctx.out.secrets,
       );
       if (!keyLine.startsWith(keyField)) {

@@ -31,11 +31,11 @@ server and CLI — there are no API-stability promises before 1.0.
   editable fields, refuse an empty edit, an expense id that is not a positive
   integer, or a create without a valid idempotency key, without a request, and
   report a request that throws as `UNKNOWN_OUTCOME`. A lost create, and a
-  create answered while the first request is still running, say to send it
-  again with the same idempotency key, fields and token within 24 hours of the
-  first request made with that key, and after that to look for it among
-  committed and uncommitted expenses. `hasAtMostTwoDecimals` checks an artist
-  split.
+  create answered while the first request is still running, say to look for it
+  among committed and uncommitted expenses first, and only when it is not
+  listed, within 24 hours of the first request made with that key, to send it
+  again with the same idempotency key, fields and token. `hasAtMostTwoDecimals`
+  checks an artist split.
 - `exchange()` sends an `idempotencyKey` given without `idempotency: true`.
 
 ### Changed
