@@ -11,6 +11,7 @@ import {
   commitArtistExpense,
   createArtistExpense,
   deleteArtistExpense,
+  hasAtMostTwoDecimals,
   isArtistAccountId,
   isExpenseId,
   statementPeriodType,
@@ -208,6 +209,36 @@ describe('createArtistExpense', () => {
     expect(String(data.note)).toContain('before acting on it');
   });
 
+  it('a create answered other than 201 is UNKNOWN_OUTCOME that says to send it again with the same key', async () => {
+    const { client } = clientWith(() => raw(202, '{"id":7,"queued":true}'));
+    const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.message).toContain('202');
+    expect(error.message).toContain(READ_BACK.list);
+  });
+
+  it('a created record that does not show what was sent is UNKNOWN_OUTCOME naming it', async () => {
+    const cases: Array<[string, string]> = [
+      [expenseText('').replace('"amount":100', '"amount":500'), 'amount'],
+      [expenseText('').replace('"committed":false', '"committed":true'), 'committed'],
+    ];
+    for (const [response, named] of cases) {
+      const { client } = clientWith(() => raw(201, response));
+      const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.message).toContain(named);
+      expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+      expect(error.message).toContain('do not send the create again');
+      expect(error.details).toEqual({ expense_id: EXPENSE_ID });
+    }
+  });
+
+  it('sends only the expense fields', async () => {
+    const { client, calls } = clientWith(() => raw(201, expenseText('')));
+    await createArtistExpense(client, { ...body, commit: true } as typeof body, KEY, READ_BACK);
+    expect(JSON.parse(String(calls[0].init.body))).toStrictEqual(body);
+  });
+
   it('a 2xx without an expense id is UNKNOWN_OUTCOME', async () => {
     for (const response of [
       () => raw(201, null),
@@ -221,7 +252,7 @@ describe('createArtistExpense', () => {
     }
   });
 
-  it('a lost response is UNKNOWN_OUTCOME that says to look first', async () => {
+  it('a lost response is UNKNOWN_OUTCOME that says to send it again with the same key', async () => {
     const cases = [
       rejecting(new TypeError('socket hang up')),
       rejecting(timeout()),
@@ -233,6 +264,11 @@ describe('createArtistExpense', () => {
       expect(error.code).toBe('UNKNOWN_OUTCOME');
       expect(error.message).toContain('may have been created');
       expect(error.message).toContain(READ_BACK.list);
+      expect(error.message).toContain('among committed and uncommitted expenses');
+      expect(error.message).toContain('Within 24 hours');
+      expect(error.message.indexOf('same idempotency key')).toBeLessThan(
+        error.message.indexOf(READ_BACK.list),
+      );
       expect(error.message).toContain('same idempotency key, fields and token');
       expect(error.message.toLowerCase()).not.toContain('try again');
     }
@@ -284,6 +320,10 @@ describe('updateArtistExpense', () => {
         { account_id: null, release_id: '42' },
         expenseText('')
           .replace(`"account_id":"${ACCOUNT}"`, '"account_id":null')
+          .replace(
+            `"account":{"account_number":"${ACCOUNT}","artist":{"id":5,"name":"Ada"}}`,
+            '"account":null',
+          )
           .replace('"release_id":null', '"release_id":"a8Xk29QpLm"')
           .replace('"release":null', '"release":{"id":42,"public_id":"a8Xk29QpLm","title":"Tide"}'),
       ],
@@ -294,6 +334,24 @@ describe('updateArtistExpense', () => {
           .replace('"release":null', '"release":{"id":42,"public_id":"a8Xk29QpLm","title":"Tide"}'),
       ],
       [{ account_id: ACCOUNT.toUpperCase() }, expenseText('')],
+      [
+        { description: '' },
+        expenseText('').replace('"description":"Mixing"', '"description":null'),
+      ],
+      [
+        { description: 'Studio time\n' },
+        expenseText('').replace('"description":"Mixing"', '"description":"Studio time"'),
+      ],
+      [
+        { description: null },
+        expenseText('').replace('"description":"Mixing"', '"description":""'),
+      ],
+      [{ category: 'Marketing' }, expenseText('').replace('"Expense"', '"Marketing"')],
+      [
+        { artist_split_percentage: 50 },
+        expenseText('').replace('"artist_split_percentage":null', '"artist_split_percentage":50'),
+      ],
+      [{ artist_split_percentage: null }, expenseText('')],
     ];
     for (const [body, response] of cases) {
       const { client, calls } = clientWith(() => raw(200, response));
@@ -309,6 +367,36 @@ describe('updateArtistExpense', () => {
     const cases: Array<[Record<string, unknown>, string | null, string]> = [
       [{ amount: 500 }, expenseText(''), 'amount'],
       [{ account_id: null }, expenseText(''), 'account_id'],
+      [{ account_id: null }, `{"id":${EXPENSE_ID}}`, 'account_id'],
+      [
+        { account_id: null },
+        expenseText('').replace(`"account_id":"${ACCOUNT}"`, '"account_id":null'),
+        'account_id',
+      ],
+      [
+        { account_id: ACCOUNT },
+        expenseText('').replace(
+          `"account_number":"${ACCOUNT}"`,
+          '"account_number":"9d1e7b3a-2c4f-4a8e-b6d0-5f3a1c9e8b72"',
+        ),
+        'account_id',
+      ],
+      [{ release_id: null }, `{"id":${EXPENSE_ID}}`, 'release_id'],
+      [
+        { release_id: 'a8Xk29QpLm' },
+        expenseText('')
+          .replace('"release_id":null', '"release_id":"a8Xk29QpLm"')
+          .replace('"release":null', '"release":{"id":42,"public_id":"Zq7Wm3Rt5Y","title":"Tide"}'),
+        'release_id',
+      ],
+      [{ description: null }, `{"id":${EXPENSE_ID}}`, 'description'],
+      [{ description: 'Studio' }, expenseText(''), 'description'],
+      [{ category: 'Marketing' }, expenseText(''), 'category'],
+      [
+        { artist_split_percentage: 50 },
+        expenseText('').replace('"artist_split_percentage":null', '"artist_split_percentage":40'),
+        'artist_split_percentage',
+      ],
       [
         { amount: 100 },
         expenseText('').replace(`"id":${EXPENSE_ID}`, '"id":99'),
@@ -334,6 +422,60 @@ describe('updateArtistExpense', () => {
       expect(error.message).toContain('may have been applied');
       expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
     }
+  });
+});
+
+describe('the writes check their input', () => {
+  it('an edit sends only the expense fields', async () => {
+    const { client, calls } = clientWith(() =>
+      raw(200, expenseText('').replace('"amount":100', '"amount":5')),
+    );
+    await updateArtistExpense(client, EXPENSE_ID, { amount: 5, commit: true } as never, READ_BACK);
+    expect(String(calls[0].init.body)).toBe('{"amount":5}');
+  });
+
+  it('an empty edit and a bad expense id are refused without a request', async () => {
+    const attempts = [
+      (c: LabelGridClient) =>
+        updateArtistExpense(c, EXPENSE_ID, { commit: true } as never, READ_BACK),
+      (c: LabelGridClient) => updateArtistExpense(c, 0, { amount: 5 }, READ_BACK),
+      (c: LabelGridClient) => commitArtistExpense(c, 1.5, READ_BACK),
+      (c: LabelGridClient) => deleteArtistExpense(c, -1, READ_BACK),
+    ];
+    for (const attempt of attempts) {
+      const { client, calls } = clientWith(() => raw(200, expenseText('')));
+      const error = errorOf(await attempt(client));
+      expect(error.code).toBe('INVALID_SELECTOR');
+      expect(error.status).toBe(0);
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it('a rejected exchange is UNKNOWN_OUTCOME with the read-back text', async () => {
+    const client = {
+      exchange: async () => {
+        throw new Error('stream destroyed');
+      },
+    };
+    const results: Array<[ApiResult<unknown>, string]> = [
+      [await createArtistExpense(client, { amount: 1 }, KEY, READ_BACK), READ_BACK.list],
+      [
+        await updateArtistExpense(client, EXPENSE_ID, { amount: 1 }, READ_BACK),
+        READ_BACK.one(EXPENSE_ID),
+      ],
+      [await commitArtistExpense(client, EXPENSE_ID, READ_BACK), READ_BACK.one(EXPENSE_ID)],
+      [await deleteArtistExpense(client, EXPENSE_ID, READ_BACK), READ_BACK.one(EXPENSE_ID)],
+    ];
+    for (const [result, text] of results) {
+      const error = errorOf(result);
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.message).toContain(text);
+    }
+  });
+
+  it('hasAtMostTwoDecimals accepts up to two decimals only', () => {
+    for (const ok of [0, 50, 33.33, 12.5, 100]) expect(hasAtMostTwoDecimals(ok)).toBe(true);
+    for (const bad of [33.333, 0.001, 12.345]) expect(hasAtMostTwoDecimals(bad)).toBe(false);
   });
 });
 

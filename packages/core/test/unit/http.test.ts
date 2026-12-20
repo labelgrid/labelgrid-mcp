@@ -962,6 +962,16 @@ describe('LabelGridClient exchange', () => {
     expect('error' in out.result && out.result.error.code).toBe('NETWORK_ERROR');
   });
 
+  it('exchange sends a key given without the idempotency flag', async () => {
+    const fetchFn = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse(201, { id: 4 }),
+    );
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+    await client.exchange('POST', '/x', { body: {}, idempotencyKey: 'abcd1234' });
+    const init = fetchFn.mock.calls[0][1] as RequestInit;
+    expect((init.headers as Record<string, string>)['Idempotency-Key']).toBe('abcd1234');
+  });
+
   it('the verbs return exactly what they returned before', async () => {
     const fetchFn = vi.fn(async () =>
       jsonResponse(200, { id: 3 }, { 'Idempotency-Replayed': 'true' }),

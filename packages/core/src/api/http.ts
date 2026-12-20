@@ -442,7 +442,7 @@ export class LabelGridClient {
   ): Promise<ApiResult<T>> {
     const url = `${this.baseUrl}${path}${buildQuery(opts.query)}`;
     const headers: Record<string, string> = { ...this.authHeaders(), ...opts.headers };
-    if (opts.idempotency) {
+    if (opts.idempotency || opts.idempotencyKey !== undefined) {
       // A caller-supplied key is used verbatim (so a caller can dedupe a retry
       // across separate tool calls); otherwise a fresh UUID is generated.
       headers['Idempotency-Key'] = opts.idempotencyKey ?? randomUUID();

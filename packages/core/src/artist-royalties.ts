@@ -105,9 +105,14 @@ export function withAccessHint<T>(result: ApiResult<T>): ApiResult<T> {
 export type ExpenseReadBack = {
   /** How to read one expense, given its id. */
   one: (expenseId: number) => string;
-  /** How to list the uncommitted expenses. */
+  /** How to list expenses. */
   list: string;
 };
+
+/** Whether a number has at most 2 decimals, as the expense split takes. */
+export function hasAtMostTwoDecimals(value: number): boolean {
+  return Math.round(value * 100) / 100 === value;
+}
 
 /** The one client method the writes use. */
 export type ExchangeClient = {
@@ -136,6 +141,45 @@ function outcomeUnknown(error: ApiError): boolean {
   return error.status === 0 || error.status >= 500 || (error.status >= 200 && error.status < 300);
 }
 
+/** The sent expense fields only, with undefined values left out. */
+function pickExpenseFields(body: ExpenseBody): ExpenseBody {
+  const picked: ExpenseBody = {};
+  for (const field of ARTIST_EXPENSE_FIELDS) {
+    if (body[field] !== undefined) picked[field] = body[field];
+  }
+  return picked;
+}
+
+function invalidSelector(message: string): ApiResult<never> {
+  return { error: { code: 'INVALID_SELECTOR', message, status: 0 } };
+}
+
+const BAD_EXPENSE_ID = 'expense_id must be a positive integer.';
+
+/** The exchange, with a rejection turned into an unanswered request. */
+async function safeExchange(
+  client: ExchangeClient,
+  method: string,
+  path: string,
+  opts?: { body?: unknown; idempotency?: boolean; idempotencyKey?: string },
+): Promise<Exchange<unknown>> {
+  try {
+    return await client.exchange<unknown>(method, path, opts);
+  } catch (err) {
+    return {
+      result: {
+        error: {
+          code: 'NETWORK_ERROR',
+          message: err instanceof Error ? err.message : 'The request failed.',
+          status: 0,
+        },
+      },
+      status: 0,
+      replayed: false,
+    };
+  }
+}
+
 function unknownOutcome(message: string, status: number, cause?: string): ApiResult<never> {
   return {
     error: {
@@ -148,21 +192,24 @@ function unknownOutcome(message: string, status: number, cause?: string): ApiRes
 }
 
 /**
- * Creates an expense under the caller's idempotency key. Done only with a
- * record that has an `id`; a replay of an earlier request is marked as one.
+ * Creates an expense under the caller's idempotency key. Done only on a 201
+ * whose uncommitted record shows every sent field; a replay of an earlier
+ * request is marked as one.
  */
 export async function createArtistExpense(
   client: ExchangeClient,
-  body: ExpenseBody,
+  input: ExpenseBody,
   idempotencyKey: string,
   readBack: ExpenseReadBack,
 ): Promise<ApiResult<unknown>> {
-  const { result, status, replayed } = await client.exchange<unknown>(
+  const body = pickExpenseFields(input);
+  const { result, status, replayed } = await safeExchange(
+    client,
     'POST',
     artistRoyaltyPaths.expenses(),
     { body, idempotency: true, idempotencyKey },
   );
-  const lost = `so the expense may have been created. Look for it first with ${readBack.list}; only if it is absent, retry with the same idempotency key, fields and token.`;
+  const lost = `so the expense may have been created. Within 24 hours, send the same create again with the same idempotency key, fields and token: the API returns the expense it created, or creates it once. After 24 hours, look for it with ${readBack.list}, among committed and uncommitted expenses, before creating it again.`;
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
@@ -206,6 +253,27 @@ export async function createArtistExpense(
       },
     };
   }
+  if (status !== 201) {
+    return unknownOutcome(`The create answered ${status}, not 201, ${lost}`, status);
+  }
+  const expense = record(result.data) ?? {};
+  const unshown =
+    expense.committed !== false
+      ? 'committed'
+      : ARTIST_EXPENSE_FIELDS.find(
+          (field) => body[field] !== undefined && !showsField(field, body[field], expense),
+        );
+  if (unshown !== undefined) {
+    const what = unshown === 'committed' ? 'committed false' : `the ${unshown} sent`;
+    return {
+      error: {
+        code: 'UNKNOWN_OUTCOME',
+        message: `The create returned expense ${id}, but its record does not show ${what}. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
+        status,
+        details: { expense_id: id },
+      },
+    };
+  }
   return result;
 }
 
@@ -234,28 +302,44 @@ function showsField(
     case 'amount':
     case 'artist_split_percentage':
       return sameNumber(sent, got);
-    case 'account_id':
-      if (sent === null) return got === null || got === undefined;
+    case 'account_id': {
+      const account = expense.account;
+      if (sent === null) return got === null && (account === null || account === undefined);
+      if (typeof sent !== 'string' || typeof got !== 'string') return false;
+      if (sent.toLowerCase() !== got.toLowerCase()) return false;
+      const shown = record(account);
       return (
-        typeof sent === 'string' &&
-        typeof got === 'string' &&
-        sent.toLowerCase() === got.toLowerCase()
-      );
-    case 'release_id': {
-      const release = record(expense.release);
-      if (sent === null) return (got === null || got === undefined) && release === undefined;
-      const s = String(sent);
-      return (
-        (got !== null && got !== undefined && String(got) === s) ||
-        (release !== undefined &&
-          ((release.public_id !== undefined &&
-            release.public_id !== null &&
-            String(release.public_id) === s) ||
-            (release.id !== undefined && release.id !== null && String(release.id) === s)))
+        shown === undefined ||
+        (typeof shown.account_number === 'string' &&
+          shown.account_number.toLowerCase() === sent.toLowerCase())
       );
     }
+    case 'release_id': {
+      const release = record(expense.release);
+      if (sent === null) {
+        return got === null && (expense.release === null || expense.release === undefined);
+      }
+      if (got === null || got === undefined) return false;
+      const present = (value: unknown) => value !== undefined && value !== null;
+      if (release !== undefined && present(release.public_id)) {
+        if (String(got) !== String(release.public_id)) return false;
+      }
+      const s = String(sent);
+      return (
+        String(got) === s ||
+        (release !== undefined &&
+          ((present(release.public_id) && String(release.public_id) === s) ||
+            (present(release.id) && String(release.id) === s)))
+      );
+    }
+    case 'description':
+      if (typeof sent === 'string') {
+        const want = sent.trim();
+        return want === '' ? got === null || got === '' : got === want;
+      }
+      return sent === null ? got === null || got === '' : false;
     default:
-      return sent === null ? got === null || got === undefined || got === '' : got === sent;
+      return sent === null ? got === null || got === '' : got === sent;
   }
 }
 
@@ -266,10 +350,18 @@ function showsField(
 export async function updateArtistExpense(
   client: ExchangeClient,
   expenseId: number,
-  body: ExpenseBody,
+  input: ExpenseBody,
   readBack: ExpenseReadBack,
 ): Promise<ApiResult<unknown>> {
-  const { result, status } = await client.exchange<unknown>(
+  if (!isExpenseId(expenseId)) return invalidSelector(BAD_EXPENSE_ID);
+  const body = pickExpenseFields(input);
+  if (Object.keys(body).length === 0) {
+    return invalidSelector(
+      'An edit needs at least one editable field. Committing is a separate request.',
+    );
+  }
+  const { result, status } = await safeExchange(
+    client,
     'PATCH',
     artistRoyaltyPaths.expense(expenseId),
     { body },
@@ -295,7 +387,7 @@ export async function updateArtistExpense(
     );
   }
   for (const field of ARTIST_EXPENSE_FIELDS) {
-    if (!(field in body) || body[field] === undefined) continue;
+    if (body[field] === undefined) continue;
     if (!showsField(field, body[field], expense)) {
       return unknownOutcome(
         `The edit's response does not show the new ${field}, so its outcome is unknown. ${readFirst}`,
@@ -315,7 +407,9 @@ export async function commitArtistExpense(
   expenseId: number,
   readBack: ExpenseReadBack,
 ): Promise<ApiResult<unknown>> {
-  const { result, status } = await client.exchange<unknown>(
+  if (!isExpenseId(expenseId)) return invalidSelector(BAD_EXPENSE_ID);
+  const { result, status } = await safeExchange(
+    client,
     'PATCH',
     artistRoyaltyPaths.expense(expenseId),
     { body: { commit: true } },
@@ -349,7 +443,9 @@ export async function deleteArtistExpense(
   expenseId: number,
   readBack: ExpenseReadBack,
 ): Promise<ApiResult<unknown>> {
-  const { result, status } = await client.exchange<unknown>(
+  if (!isExpenseId(expenseId)) return invalidSelector(BAD_EXPENSE_ID);
+  const { result, status } = await safeExchange(
+    client,
     'DELETE',
     artistRoyaltyPaths.expense(expenseId),
   );
