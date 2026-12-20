@@ -12,6 +12,8 @@ const faults = vi.hoisted(() => ({
   statFor: undefined as string | undefined,
   linkCode: undefined as string | undefined,
   copyCode: undefined as string | undefined,
+  swapAt: undefined as string | undefined,
+  swapTo: undefined as string | undefined,
 }));
 
 function errno(code: string): NodeJS.ErrnoException {
@@ -34,7 +36,20 @@ vi.mock('node:fs', async (importOriginal) => {
     if (faults.copyCode !== undefined) throw errno(faults.copyCode);
     return actual.copyFileSync(a, b, mode);
   }) as typeof actual.copyFileSync;
-  const wrapped = { ...actual, statSync, linkSync, copyFileSync };
+  const writeSync = ((...args: unknown[]) => {
+    if (faults.copyCode !== undefined) throw errno(faults.copyCode);
+    return (actual.writeSync as (...a: unknown[]) => number)(...args);
+  }) as typeof actual.writeSync;
+  // Swaps the freshly created destination for a symlink, as a racing process could.
+  const openSync = ((p: realFs.PathLike, flags?: unknown, mode?: unknown) => {
+    const fd = (actual.openSync as (...a: unknown[]) => number)(p, flags, mode);
+    if (faults.swapTo !== undefined && flags === 'wx' && String(p) === faults.swapAt) {
+      actual.unlinkSync(p);
+      actual.symlinkSync(faults.swapTo, p);
+    }
+    return fd;
+  }) as typeof actual.openSync;
+  const wrapped = { ...actual, statSync, linkSync, copyFileSync, writeSync, openSync };
   return { ...wrapped, default: wrapped };
 });
 
@@ -60,6 +75,8 @@ afterEach(() => {
   faults.statFor = undefined;
   faults.linkCode = undefined;
   faults.copyCode = undefined;
+  faults.swapAt = undefined;
+  faults.swapTo = undefined;
 });
 
 describe('download finalizer', () => {
@@ -95,6 +112,22 @@ describe('download finalizer', () => {
     expect(result).toEqual({ bytes: Buffer.byteLength(NEW_BYTES) });
     expect(realFs.readFileSync(out, 'utf8')).toBe(NEW_BYTES);
     expect(realFs.readdirSync(d)).toEqual(['statement.pdf']);
+  });
+
+  it('the copy fallback never writes through a symlink swapped in after the create', async () => {
+    const d = realFs.mkdtempSync(join(dir, 'copy-swap-'));
+    const outside = realFs.mkdtempSync(join(dir, 'outside-'));
+    const victim = join(outside, 'keep.txt');
+    realFs.writeFileSync(victim, 'keep me');
+    const out = join(d, 'statement.pdf');
+    faults.linkCode = 'EXDEV';
+    faults.swapAt = out;
+    faults.swapTo = victim;
+    const result = await streamDownload(out, body(NEW_BYTES), false);
+    expect('error' in result && result.error.code).toBe('WRITE_FAILED');
+    expect(realFs.readFileSync(victim, 'utf8')).toBe('keep me');
+    expect(realFs.readdirSync(d)).toEqual(['statement.pdf']);
+    expect(realFs.lstatSync(out).isSymbolicLink()).toBe(true);
   });
 
   it('a failed copy removes the file it created and the temp', async () => {

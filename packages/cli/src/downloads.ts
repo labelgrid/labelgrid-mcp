@@ -9,9 +9,10 @@
 import { randomBytes } from 'node:crypto';
 import {
   closeSync,
-  copyFileSync,
   createWriteStream,
+  fstatSync,
   linkSync,
+  lstatSync,
   openSync,
   readSync,
   realpathSync,
@@ -19,6 +20,7 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { Readable, type Writable } from 'node:stream';
@@ -97,6 +99,45 @@ export function writeDownload(
 
 /** Filesystem errors that mean "hardlinks are not supported here". */
 const HARDLINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS']);
+
+/** Whether `path` still names the file open on `fd` (same device and inode, not a symlink). */
+function sameFile(fd: number, path: string): boolean {
+  try {
+    const open = fstatSync(fd);
+    const named = lstatSync(path);
+    return named.isFile() && open.dev === named.dev && open.ino === named.ino;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Copies `tmp` into the destination open on `out`, then closes it. Returns
+ * the failure, or undefined. On a failure the destination is removed only
+ * while `path` still names the file this process created.
+ */
+function copyIntoOwned(tmp: string, out: number, path: string): unknown {
+  let failure: unknown;
+  let src: number | undefined;
+  try {
+    src = openSync(tmp, 'r');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const read = readSync(src, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      let written = 0;
+      while (written < read) written += writeSync(out, chunk, written, read - written);
+    }
+    if (!sameFile(out, path)) failure = new Error('the destination changed during the copy');
+  } catch (err) {
+    failure = err;
+    if (sameFile(out, path)) unlinkSafe(path);
+  } finally {
+    if (src !== undefined) closeSync(src);
+    closeSync(out);
+  }
+  return failure;
+}
 
 /** Best-effort removal of a temp file — a missing file is not an error. */
 function unlinkSafe(p: string): void {
@@ -375,10 +416,13 @@ function finalizeDownload(
         // Non-atomic fallback for filesystems without hardlinks: a reader can
         // see the destination mid-copy (accepted for these rare filesystems),
         // but an interrupted copy must not LEAVE a partial destination. The
-        // destination is created exclusively first, so a failed copy removes
-        // only a file this process made, never one that was already there.
+        // destination is created exclusively first and the bytes go through
+        // that one descriptor, so a path swapped after the create is never
+        // written through, and a failed copy removes only the file this
+        // process made, never one that was already there.
+        let out: number;
         try {
-          closeSync(openSync(path, 'wx', 0o600));
+          out = openSync(path, 'wx', 0o600);
         } catch (openErr) {
           unlinkSafe(tmp);
           if ((openErr as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -386,12 +430,10 @@ function finalizeDownload(
           }
           return { error: writeFailedError(path, openErr) };
         }
-        try {
-          copyFileSync(tmp, path);
-        } catch (copyErr) {
+        const failure = copyIntoOwned(tmp, out, path);
+        if (failure !== undefined) {
           unlinkSafe(tmp);
-          unlinkSafe(path);
-          return { error: writeFailedError(path, copyErr) };
+          return { error: writeFailedError(path, failure) };
         }
       } else {
         unlinkSafe(tmp);
