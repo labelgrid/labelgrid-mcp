@@ -26,8 +26,9 @@ server and CLI — there are no API-stability promises before 1.0.
   `deleteArtistExpense`, each done only when its response shows the write, and
   otherwise `UNKNOWN_OUTCOME` saying what to read before acting again. A
   create is done only on a 201 whose uncommitted record shows every field sent
-  and no account that was not sent; an edit only when the record shows every
-  field sent, a cleared account or release included. The writes send only the
+  and no account that was not sent; an edit only on a 200 whose uncommitted
+  record shows every field sent, a cleared account or release included. The
+  writes send only the
   editable fields, refuse an empty edit, an expense id that is not a positive
   integer, or a create without a valid idempotency key, without a request, and
   report a request that throws as `UNKNOWN_OUTCOME`. A lost create, and a

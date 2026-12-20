@@ -313,13 +313,13 @@ export async function createArtistExpense(
   return result;
 }
 
-/** A string the API reads as a number (PHP `is_numeric`). */
-const IS_NUMERIC_PATTERN = /^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/;
+/** A string the API reads as a number: optional sign, digits with an optional fraction or exponent, surrounding whitespace. */
+const NUMERIC_STRING_PATTERN = /^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/;
 
 /** A sent number: a finite number, or a string the API reads as a number. */
 function sentNumber(value: unknown): number {
   if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
-  if (typeof value === 'string' && IS_NUMERIC_PATTERN.test(value)) return Number(value);
+  if (typeof value === 'string' && NUMERIC_STRING_PATTERN.test(value)) return Number(value);
   return Number.NaN;
 }
 
@@ -389,7 +389,7 @@ function showsField(
       // as the public id, so each matches only the id of its own kind.
       const internal =
         (typeof sent === 'number' && Number.isFinite(sent)) ||
-        (typeof sent === 'string' && IS_NUMERIC_PATTERN.test(sent));
+        (typeof sent === 'string' && NUMERIC_STRING_PATTERN.test(sent));
       if (!internal) return got === sent;
       const n = Number(sent);
       return Number.isSafeInteger(n) && typeof release?.id === 'number' && release.id === n;
