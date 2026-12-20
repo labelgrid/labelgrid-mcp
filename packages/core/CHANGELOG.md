@@ -10,6 +10,20 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+### Added
+
+- `LabelGridClient.exchange()`: sends one request and returns its result with
+  the HTTP status (0 when no response arrived) and whether a success carried
+  `Idempotency-Replayed: true`. The verbs return the same results as before.
+- Artist royalties helpers: the expense categories and editable fields, checks
+  for an account number, a statement period, an expense id, a release
+  reference, an expense date and an idempotency key, the endpoint path
+  builders, `withAccessHint` (a 401 becomes `UNAUTHORIZED` with advice that
+  covers a plan without Artist Royalties and a refused token), and
+  `createArtistExpense`, `updateArtistExpense`, `commitArtistExpense` and
+  `deleteArtistExpense`, each done only when its response shows the write, and
+  otherwise `UNKNOWN_OUTCOME` saying what to read before acting again.
+
 ### Changed
 
 - A refused request keeps `sendback_at` and `requirements` on the error when

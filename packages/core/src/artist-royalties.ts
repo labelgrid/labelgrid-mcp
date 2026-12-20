@@ -1,0 +1,376 @@
+/**
+ * Artist royalties: the shared checks, lists and path builders for the
+ * `/artist-royalties/*` endpoints, and the four expense writes, each proven
+ * from its response. The MCP server and the CLI both use these, so the two
+ * surfaces check the same inputs and report a write the same way.
+ *
+ * A write is done only when its response shows it. Anything else is an
+ * `UNKNOWN_OUTCOME` that says what to read before acting again: an unanswered
+ * write may have been applied.
+ */
+
+import type { ApiError, ApiResult, Exchange } from './api/http.js';
+
+/** The expense categories the API accepts. */
+export const ARTIST_EXPENSE_CATEGORIES = [
+  'Royalty Payment',
+  'Expense',
+  'Adjustment',
+  'Advance',
+  'Mastering',
+  'Marketing',
+] as const;
+
+export type ArtistExpenseCategory = (typeof ARTIST_EXPENSE_CATEGORIES)[number];
+
+/** The fields a create or an edit sends. Committing is a separate request. */
+export const ARTIST_EXPENSE_FIELDS = [
+  'date',
+  'category',
+  'amount',
+  'account_id',
+  'release_id',
+  'artist_split_percentage',
+  'description',
+] as const;
+
+export type ArtistExpenseField = (typeof ARTIST_EXPENSE_FIELDS)[number];
+
+/** A statement period: a month `YYYY-MM` or a quarter `Q<n><YYYY>`. */
+export const STATEMENT_PERIOD_PATTERN = /^(\d{4}-(0[1-9]|1[0-2])|Q[1-4]\d{4})$/;
+
+/** An idempotency key: 8 to 128 letters, digits, `_` or `-`. */
+export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+
+/** A release reference: its numeric id or its public id. */
+export const RELEASE_REF_PATTERN = /^[A-Za-z0-9]{1,64}$/;
+
+/** An expense date: `YYYY-MM-DD`. */
+export const EXPENSE_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+const ACCOUNT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whether a value is an artist account's `account_number` (a UUID, either case). */
+export function isArtistAccountId(value: unknown): value is string {
+  return typeof value === 'string' && ACCOUNT_ID_PATTERN.test(value);
+}
+
+/** The statement type a period names, or undefined when it is not a period. */
+export function statementPeriodType(value: unknown): 'month' | 'quarter' | undefined {
+  if (typeof value !== 'string' || !STATEMENT_PERIOD_PATTERN.test(value)) return undefined;
+  return value.startsWith('Q') ? 'quarter' : 'month';
+}
+
+/** Whether a value is an expense id: a positive safe integer. */
+export function isExpenseId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+const seg = (value: string | number): string => encodeURIComponent(String(value));
+
+/** The artist royalties endpoint paths, each segment percent-encoded. */
+export const artistRoyaltyPaths = {
+  accounts: (): string => '/artist-royalties/accounts',
+  account: (account: string): string => `/artist-royalties/accounts/${seg(account)}`,
+  statements: (): string => '/artist-royalties/statements',
+  statement: (account: string, period: string): string =>
+    `/artist-royalties/accounts/${seg(account)}/statements/${seg(period)}`,
+  statementPdf: (account: string, period: string): string =>
+    `/artist-royalties/accounts/${seg(account)}/statements/${seg(period)}/pdf`,
+  transactions: (account: string): string =>
+    `/artist-royalties/accounts/${seg(account)}/transactions`,
+  expenses: (): string => '/artist-royalties/expenses',
+  expense: (expense: string | number): string => `/artist-royalties/expenses/${seg(expense)}`,
+};
+
+/** The advice on a refused token for these endpoints: either cause can apply. */
+export const ARTIST_ROYALTIES_ACCESS_HINT =
+  'Artist royalties need a plan that includes Artist Royalties and a valid API token. Check your plan; if it includes them, create a new token in your dashboard under Profile → API Tokens.';
+
+/** A 401 becomes `UNAUTHORIZED` with the server's message and the neutral advice. */
+export function accessHintError(error: ApiError): ApiError {
+  if (error.status !== 401) return error;
+  return { ...error, code: 'UNAUTHORIZED', suggestion: ARTIST_ROYALTIES_ACCESS_HINT };
+}
+
+/** {@link accessHintError} applied to a result; anything but a 401 is returned as is. */
+export function withAccessHint<T>(result: ApiResult<T>): ApiResult<T> {
+  if ('error' in result && result.error.status === 401) {
+    return { error: accessHintError(result.error) };
+  }
+  return result;
+}
+
+/** How a surface tells its caller to read an expense back. */
+export type ExpenseReadBack = {
+  /** How to read one expense, given its id. */
+  one: (expenseId: number) => string;
+  /** How to list the uncommitted expenses. */
+  list: string;
+};
+
+/** The one client method the writes use. */
+export type ExchangeClient = {
+  exchange<T>(
+    method: string,
+    path: string,
+    opts?: { body?: unknown; idempotency?: boolean; idempotencyKey?: string },
+  ): Promise<Exchange<T>>;
+};
+
+type ExpenseBody = Partial<Record<ArtistExpenseField, unknown>>;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function expenseIdOf(value: unknown): number | undefined {
+  const id = record(value)?.id;
+  return isExpenseId(id) ? id : undefined;
+}
+
+/** True when a response could not show what happened: nothing came back, a 5xx, or a 2xx. */
+function outcomeUnknown(error: ApiError): boolean {
+  return error.status === 0 || error.status >= 500 || (error.status >= 200 && error.status < 300);
+}
+
+function unknownOutcome(message: string, status: number, cause?: string): ApiResult<never> {
+  return {
+    error: {
+      code: 'UNKNOWN_OUTCOME',
+      message,
+      status,
+      ...(cause !== undefined ? { details: { cause } } : {}),
+    },
+  };
+}
+
+/**
+ * Creates an expense under the caller's idempotency key. Done only with a
+ * record that has an `id`; a replay of an earlier request is marked as one.
+ */
+export async function createArtistExpense(
+  client: ExchangeClient,
+  body: ExpenseBody,
+  idempotencyKey: string,
+  readBack: ExpenseReadBack,
+): Promise<ApiResult<unknown>> {
+  const { result, status, replayed } = await client.exchange<unknown>(
+    'POST',
+    artistRoyaltyPaths.expenses(),
+    { body, idempotency: true, idempotencyKey },
+  );
+  const lost = `so the expense may have been created. Look for it first with ${readBack.list}; only if it is absent, retry with the same idempotency key, fields and token.`;
+  if ('error' in result) {
+    const error = result.error;
+    if (error.status === 401) return { error: accessHintError(error) };
+    if (error.status === 409 && error.code === 'idempotency_key_processing') {
+      return {
+        error: {
+          ...error,
+          suggestion:
+            'A request with this idempotency key is still running. Wait, then retry with the same idempotency key, fields and token.',
+        },
+      };
+    }
+    if (outcomeUnknown(error) || error.status === 409) {
+      return unknownOutcome(
+        `The create got no usable answer (${error.code}), ${lost}`,
+        error.status,
+        error.code,
+      );
+    }
+    return result;
+  }
+  if (result.replayUnavailable === true) {
+    return {
+      data: {
+        created: true,
+        record_unavailable: true,
+        note: `The expense was created by an earlier request with this key; the API did not return its record. Find it with ${readBack.list}.`,
+      },
+    };
+  }
+  const id = expenseIdOf(result.data);
+  if (id === undefined) {
+    return unknownOutcome(`The create returned no expense record, ${lost}`, status);
+  }
+  if (replayed) {
+    return {
+      data: {
+        replayed: true,
+        note: `This is the first response to this idempotency key, returned again; the expense may have changed since. Read it with ${readBack.one(id)} before acting on it.`,
+        expense: result.data,
+      },
+    };
+  }
+  return result;
+}
+
+function sameNumber(sent: unknown, got: unknown): boolean {
+  if (sent === null) return got === null;
+  const a = typeof sent === 'number' ? sent : Number(sent);
+  const b =
+    typeof got === 'number'
+      ? got
+      : typeof got === 'string' && got !== ''
+        ? Number(got)
+        : Number.NaN;
+  return Number.isFinite(a) && Number.isFinite(b) && a === b;
+}
+
+/** Whether the response shows the value sent for one field. */
+function showsField(
+  field: ArtistExpenseField,
+  sent: unknown,
+  expense: Record<string, unknown>,
+): boolean {
+  const got = expense[field];
+  switch (field) {
+    case 'date':
+      return typeof sent === 'string' && typeof got === 'string' && got.startsWith(sent);
+    case 'amount':
+    case 'artist_split_percentage':
+      return sameNumber(sent, got);
+    case 'account_id':
+      if (sent === null) return got === null || got === undefined;
+      return (
+        typeof sent === 'string' &&
+        typeof got === 'string' &&
+        sent.toLowerCase() === got.toLowerCase()
+      );
+    case 'release_id': {
+      const release = record(expense.release);
+      if (sent === null) return (got === null || got === undefined) && release === undefined;
+      const s = String(sent);
+      return (
+        (got !== null && got !== undefined && String(got) === s) ||
+        (release !== undefined &&
+          ((release.public_id !== undefined &&
+            release.public_id !== null &&
+            String(release.public_id) === s) ||
+            (release.id !== undefined && release.id !== null && String(release.id) === s)))
+      );
+    }
+    default:
+      return sent === null ? got === null || got === undefined || got === '' : got === sent;
+  }
+}
+
+/**
+ * Edits an uncommitted expense. Done only when the response has the same id
+ * and shows every sent field with its new value.
+ */
+export async function updateArtistExpense(
+  client: ExchangeClient,
+  expenseId: number,
+  body: ExpenseBody,
+  readBack: ExpenseReadBack,
+): Promise<ApiResult<unknown>> {
+  const { result, status } = await client.exchange<unknown>(
+    'PATCH',
+    artistRoyaltyPaths.expense(expenseId),
+    { body },
+  );
+  const readFirst = `Read it with ${readBack.one(expenseId)} before editing it again.`;
+  if ('error' in result) {
+    const error = result.error;
+    if (error.status === 401) return { error: accessHintError(error) };
+    if (outcomeUnknown(error)) {
+      return unknownOutcome(
+        `The edit got no usable answer (${error.code}), so it may have been applied. ${readFirst}`,
+        error.status,
+        error.code,
+      );
+    }
+    return result;
+  }
+  const expense = record(result.data);
+  if (expense === undefined || expenseIdOf(expense) !== expenseId) {
+    return unknownOutcome(
+      `The edit did not return expense ${expenseId}, so its outcome is unknown. ${readFirst}`,
+      status,
+    );
+  }
+  for (const field of ARTIST_EXPENSE_FIELDS) {
+    if (!(field in body) || body[field] === undefined) continue;
+    if (!showsField(field, body[field], expense)) {
+      return unknownOutcome(
+        `The edit's response does not show the new ${field}, so its outcome is unknown. ${readFirst}`,
+        status,
+      );
+    }
+  }
+  return result;
+}
+
+/**
+ * Commits an expense: sends exactly `{"commit": true}`. Done only when the
+ * response has the same id and `committed: true`.
+ */
+export async function commitArtistExpense(
+  client: ExchangeClient,
+  expenseId: number,
+  readBack: ExpenseReadBack,
+): Promise<ApiResult<unknown>> {
+  const { result, status } = await client.exchange<unknown>(
+    'PATCH',
+    artistRoyaltyPaths.expense(expenseId),
+    { body: { commit: true } },
+  );
+  const check = `Read it with ${readBack.one(expenseId)}: committed true means the commit is done.`;
+  if ('error' in result) {
+    const error = result.error;
+    if (error.status === 401) return { error: accessHintError(error) };
+    if (outcomeUnknown(error)) {
+      return unknownOutcome(
+        `The commit got no usable answer (${error.code}), so it may have been applied. ${check}`,
+        error.status,
+        error.code,
+      );
+    }
+    return result;
+  }
+  const expense = record(result.data);
+  if (expense === undefined || expenseIdOf(expense) !== expenseId || expense.committed !== true) {
+    return unknownOutcome(
+      `The commit's response does not show expense ${expenseId} committed, so its outcome is unknown. ${check}`,
+      status,
+    );
+  }
+  return result;
+}
+
+/** Deletes an uncommitted expense. Done only on HTTP 204. */
+export async function deleteArtistExpense(
+  client: ExchangeClient,
+  expenseId: number,
+  readBack: ExpenseReadBack,
+): Promise<ApiResult<unknown>> {
+  const { result, status } = await client.exchange<unknown>(
+    'DELETE',
+    artistRoyaltyPaths.expense(expenseId),
+  );
+  const check = `Read it with ${readBack.one(expenseId)}: NOT_FOUND means it was deleted.`;
+  if ('error' in result) {
+    const error = result.error;
+    if (error.status === 401) return { error: accessHintError(error) };
+    if (outcomeUnknown(error)) {
+      return unknownOutcome(
+        `The delete got no usable answer (${error.code}), so it may have been applied. ${check}`,
+        error.status,
+        error.code,
+      );
+    }
+    return result;
+  }
+  if (status !== 204) {
+    return unknownOutcome(
+      `The delete answered ${status}, not 204, so its outcome is unknown. ${check}`,
+      status,
+    );
+  }
+  return { data: { deleted: true, expense_id: expenseId } };
+}

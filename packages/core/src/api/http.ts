@@ -61,6 +61,14 @@ type RequestOpts = {
   idempotencyKey?: string;
 };
 
+type SendOpts = RequestOpts & { headers?: Record<string, string>; rawBody?: BodyInit };
+
+/**
+ * One request's result with the HTTP status (0 when no response arrived) and
+ * whether a success was marked as a replay (`Idempotency-Replayed: true`).
+ */
+export type Exchange<T = unknown> = { result: ApiResult<T>; status: number; replayed: boolean };
+
 const TOKEN_SUGGESTION =
   'Check LABELGRID_API_TOKEN — create a new token in your dashboard under Profile → API Tokens.';
 
@@ -406,10 +414,31 @@ export class LabelGridClient {
     };
   }
 
-  private async send<T>(
+  private async send<T>(method: string, path: string, opts: SendOpts = {}): Promise<ApiResult<T>> {
+    return (await this.exchange<T>(method, path, opts)).result;
+  }
+
+  /**
+   * Sends one request and returns its result together with the HTTP status (0
+   * when no response arrived) and whether a success carried
+   * `Idempotency-Replayed: true`. For callers that must prove a write from its
+   * response; the verbs below return the result alone.
+   */
+  async exchange<T>(method: string, path: string, opts: SendOpts = {}): Promise<Exchange<T>> {
+    let status = 0;
+    let replayed = false;
+    const result = await this.dispatch<T>(method, path, opts, (res) => {
+      status = res.status;
+      replayed = res.ok && res.headers.get('Idempotency-Replayed')?.trim().toLowerCase() === 'true';
+    });
+    return { result, status, replayed };
+  }
+
+  private async dispatch<T>(
     method: string,
     path: string,
-    opts: RequestOpts & { headers?: Record<string, string>; rawBody?: BodyInit } = {},
+    opts: SendOpts,
+    onResponse: (res: Response) => void,
   ): Promise<ApiResult<T>> {
     const url = `${this.baseUrl}${path}${buildQuery(opts.query)}`;
     const headers: Record<string, string> = { ...this.authHeaders(), ...opts.headers };
@@ -454,6 +483,7 @@ export class LabelGridClient {
         },
       };
     }
+    onResponse(res);
 
     // Cheap pre-check: bound the response before reading when the length is known.
     const declaredLength = Number.parseInt(res.headers.get('Content-Length') ?? '', 10);
