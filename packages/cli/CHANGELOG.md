@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 
 - `labelgrid artist-royalties`: artist accounts and balances, statements
@@ -18,14 +20,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirm. A write is reported as done only when its response shows it;
   otherwise the command fails with `UNKNOWN_OUTCOME` and says what to read
   first. A refused token on these commands prints `UNAUTHORIZED` with advice.
+  Without `--yes`, `commit-expense` reads the expense again after the
+  confirmation and stops with `PREVIEW_STALE` if its terms or recipient
+  changed; this narrows the window before the commit but does not close it,
+  and a commit whose result differs from the preview exits 1 with
+  `COMMITTED_WITH_CHANGES`. `create-expense` sends nothing until its
+  idempotency key is written to stderr (`KEY_NOT_SHOWN` otherwise).
+  `update-expense` takes `--clear-split` and `--clear-description`. Text from
+  the API is printed with control characters escaped. `download-statement`
+  writes nothing unless the download ends as a complete PDF.
 
 ### Changed
 
+- Depends on `@labelgrid/core` 0.5.0 (was 0.4.1).
 - With `--json`, a refused `release distribute` prints `sendback_at` and
   `requirements` when the API sends them.
 - `labelgrid review documents` points to `labelgrid review issues --json` for
   the tracks a request is about, and says to confirm the tracks when it lists
   none.
+
+### Fixed
+
+- A usage error never prints a value given with `--token`.
+- A download with `--force` reports its size without reading the destination
+  back. On a filesystem without hardlinks, a download never removes a file
+  that was already there and never writes through a path swapped in during
+  the copy.
 
 ## [0.5.0] - 2026-12-01
 

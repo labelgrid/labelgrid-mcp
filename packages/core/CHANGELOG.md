@@ -10,6 +10,8 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
 ### Added
 
 - `LabelGridClient.exchange()`: sends one request and returns its result with
@@ -23,6 +25,15 @@ server and CLI — there are no API-stability promises before 1.0.
   `createArtistExpense`, `updateArtistExpense`, `commitArtistExpense` and
   `deleteArtistExpense`, each done only when its response shows the write, and
   otherwise `UNKNOWN_OUTCOME` saying what to read before acting again.
+  A create is done only on a 201 whose uncommitted record shows every field
+  sent; an edit only when the record shows every field sent, a cleared
+  account or release included. The writes send only the editable fields,
+  refuse an empty edit or an expense id that is not a positive integer without
+  a request, and report a request that throws as `UNKNOWN_OUTCOME`. A lost
+  create says to send it again within 24 hours with the same idempotency key,
+  fields and token, and after that to look for it among committed and
+  uncommitted expenses. `hasAtMostTwoDecimals` checks an artist split.
+- `exchange()` sends an `idempotencyKey` given without `idempotency: true`.
 
 ### Changed
 
