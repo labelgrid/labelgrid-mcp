@@ -230,6 +230,25 @@ describe('createArtistExpense', () => {
     expect(String(data.note)).toContain('before acting on it');
   });
 
+  it('a replay is checked like a first response', async () => {
+    const accountShown = `"account":{"account_number":"${ACCOUNT}","artist":{"id":5,"name":"Ada"}}`;
+    const replayed = { 'Idempotency-Replayed': 'true' };
+    const withAccount = clientWith(() =>
+      raw(201, onRelease({ '"account":null': accountShown }), replayed),
+    );
+    const error = errorOf(await createArtistExpense(withAccount.client, relBody, KEY, READ_BACK));
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.message).toContain('an account that was not sent');
+    expect(error.details).toEqual({ expense_id: EXPENSE_ID });
+
+    const otherAmount = clientWith(() =>
+      raw(201, expenseText('').replace('"amount":100', '"amount":500'), replayed),
+    );
+    const changed = errorOf(await createArtistExpense(otherAmount.client, body, KEY, READ_BACK));
+    expect(changed.code).toBe('UNKNOWN_OUTCOME');
+    expect(changed.message).toContain('amount');
+  });
+
   it('a create answered other than 201 is UNKNOWN_OUTCOME that says to send it again with the same key', async () => {
     const { client } = clientWith(() => raw(202, '{"id":7,"queued":true}'));
     const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
@@ -282,6 +301,34 @@ describe('createArtistExpense', () => {
     );
     expect(error.code).toBe('UNKNOWN_OUTCOME');
     expect(error.message).toContain('release_id');
+
+    const nestedNotNumeric = clientWith(() =>
+      raw(
+        201,
+        onRelease({
+          '"release_id":"a8Xk29QpLm"': '"release_id":"zzz"',
+          '"public_id":"a8Xk29QpLm"': '"public_id":"zzz"',
+          '"id":42': '"id":"a8Xk29QpLm"',
+        }),
+      ),
+    );
+    const byNested = errorOf(
+      await createArtistExpense(nestedNotNumeric.client, relBody, KEY, READ_BACK),
+    );
+    expect(byNested.code).toBe('UNKNOWN_OUTCOME');
+    expect(byNested.message).toContain('release_id');
+
+    const listSent = clientWith(() => raw(201, onRelease({})));
+    const byList = errorOf(
+      await createArtistExpense(
+        listSent.client,
+        { ...relBody, release_id: [REL] } as unknown as typeof relBody,
+        KEY,
+        READ_BACK,
+      ),
+    );
+    expect(byList.code).toBe('UNKNOWN_OUTCOME');
+    expect(byList.message).toContain('release_id');
 
     const good = clientWith(() => raw(201, onRelease({})));
     expect(dataOf(await createArtistExpense(good.client, relBody, KEY, READ_BACK)).id).toBe(

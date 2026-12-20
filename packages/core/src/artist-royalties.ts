@@ -194,7 +194,7 @@ function unknownOutcome(message: string, status: number, cause?: string): ApiRes
 /**
  * Creates an expense under the caller's idempotency key. Done only on a 201
  * whose uncommitted record shows every sent field and no account that was not
- * sent; a replay of an earlier request is marked as one.
+ * sent; a replay of an earlier request is checked the same way and marked as one.
  */
 export async function createArtistExpense(
   client: ExchangeClient,
@@ -246,16 +246,7 @@ export async function createArtistExpense(
   if (id === undefined) {
     return unknownOutcome(`The create returned no expense record, ${lost}`, status);
   }
-  if (replayed) {
-    return {
-      data: {
-        replayed: true,
-        note: `This is the first response to this idempotency key, returned again; the expense may have changed since. Read it with ${readBack.one(id)} before acting on it.`,
-        expense: result.data,
-      },
-    };
-  }
-  if (status !== 201) {
+  if (!replayed && status !== 201) {
     return unknownOutcome(`The create answered ${status}, not 201, ${lost}`, status);
   }
   const expense = record(result.data) ?? {};
@@ -286,6 +277,15 @@ export async function createArtistExpense(
         message: `The create returned expense ${id}, but its record shows an account that was not sent. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
         status,
         details: { expense_id: id },
+      },
+    };
+  }
+  if (replayed) {
+    return {
+      data: {
+        replayed: true,
+        note: `This is the first response to this idempotency key, returned again; the expense may have changed since. Read it with ${readBack.one(id)} before acting on it.`,
+        expense: result.data,
       },
     };
   }
@@ -334,6 +334,7 @@ function showsField(
       if (sent === null) {
         return got === null && (expense.release === null || expense.release === undefined);
       }
+      if (typeof sent !== 'string' && typeof sent !== 'number') return false;
       // The record names its release by public id, a string; a nested public
       // id, when present, is that same string.
       if (typeof got !== 'string') return false;
@@ -343,7 +344,9 @@ function showsField(
       const nestedId = release?.id;
       return (
         got === s ||
-        ((typeof nestedId === 'number' || typeof nestedId === 'string') && String(nestedId) === s)
+        (/^[0-9]+$/.test(s) &&
+          (typeof nestedId === 'number' || typeof nestedId === 'string') &&
+          String(nestedId) === s)
       );
     }
     case 'description':
