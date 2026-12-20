@@ -204,22 +204,55 @@ describe('writeAndWait', () => {
     const firstOutcome = await raced(first);
     expect(firstOutcome).toBeInstanceOf(Error);
     await turns(2);
-    expect(sink.listenerCount('error')).toBe(0);
+    // The timed-out write is still outstanding: its listener stays.
+    expect(sink.listenerCount('error')).toBe(1);
 
     mode = 'throw';
     await expect(writeAndWait(sink, 'x\n', 1000)).rejects.toThrow('EIO');
     await turns(2);
-    expect(sink.listenerCount('error')).toBe(0);
+    expect(sink.listenerCount('error')).toBe(1);
 
     mode = 'fail';
     await expect(writeAndWait(sink, 'x\n', 1000)).rejects.toThrow('EPIPE');
     await turns(2);
-    expect(sink.listenerCount('error')).toBe(0);
+    expect(sink.listenerCount('error')).toBe(1);
 
     expect(() => kept?.()).not.toThrow();
     expect(() => kept?.(new Error('late'))).not.toThrow();
     await turns(2);
+    expect(sink.listenerCount('error')).toBe(0);
     await expect(first).rejects.toBe(firstOutcome);
+  });
+
+  it('keeps the error listener until a timed-out write calls back', async () => {
+    let held: Done | undefined;
+    const sink = emitterSink((_chunk, done) => {
+      held = done;
+      return true;
+    });
+    const outcome = await raced(writeAndWait(sink, 'x\n', 20));
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/did not report/);
+    await turns(2);
+    expect(sink.listenerCount('error')).toBe(1);
+
+    held?.(new Error('EPIPE'));
+    const atEmit = sink.listenerCount('error');
+    let heard = false;
+    expect(() => {
+      heard = sink.emit('error', new Error('EPIPE'));
+    }).not.toThrow();
+    expect(atEmit).toBe(1);
+    expect(heard).toBe(true);
+    await turns(1);
+    expect(sink.listenerCount('error')).toBe(0);
+
+    expect(await raced(writeAndWait(sink, 'x\n', 20))).toBeInstanceOf(Error);
+    expect(sink.listenerCount('error')).toBe(1);
+    held?.();
+    expect(sink.listenerCount('error')).toBe(1);
+    await turns(1);
+    expect(sink.listenerCount('error')).toBe(0);
   });
 
   it('a confirmation is accepted however long the write took', async () => {

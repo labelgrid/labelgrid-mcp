@@ -42,6 +42,11 @@ function errorEvents(sink: Sink): ErrorEvents | undefined {
  * confirmation within `timeoutMs`. The bound limits how long the wait lasts
  * after `write` returns; it cannot interrupt a `write` that blocks, and a
  * confirmation that arrives before the wait has ended is accepted.
+ *
+ * When the wait ends while the write has not called back (a timeout), the
+ * `error` listener stays attached until that callback fires and is removed one
+ * turn after it, so a late failure's `error` event is swallowed, not thrown. A
+ * `write` that throws leaves no write outstanding; its listener goes at once.
  */
 export function writeAndWait(
   sink: Sink,
@@ -51,6 +56,7 @@ export function writeAndWait(
   return new Promise((resolve, reject) => {
     const events = errorEvents(sink);
     let settled = false;
+    let outstanding = false;
     const onError: ErrorListener = (err) => settle(false, err, false);
     const stopListening = (): void => {
       events?.off('error', onError);
@@ -61,10 +67,17 @@ export function writeAndWait(
       clearTimeout(timer);
       // A stream calls back with its error first and emits `error` after; the
       // listener stays one turn longer so that event is heard, not thrown.
+      // While the write is outstanding, its callback removes the listener.
       if (keepListener) setImmediate(stopListening);
-      else stopListening();
+      else if (!outstanding) stopListening();
       if (ok) resolve();
       else reject(err);
+    }
+    function onWritten(err?: Error | null): void {
+      outstanding = false;
+      if (settled) setImmediate(stopListening);
+      else if (err) settle(false, err, true);
+      else settle(true, undefined, false);
     }
     events?.once('error', onError);
     const timer = setTimeout(
@@ -77,8 +90,10 @@ export function writeAndWait(
       timeoutMs,
     );
     try {
-      sink.write(text, (err) => (err ? settle(false, err, true) : settle(true, undefined, false)));
+      outstanding = true;
+      sink.write(text, onWritten);
     } catch (err) {
+      outstanding = false;
       settle(false, err, false);
     }
   });
