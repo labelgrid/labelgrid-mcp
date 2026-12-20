@@ -43,7 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A usage error never prints a value given with `--token`.
+- A usage error and an `UNEXPECTED_ERROR` line never print a value given with
+  `--token`, as typed or trimmed, or the token the command read.
 - A download with `--force` reports its size without reading the destination
   back. On a filesystem without hardlinks, a download never removes a file
   that was already there and never writes through a path swapped in during

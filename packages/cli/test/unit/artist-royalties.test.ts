@@ -382,6 +382,19 @@ describe('artist-royalties reads', () => {
     expect(inline.stderr).not.toContain(secret);
   });
 
+  it('a padded --token value is masked in a usage error', async () => {
+    const secret = 'tok-secret-value-123456';
+    for (const argv of [
+      ar('account', secret, '--token', ` ${secret} `),
+      ar('account', secret, `--token= ${secret} `),
+    ]) {
+      const r = await run(argv);
+      expect(r.code).toBe(2);
+      expect(r.stderr).not.toContain(secret);
+      expect(r.stderr).toContain('[redacted]');
+    }
+  });
+
   it('--json prints a 15-digit balance digit for digit', async () => {
     for (const balance of ['1234567.12345678', '-9999999.99999999']) {
       const r = await runReal(['--json', ...ar('account', ACCOUNT)], {

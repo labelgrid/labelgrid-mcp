@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { knownTokens } from '../../src/program.js';
 import { VERSION } from '../../src/version.js';
-import { TEST_TOKEN, makeStubClient, run } from '../helpers.js';
+import { TEST_TOKEN, makeStubClient, memoryStore, run } from '../helpers.js';
+
+const secret = 'tok-secret-value-123456';
 
 describe('exit codes', () => {
   it('success is 0', async () => {
@@ -155,6 +158,73 @@ describe('unexpected-error output is scrubbed', () => {
     expect(r.stderr).not.toContain('add-generic-password');
     expect(r.stderr).not.toContain('extra stderr line');
     expect(r.stderr).not.toContain(TEST_TOKEN);
+  });
+
+  it('redacts a --token value from an unexpected error message', async () => {
+    for (const given of [secret, ` ${secret} `]) {
+      const r = await run(['auth', 'whoami', '--token', given], {
+        env: {},
+        createClient: () => {
+          throw new Error(`connection to ${secret} refused`);
+        },
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('UNEXPECTED_ERROR:');
+      expect(r.stderr).toContain('[redacted]');
+      expect(r.stderr).not.toContain(secret);
+    }
+  });
+
+  it('reports an error instead of rejecting when the token store cannot be read', async () => {
+    const store = {
+      ...memoryStore(),
+      load(): string | null {
+        throw new Error(`store unreadable near ${secret}`);
+      },
+    };
+    const a = await run(['auth', 'whoami', '--token', secret], { env: {}, store });
+    expect(a.code).toBe(1);
+    expect(a.stderr).toContain('UNEXPECTED_ERROR:');
+    expect(a.stderr).not.toContain(secret);
+
+    const b = await run(['frobnicate'], { env: {}, store });
+    expect(b.code).toBe(2);
+    expect(b.stderr).toContain('frobnicate');
+  });
+
+  it('masks the stored token the command used when the store changes afterwards', async () => {
+    let loads = 0;
+    const store = {
+      ...memoryStore(),
+      load(): string | null {
+        loads += 1;
+        return loads === 1 ? secret : null;
+      },
+    };
+    const r = await run(['auth', 'whoami'], {
+      env: {},
+      store,
+      createClient: () => {
+        throw new Error(`connection to ${secret} refused`);
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNEXPECTED_ERROR:');
+    expect(r.stderr).toContain('[redacted]');
+    expect(r.stderr).not.toContain(secret);
+  });
+
+  it('knownTokens lists every spelling and reads nothing', () => {
+    const tokens = knownTokens(
+      ['--token', ' a-b ', '--token=c-d', '--token', ''],
+      { LABELGRID_API_TOKEN: ' e-f ' },
+      ['g-h'],
+    );
+    for (const value of [' a-b ', 'a-b', 'c-d', ' e-f ', 'e-f', 'g-h']) {
+      expect(tokens).toContain(value);
+    }
+    expect(tokens).not.toContain('');
+    expect(new Set(tokens).size).toBe(tokens.length);
   });
 
   it('leaves a structured API error unchanged (no [redacted] mask)', async () => {

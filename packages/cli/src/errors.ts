@@ -39,11 +39,14 @@ export function redactToken(text: string, token?: string): string {
  *   1. keeps only the first line (drops any trailing stderr / argv dump),
  *   2. reduces a child-process `Command failed: <exe> <argv…>` prefix to just
  *      `Command failed: <exe>` — the argv can carry a secret,
- *   3. redacts the resolved token value wherever it still appears.
+ *   3. redacts each known token value wherever it still appears, longest first.
  * Exit-code handling is unchanged; only the printed text is sanitized.
  */
-export function scrubErrorMessage(raw: string, token?: string): string {
+export function scrubErrorMessage(raw: string, tokens?: string | readonly string[]): string {
   const firstLine = raw.split('\n', 1)[0];
   const withoutArgv = firstLine.replace(/^(Command failed:\s*\S+).*$/, '$1');
-  return redactToken(withoutArgv, token);
+  const list = tokens === undefined ? [] : typeof tokens === 'string' ? [tokens] : [...tokens];
+  return list
+    .sort((a, b) => b.length - a.length)
+    .reduce((text, token) => redactToken(text, token), withoutArgv);
 }
