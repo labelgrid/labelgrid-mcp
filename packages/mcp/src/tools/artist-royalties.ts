@@ -22,6 +22,7 @@ import {
   commitArtistExpense,
   createArtistExpense,
   deleteArtistExpense,
+  hasAtMostTwoDecimals,
   isArtistAccountId,
   isExpenseId,
   statementPeriodType,
@@ -39,7 +40,7 @@ const expenseId = z.number().int().positive();
 
 const READ_BACK: ExpenseReadBack = {
   one: (id) => `query_artist_royalties (view expense, expense_id ${id})`,
-  list: 'query_artist_royalties (view expenses, committed_status uncommitted)',
+  list: 'query_artist_royalties (view expenses, every page, without committed_status)',
 };
 
 function refuse(message: string): ApiResult<never> {
@@ -86,7 +87,13 @@ const PDF_SUGGESTION =
 function statementResult(result: ApiResult<unknown>): ApiResult<unknown> {
   if ('error' in result) {
     if (result.error.code === 'RESPONSE_TOO_LARGE') {
-      return { error: { ...result.error, suggestion: PDF_SUGGESTION } };
+      return {
+        error: {
+          ...result.error,
+          message: 'The statement is over the response size limit.',
+          suggestion: PDF_SUGGESTION,
+        },
+      };
     }
     return withAccessHint(result);
   }
@@ -117,7 +124,8 @@ const queryArtistRoyalties: ToolDef = {
     "`transactions`: one account's transactions (`account_id`, `start_date`/`end_date`). " +
     '`expenses`: expenses (`account_id`, `search`, `start_date`/`end_date`, `committed_status`); `account_id` also lists expenses on releases that artist appears on. ' +
     '`expense`: one expense (`expense_id`). ' +
-    'A statement as a PDF, or one too long to return: download_statement.',
+    'A statement as a PDF, or one too long to return: download_statement. ' +
+    'The four lists also take `page` and `per_page` (default 50, max 1000).',
   inputShape: {
     view: z.enum(VIEWS),
     account_id: accountId.optional(),
@@ -252,7 +260,7 @@ const manageArtistExpense: ToolDef = {
   description:
     'Create, edit or delete an artist expense that is not committed. ' +
     '`create`: `idempotency_key` (your own; reuse it only to retry this same create), `date`, `category`, `amount`, and `account_id` or `release_id`. ' +
-    '`update`: `expense_id` and only the fields to change; to move an expense from an account to a release, send `release_id` with `account_id: null`. ' +
+    '`update`: `expense_id` and only the fields to change; to move an expense from an account to a release, send `release_id` with `account_id: null`; `null` clears `artist_split_percentage` or `description`. ' +
     '`delete`: `expense_id` only. ' +
     '`amount`: not zero, at most 2 decimals, negative only for Adjustment. ' +
     'On UNKNOWN_OUTCOME, do what it says before any retry. ' +
@@ -265,8 +273,8 @@ const manageArtistExpense: ToolDef = {
     amount: z.number().min(-99999999.99).max(99999999.99).optional(),
     account_id: accountId.nullable().optional(),
     release_id: z.string().regex(RELEASE_REF_PATTERN).nullable().optional(),
-    artist_split_percentage: z.number().min(0).max(100).optional(),
-    description: z.string().optional(),
+    artist_split_percentage: z.number().min(0).max(100).nullable().optional(),
+    description: z.string().nullable().optional(),
     idempotency_key: z.string().regex(IDEMPOTENCY_KEY_PATTERN).optional(),
   },
   annotations: { destructiveHint: true },
@@ -293,6 +301,12 @@ const manageArtistExpense: ToolDef = {
       !isArtistAccountId(args.account_id)
     ) {
       return refuse(ACCOUNT_ID_MESSAGE);
+    }
+    if (
+      typeof args.artist_split_percentage === 'number' &&
+      !hasAtMostTwoDecimals(args.artist_split_percentage)
+    ) {
+      return refuse('artist_split_percentage takes at most 2 decimals.');
     }
     if (action === 'create') {
       if (args.idempotency_key === undefined) {

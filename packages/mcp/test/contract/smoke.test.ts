@@ -52,14 +52,19 @@ function data(r: ApiResult<unknown>): Record<string, unknown> {
   return (r.data ?? {}) as Record<string, unknown>;
 }
 
-/** A collection response may be a bare array or a `{ data: [...] }` envelope. */
+/**
+ * A collection response may be a bare array or a `{ data: [...] }` envelope.
+ * Anything else throws, so an assertion over the rows cannot pass on no rows.
+ */
 function collection(r: ApiResult<unknown>): unknown[] {
   const d = 'error' in r ? undefined : r.data;
   if (Array.isArray(d)) return d;
   if (d && typeof d === 'object' && Array.isArray((d as { data?: unknown }).data)) {
     return (d as { data: unknown[] }).data;
   }
-  return [];
+  throw new Error(
+    `not a collection: ${String(JSON.stringify('error' in r ? r : d)).slice(0, 200)}`,
+  );
 }
 
 describe.skipIf(!TOKEN || !BASE_URL)('sandbox smoke', () => {

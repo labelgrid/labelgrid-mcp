@@ -364,6 +364,7 @@ describe('query_artist_royalties', () => {
       expect(error.suggestion).toContain('artist_statement_pdf');
       expect(error.suggestion).not.toContain('transactions');
       expect(error.suggestion).not.toContain('pagination');
+      expect(error.message).not.toContain('pagination');
     }
     const { ctx } = harness(declared);
     const accounts = errorOf(await query.handler({ view: 'accounts' }, ctx));
@@ -395,6 +396,11 @@ describe('query_artist_royalties', () => {
     const source = JSON.stringify(artistRoyaltyTools.map((t) => [t.description, t.inputShape]));
     expect(source).not.toContain('response_format');
     expect(Object.keys(query.inputShape)).not.toContain('response_format');
+  });
+
+  it('the description names the paging fields of the lists', () => {
+    expect(query.description).toContain('`page`');
+    expect(query.description).toContain('`per_page`');
   });
 
   it('the expenses view says what an account filter lists; the commit tool says who receives an expense', () => {
@@ -497,7 +503,10 @@ describe('manage_artist_expense', () => {
     const lost = harness(() => {
       throw new TypeError('socket hang up');
     });
-    expect(errorOf(await manage.handler(create, lost.ctx)).code).toBe('UNKNOWN_OUTCOME');
+    const lostError = errorOf(await manage.handler(create, lost.ctx));
+    expect(lostError.code).toBe('UNKNOWN_OUTCOME');
+    expect(lostError.message).toContain('every page');
+    expect(lostError.message).not.toContain('committed_status uncommitted');
     const receipt = harness(() => raw(201, null, { 'Idempotency-Response-Unavailable': 'true' }));
     expect(dataOf(await manage.handler(create, receipt.ctx)).record_unavailable).toBe(true);
   });
@@ -531,6 +540,59 @@ describe('manage_artist_expense', () => {
     const body = String(calls[0].init.body);
     expect(body).toContain('"account_id":null');
     expect(body).toContain('"release_id":"R1"');
+  });
+
+  it('update refuses a split with more than 2 decimals before any request', async () => {
+    await refused(
+      manage,
+      { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: 33.333 },
+      'at most 2 decimals',
+    );
+    const { calls, ctx } = harness(() =>
+      raw(200, expenseText({ artist_split_percentage: '33.33' })),
+    );
+    dataOf(
+      await manage.handler(
+        { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: 33.33 },
+        ctx,
+      ),
+    );
+    expect(calls).toHaveLength(1);
+  });
+
+  it('update with a null split or description clears it', async () => {
+    expect(
+      parses(manage, { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: null }),
+    ).toBe(true);
+    expect(parses(manage, { action: 'update', expense_id: EXPENSE_ID, description: null })).toBe(
+      true,
+    );
+    const cleared = harness(() => raw(200, expenseText({ artist_split_percentage: 'null' })));
+    dataOf(
+      await manage.handler(
+        { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: null },
+        cleared.ctx,
+      ),
+    );
+    expect(String(cleared.calls[0].init.body)).toBe('{"artist_split_percentage":null}');
+    const kept = harness(() => raw(200, expenseText({ artist_split_percentage: '50' })));
+    const error = errorOf(
+      await manage.handler(
+        { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: null },
+        kept.ctx,
+      ),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.message).toContain('artist_split_percentage');
+    const description = harness(() => raw(200, expenseText({ description: 'null' })));
+    dataOf(
+      await manage.handler(
+        { action: 'update', expense_id: EXPENSE_ID, description: null },
+        description.ctx,
+      ),
+    );
+    expect(String(description.calls[0].init.body)).toBe('{"description":null}');
+    expect(manage.description).toContain('`null` clears');
   });
 
   it('update with no field to change is refused and points to commit_artist_expense', async () => {

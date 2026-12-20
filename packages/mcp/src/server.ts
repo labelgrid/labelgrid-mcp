@@ -47,6 +47,19 @@ function buildInstructions(config: Config): string {
   return parts.join('\n\n');
 }
 
+/** Replaces every occurrence of the configured API token in a result's text items. */
+function maskToken(result: CallToolResult, token: string | null): CallToolResult {
+  if (!token) return result;
+  return {
+    ...result,
+    content: result.content.map((item) =>
+      item.type === 'text' && item.text.includes(token)
+        ? { ...item, text: item.text.split(token).join('[redacted]') }
+        : item,
+    ),
+  };
+}
+
 export function buildServer(config: Config, client: LabelGridClient, tools: ToolDef[]): McpServer {
   const server = new McpServer(
     { name: 'labelgrid-mcp', version: VERSION },
@@ -112,13 +125,16 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         } catch (err) {
           const message = err instanceof Error ? err.message : 'An unexpected error occurred.';
           log('error', `tool ${tool.name} threw`, { message });
-          return toToolResult({
-            error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
-          }) as CallToolResult;
+          return maskToken(
+            toToolResult({
+              error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
+            }) as CallToolResult,
+            config.token,
+          );
         }
         const logged = tool.logArgs ? tool.logArgs(args ?? {}) : (args ?? {});
         log('info', `tool ${tool.name}`, { args: logged, duration_ms: Date.now() - startedAt });
-        return toToolResult(result) as CallToolResult;
+        return maskToken(toToolResult(result) as CallToolResult, config.token);
       },
     );
   }

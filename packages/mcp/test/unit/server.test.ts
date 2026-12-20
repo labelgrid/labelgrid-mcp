@@ -279,6 +279,39 @@ describe('buildServer tool invocation', () => {
     },
   );
 
+  it('masks the configured API token in every result text, returned or thrown', async () => {
+    const secret = 'tok_secret_value_9f3a';
+    const base = accountTools[0];
+    const echo: ToolDef = {
+      ...base,
+      name: 'echo_token',
+      inputShape: {},
+      handler: async () => ({
+        error: { code: 'VALIDATION_FAILED', message: `bad value ${secret} here`, status: 422 },
+      }),
+    };
+    const thrower: ToolDef = {
+      ...base,
+      name: 'throw_token',
+      inputShape: {},
+      handler: async () => {
+        throw new Error(`boom ${secret}`);
+      },
+    };
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(
+      config({ token: secret }),
+      fetchFn as unknown as typeof fetch,
+      [echo, thrower],
+    );
+    for (const name of ['echo_token', 'throw_token']) {
+      const result = await client.callTool({ name, arguments: {} });
+      const text = (result.content as Array<{ text: string }>).map((c) => c.text).join('\n');
+      expect(text, name).not.toContain(secret);
+      expect(text, name).toContain('[redacted]');
+    }
+  });
+
   it('errors when calling a gated-off tool and never invokes its handler', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connect(config({ writes: false }), fetchFn as unknown as typeof fetch);
@@ -644,7 +677,15 @@ describe('artist royalty tools on the configured surface', () => {
     const description = 'Distinctive studio rental note';
     const amount = 4321.98;
     const account = '9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f';
-    const created = { id: 11, amount, category: 'Expense', account_id: account, description };
+    const created = {
+      id: 11,
+      date: '2026-02-03 00:00:00',
+      amount,
+      category: 'Expense',
+      account_id: account,
+      description,
+      committed: false,
+    };
     const fetchFn = vi.fn(async () => jsonResponse(201, created));
     const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const client = await connectWithTools(env(), fetchFn as unknown as typeof fetch, allTools());

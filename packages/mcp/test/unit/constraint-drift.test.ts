@@ -1339,6 +1339,8 @@ describe('check-api-coverage exit status (built catalog)', () => {
         CONSTRAINT_BINDINGS: [binding],
         CONSTRAINT_UNPINNED: {},
         TOOL_LOCAL_FIELDS: toolLocal,
+        SERVED_BY: {},
+        FIXED_PAYLOADS: [],
       };
       source = Object.entries(manifest)
         .map(([k, v]) => `export const ${k} = ${JSON.stringify(v)};`)
@@ -1581,7 +1583,62 @@ describe('check-api-coverage exit status (built catalog)', () => {
         ),
         TOOL_LOCAL_FIELDS: toolLocal,
         SERVED_BY: (real.SERVED_BY ?? {}) as Manifest['SERVED_BY'],
+        FIXED_PAYLOADS: real.FIXED_PAYLOADS,
       };
+    });
+
+    const FIXED_ENTRY = {
+      op: 'PATCH /artist-royalties/expenses/{expense}',
+      tool: 'commit_artist_expense',
+      input: 'body(application/json):commit',
+      type: 'boolean',
+    };
+    const updateBody = (doc: Doc) =>
+      doc.components.schemas.UpdateArtistExpenseRequest as {
+        properties: Record<string, Record<string, unknown>>;
+      };
+
+    it('a parameter required on the served route but optional on the flat one fails and changes the digest', () => {
+      const before = drift.compareServedBy(arDoc(), real.SERVED_BY, real);
+      expect(before.failures).toEqual([]);
+      const doc = arDoc();
+      (
+        param(doc, '/artist-royalties/accounts/{account}/transactions', 'filter[start_date]') as {
+          required?: boolean;
+        }
+      ).required = true;
+      const after = drift.compareServedBy(doc, real.SERVED_BY, real);
+      expect(after.failures).toContainEqual(
+        `served-by ${FLAT}: query:filter[start_date] is optional here and required on GET /artist-royalties/accounts/{account}/transactions`,
+      );
+      expect(after.digests[FLAT]).not.toBe(before.digests[FLAT]);
+    });
+
+    it('a missing SERVED_BY export is a failure', () => {
+      expect(drift.compareServedBy(arDoc(), undefined, real).failures).toHaveLength(1);
+      expect(drift.compareServedBy(arDoc(), [], real).failures).toHaveLength(1);
+    });
+
+    it('the commit payload is drift-checked', () => {
+      expect(real.FIXED_PAYLOADS).toEqual([FIXED_ENTRY]);
+      expect(drift.compareFixedPayloads(arDoc(), [FIXED_ENTRY]).failures).toEqual([]);
+
+      const removed = arDoc();
+      const { commit: _commit, ...rest } = updateBody(removed).properties;
+      updateBody(removed).properties = rest;
+      const r1 = drift.compareFixedPayloads(removed, [FIXED_ENTRY]).failures;
+      expect(r1).toHaveLength(1);
+      expect(r1[0]).toContain('commit');
+
+      const retyped = arDoc();
+      updateBody(retyped).properties.commit = { type: 'string' };
+      const r2 = drift.compareFixedPayloads(retyped, [FIXED_ENTRY]).failures;
+      expect(r2).toHaveLength(1);
+      expect(r2[0]).toContain('string');
+
+      const r3 = check(removed);
+      expect(r3.status).toBe(1);
+      expect(r3.stderr).toContain('body(application/json):commit');
     });
 
     const check = (doc: Doc, m: Manifest = manifest) => cli(doc, fixtureTree(source(m)));

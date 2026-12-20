@@ -494,6 +494,67 @@ export function operationInputs(spec, found) {
   return out;
 }
 
+/**
+ * How each parameter of an operation is sent: Map<`<in>:<name>`, { required,
+ * style, explode }>, merged as {@link operationInputs} merges them.
+ */
+export function parameterMeta(spec, found) {
+  const out = new Map();
+  for (const p of [...(found.item.parameters ?? []), ...(found.operation.parameters ?? [])]) {
+    const param = follow(spec, p);
+    if (!param?.name || !param.in) throw new Error('a parameter has no name or in');
+    out.set(`${param.in}:${param.name}`, {
+      required: param.required === true,
+      style: param.style ?? null,
+      explode: param.explode ?? null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Fixed payloads: a value a tool always sends as is, recorded in the manifest
+ * (`FIXED_PAYLOADS`) with the operation, the input and the type the API must
+ * accept for it.
+ *
+ * @returns {{ failures: string[] }}
+ */
+export function compareFixedPayloads(spec, list) {
+  const failures = [];
+  if (!Array.isArray(list)) {
+    return { failures: ['fixed payloads: FIXED_PAYLOADS is not an array export'] };
+  }
+  for (const entry of list) {
+    const label = `fixed payload ${entry?.op ?? '(no op)'} ${entry?.input ?? '(no input)'} (${entry?.tool ?? 'no tool'})`;
+    const found = typeof entry?.op === 'string' ? findOperation(spec, entry.op) : undefined;
+    if (!found) {
+      failures.push(`${label}: the operation is not in the API document`);
+      continue;
+    }
+    let inputs;
+    try {
+      inputs = operationInputs(spec, found);
+    } catch (err) {
+      failures.push(
+        `${label}: could not be read: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      continue;
+    }
+    const schema = inputs.get(entry.input);
+    if (schema === undefined) {
+      failures.push(`${label}: the operation no longer takes this input`);
+      continue;
+    }
+    const types = Array.isArray(schema?.type) ? schema.type : [schema?.type];
+    if (!types.includes(entry.type)) {
+      failures.push(
+        `${label}: the API types it ${JSON.stringify(schema?.type ?? null)}, not ${entry.type}`,
+      );
+    }
+  }
+  return { failures };
+}
+
 // ── tool side ───────────────────────────────────────────────────────────────
 
 /** Resolve a tool field path (`metrics`, `filters.status`, `files[].type`) in its input schema. */
@@ -1045,7 +1106,10 @@ function okJsonSchema(spec, found) {
 export function compareServedBy(spec, servedBy, coverage) {
   const failures = [];
   const digests = {};
-  for (const [key, entry] of Object.entries(servedBy ?? {})) {
+  if (servedBy === null || typeof servedBy !== 'object' || Array.isArray(servedBy)) {
+    return { failures: ['served-by: SERVED_BY is not an object export'], digests };
+  }
+  for (const [key, entry] of Object.entries(servedBy)) {
     const fail = (msg) => failures.push(`served-by ${key}: ${msg}`);
     if (!(key in (coverage.EXCLUDED ?? {}))) fail('is not in EXCLUDED');
     const op = entry?.op;
@@ -1084,14 +1148,36 @@ export function compareServedBy(spec, servedBy, coverage) {
           );
         }
       }
+      const mineMeta = parameterMeta(spec, from);
+      const theirsMeta = parameterMeta(spec, to);
+      for (const [input, a] of mineMeta) {
+        // A selector maps to another parameter (a path one is always required).
+        if (input in selectors) continue;
+        const b = theirsMeta.get(input);
+        if (b === undefined) continue;
+        if (a.required !== b.required) {
+          fail(
+            a.required
+              ? `${input} is required here and optional on ${op}`
+              : `${input} is optional here and required on ${op}`,
+          );
+        }
+        if (a.style !== b.style || a.explode !== b.explode) {
+          fail(
+            `${input} is sent differently: style ${a.style}, explode ${a.explode} here, style ${b.style}, explode ${b.explode} on ${op}`,
+          );
+        }
+      }
       const mineOk = okJsonSchema(spec, from);
       const theirsOk = okJsonSchema(spec, to);
       if (mineOk === undefined || theirsOk === undefined || !same(mineOk, theirsOk)) {
         fail('the 200 application/json response schemas differ');
       }
-      const list = (inputs) =>
-        [...inputs.keys()].sort().map((name) => [name, bare(inputs.get(name))]);
-      const now = digestOf({ [key]: list(mine), [op]: list(theirs) });
+      const list = (inputs, meta) =>
+        [...inputs.keys()]
+          .sort()
+          .map((name) => [name, bare(inputs.get(name)), meta.get(name) ?? null]);
+      const now = digestOf({ [key]: list(mine, mineMeta), [op]: list(theirs, theirsMeta) });
       digests[key] = now;
       if (entry.reviewed !== now) {
         fail(`the inputs changed since they were reviewed (now ${now})`);

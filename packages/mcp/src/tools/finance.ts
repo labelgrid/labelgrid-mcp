@@ -15,7 +15,6 @@ import {
   closeSync,
   copyFileSync,
   createWriteStream,
-  constants as fsConstants,
   linkSync,
   openSync,
   readSync,
@@ -123,7 +122,7 @@ function isWithin(root: string, child: string): boolean {
 function validateSavePath(
   p: string,
   allowedRoot: string | undefined,
-): { canonicalPath: string } | ApiError {
+): { canonicalPath: string; dev: number; ino: number } | ApiError {
   if (!isAbsolute(p)) {
     return {
       code: 'INVALID_PATH',
@@ -143,8 +142,13 @@ function validateSavePath(
     };
   }
   let isDir = false;
+  let dev = 0;
+  let ino = 0;
   try {
-    isDir = statSync(realDir).isDirectory();
+    const stat = statSync(realDir);
+    isDir = stat.isDirectory();
+    dev = stat.dev;
+    ino = stat.ino;
   } catch {
     isDir = false;
   }
@@ -162,7 +166,7 @@ function validateSavePath(
       status: 0,
     };
   }
-  return { canonicalPath: join(realDir, basename(p)) };
+  return { canonicalPath: join(realDir, basename(p)), dev, ino };
 }
 
 /** Filesystem errors that mean "hardlinks are not supported here". */
@@ -209,7 +213,7 @@ function writeNewFile(path: string, data: string | Buffer): ApiError | null {
  * then atomically hard-linked into place — the link is both atomic AND exclusive
  * (EEXIST → FILE_EXISTS), so a transfer that fails mid-stream leaves NO file at
  * `path` and NO temp sibling behind. On a filesystem without hardlinks
- * (EPERM/ENOTSUP/EXDEV/…) it falls back to an exclusive copy (COPYFILE_EXCL).
+ * (EPERM/ENOTSUP/EXDEV/…) it falls back to a copy into a destination it creates exclusively.
  * Never buffers the whole body in memory.
  */
 async function streamNewFile(
@@ -225,7 +229,7 @@ async function streamNewFile(
   const source = Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]);
   const tmpResult = await streamToTempSibling(path, source);
   if ('code' in tmpResult) return tmpResult;
-  const checked = checkTemp(tmpResult.tmp, path, opts);
+  const checked = checkTemp(tmpResult.tmp, path, opts) ?? opts.recheck?.() ?? null;
   if (checked !== null) {
     unlinkSafe(tmpResult.tmp);
     return checked;
@@ -239,7 +243,14 @@ type StreamOptions = {
   requireBytes?: boolean;
   /** The file's first bytes must equal these, else DOWNLOAD_FAILED. */
   signature?: Buffer;
+  /** These bytes must appear within the file's last 1024 bytes, else DOWNLOAD_FAILED. */
+  trailer?: Buffer;
+  /** Run after the checks and before publishing; an error removes the temp and is returned. */
+  recheck?: () => ApiError | null;
 };
+
+/** How far from the end of the file the trailer is looked for. */
+const TRAILER_WINDOW = 1024;
 
 function emptyDownload(path: string): ApiError {
   return {
@@ -251,7 +262,9 @@ function emptyDownload(path: string): ApiError {
 
 /** Checks the temp file against the stream options; null when it passes. */
 function checkTemp(tmp: string, path: string, opts: StreamOptions): ApiError | null {
-  if (!opts.requireBytes && opts.signature === undefined) return null;
+  if (!opts.requireBytes && opts.signature === undefined && opts.trailer === undefined) {
+    return null;
+  }
   let size: number;
   try {
     size = statSync(tmp).size;
@@ -276,6 +289,28 @@ function checkTemp(tmp: string, path: string, opts: StreamOptions): ApiError | n
       return {
         code: 'DOWNLOAD_FAILED',
         message: `The download is not the expected file type; nothing was written to ${path}.`,
+        status: 0,
+      };
+    }
+  }
+  if (opts.trailer !== undefined) {
+    const length = Math.min(size, TRAILER_WINDOW);
+    const tail = Buffer.alloc(length);
+    let read = 0;
+    try {
+      const fd = openSync(tmp, 'r');
+      try {
+        read = readSync(fd, tail, 0, length, size - length);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (err) {
+      return writeFailed(path, err);
+    }
+    if (read !== length || !tail.includes(opts.trailer)) {
+      return {
+        code: 'DOWNLOAD_FAILED',
+        message: `The download is not a complete file; nothing was written to ${path}.`,
         status: 0,
       };
     }
@@ -330,6 +365,13 @@ async function streamToTempSibling(
  * The temp is always removed. Returns the byte count or a structured error.
  */
 function finalizeNewFile(tmp: string, path: string): { bytes: number } | ApiError {
+  let bytes: number;
+  try {
+    bytes = statSync(tmp).size;
+  } catch (err) {
+    unlinkSafe(tmp);
+    return writeFailed(path, err);
+  }
   try {
     linkSync(tmp, path);
   } catch (err) {
@@ -340,14 +382,20 @@ function finalizeNewFile(tmp: string, path: string): { bytes: number } | ApiErro
     }
     if (code !== undefined && HARDLINK_UNSUPPORTED.has(code)) {
       // Non-atomic fallback for filesystems without hardlinks: a reader can see
-      // the destination mid-copy (accepted for these rare filesystems), but an
-      // interrupted copy must not LEAVE a partial destination — COPYFILE_EXCL
-      // proved it did not pre-exist, so removing it on failure is safe.
+      // the destination mid-copy (accepted for these rare filesystems). The
+      // destination is first created exclusively, so it is a file this process
+      // owns; only that file is removed when the copy fails.
       try {
-        copyFileSync(tmp, path, fsConstants.COPYFILE_EXCL);
+        closeSync(openSync(path, 'wx', 0o600));
+      } catch (createErr) {
+        unlinkSafe(tmp);
+        if ((createErr as NodeJS.ErrnoException).code === 'EEXIST') return fileExists(path);
+        return writeFailed(path, createErr);
+      }
+      try {
+        copyFileSync(tmp, path);
       } catch (copyErr) {
         unlinkSafe(tmp);
-        if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') return fileExists(path);
         unlinkSafe(path);
         return writeFailed(path, copyErr);
       }
@@ -357,7 +405,7 @@ function finalizeNewFile(tmp: string, path: string): { bytes: number } | ApiErro
     }
   }
   unlinkSafe(tmp);
-  return { bytes: statSync(path).size };
+  return { bytes };
 }
 
 function fileExists(path: string): ApiError {
@@ -380,6 +428,7 @@ const ACCOUNT_ID_MESSAGE =
   "account_id is the artist account's account_number (a UUID), not a numeric id.";
 
 const PDF_SIGNATURE = Buffer.from('%PDF-');
+const PDF_TRAILER = Buffer.from('%%EOF');
 
 function selectorError(message: string): ApiResult<unknown> {
   return { error: { code: 'INVALID_SELECTOR', message, status: 0 } };
@@ -420,6 +469,29 @@ async function downloadArtistStatement(
   const result = await client.getRaw(artistRoyaltyPaths.statementPdf(account, period as string));
   if (!result.ok) return { error: accessHintError(result.error) };
   const res = result.res;
+  // The directory is checked again after the network wait and before publishing:
+  // a parent swapped in the meantime must not receive the file.
+  const recheck = (): ApiError | null => {
+    const again = validateSavePath(savePath, downloadDir);
+    if (
+      'code' in again ||
+      again.canonicalPath !== validated.canonicalPath ||
+      again.dev !== validated.dev ||
+      again.ino !== validated.ino
+    ) {
+      return {
+        code: 'INVALID_PATH',
+        message: 'The directory of save_to_path changed during the download; nothing was written.',
+        status: 0,
+      };
+    }
+    return null;
+  };
+  const moved = recheck();
+  if (moved !== null) {
+    await res.body?.cancel().catch(() => {});
+    return { error: moved };
+  }
   const mediaType = (res.headers.get('Content-Type') ?? '').split(';')[0].trim().toLowerCase();
   if (res.status !== 200 || mediaType !== 'application/pdf') {
     await res.body?.cancel().catch(() => {});
@@ -434,6 +506,8 @@ async function downloadArtistStatement(
   const written = await streamNewFile(validated.canonicalPath, res.body, {
     requireBytes: true,
     signature: PDF_SIGNATURE,
+    trailer: PDF_TRAILER,
+    recheck,
   });
   if ('code' in written) return { error: written };
   return { data: { saved_to: validated.canonicalPath, bytes: written.bytes } };

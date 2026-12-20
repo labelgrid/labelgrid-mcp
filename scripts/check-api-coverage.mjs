@@ -110,7 +110,9 @@ function specEntries(spec) {
 async function main() {
   // Loaded here, not statically, so a library that cannot be loaded is an
   // internal error (exit 3) rather than Node's own exit 1, which reads as drift.
-  const { compareConstraints, compareServedBy } = await import('./lib/constraint-drift.mjs');
+  const { compareConstraints, compareFixedPayloads, compareServedBy } = await import(
+    './lib/constraint-drift.mjs'
+  );
   const { loadToolSchemas } = await import('./lib/load-tools.mjs');
   const coverage = await loadCoverage();
   const { COVERAGE, EXCLUDED, PENDING_DOCS } = coverage;
@@ -175,7 +177,8 @@ async function main() {
     unpinned: coverage.CONSTRAINT_UNPINNED ?? {},
     toolLocal: coverage.TOOL_LOCAL_FIELDS ?? {},
   });
-  const servedBy = compareServedBy(spec, coverage.SERVED_BY ?? {}, coverage);
+  const servedBy = compareServedBy(spec, coverage.SERVED_BY, coverage);
+  const fixedPayloads = compareFixedPayloads(spec, coverage.FIXED_PAYLOADS);
   if (process.argv.includes('--report-unaccounted')) {
     // Maintainer aid: one JSON line per constrained API input with no binding or
     // exemption, carrying the digest to review. Each entry is still added
@@ -195,7 +198,7 @@ async function main() {
   for (const d of drift.declared) {
     console.error(`check-api-coverage: declared tool limit (not drift-checked): ${d}`);
   }
-  const driftFailures = [...drift.failures, ...servedBy.failures];
+  const driftFailures = [...drift.failures, ...servedBy.failures, ...fixedPayloads.failures];
   if (driftFailures.length > 0) {
     failed = true;
     console.error('check-api-coverage: FAILED — constraint drift (packages/mcp/src/coverage.ts):');

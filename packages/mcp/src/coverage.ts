@@ -83,7 +83,7 @@ export const COVERAGE: Record<string, string> = {
   'GET /artist-royalties/expenses/{expense}': 'query_artist_royalties',
   'POST /artist-royalties/expenses': 'manage_artist_expense',
   // One tool per operation: the PATCH is listed under the tool that edits;
-  // commit_artist_expense sends it with `commit` alone, no constrained input.
+  // commit_artist_expense sends it with `commit` alone, checked through FIXED_PAYLOADS.
   'PATCH /artist-royalties/expenses/{expense}': 'manage_artist_expense',
   'DELETE /artist-royalties/expenses/{expense}': 'manage_artist_expense',
   // webhooks
@@ -184,8 +184,10 @@ export const EXCLUDED: Record<string, string> = {
  * The drift check compares the two: every input of the excluded endpoint must
  * be an input of `op` with the same constraints (a `selectors` input is taken
  * by `op` under the mapped name), their `200` JSON response schemas must be
- * equal, and `reviewed` pins a digest of both input lists, so any change to
- * either, the same change to both included, reopens the entry.
+ * equal, each parameter both take must be sent the same way (`required`,
+ * `style`, `explode`), and `reviewed` pins a digest of both input lists with
+ * those, so any change to either, the same change to both included, reopens
+ * the entry.
  */
 export const SERVED_BY: Record<
   string,
@@ -196,9 +198,22 @@ export const SERVED_BY: Record<
   'GET /artist-royalties/transactions': {
     op: 'GET /artist-royalties/accounts/{account}/transactions',
     selectors: { 'query:account_id': 'path:account' },
-    reviewed: 'sha256:a12e0dcdc5679573',
+    reviewed: 'sha256:626d270bc440c66b',
   },
 };
+
+/**
+ * Values a tool always sends as is. The drift check fails when the operation
+ * no longer takes the input, or no longer types it as stated.
+ */
+export const FIXED_PAYLOADS: Array<{ op: string; tool: string; input: string; type: string }> = [
+  {
+    op: 'PATCH /artist-royalties/expenses/{expense}',
+    tool: 'commit_artist_expense',
+    input: 'body(application/json):commit',
+    type: 'boolean',
+  },
+];
 
 export const PENDING_DOCS: Record<string, string> = {
   'GET /account': 'get_account',

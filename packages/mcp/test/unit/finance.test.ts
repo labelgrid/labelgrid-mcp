@@ -556,7 +556,7 @@ describe('download_statement format=artist_statement_pdf', () => {
   const ACCOUNT = '3f2c1a9e-7b4d-4c1e-9a8b-2d6e5f4a3b21';
   const MONTH = '2026-03';
   const QUARTER = 'Q12026';
-  const PDF = Buffer.from('%PDF-1.7\n%test body\n');
+  const PDF = Buffer.from('%PDF-1.7\n%test body\n%%EOF\n');
   let dir: string;
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), 'lgmcp-art-'));
@@ -707,6 +707,48 @@ describe('download_statement format=artist_statement_pdf', () => {
       expect(existsSync(savePath), label).toBe(false);
       expect(readdirSync(caseDir), label).toEqual([]);
     }
+  });
+
+  it('a PDF that ends right after its signature is DOWNLOAD_FAILED and writes nothing', async () => {
+    const caseDir = mkdtempSync(join(dir, 'short-'));
+    const { ctx } = harness(
+      async () =>
+        new Response(Buffer.from('%PDF-'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/pdf' },
+        }),
+    );
+    const savePath = join(caseDir, 'statement.pdf');
+    const r = await run({ account_id: ACCOUNT, period: MONTH, save_to_path: savePath }, ctx);
+    expect(isErr(r)).toBe(true);
+    if (isErr(r)) {
+      expect(r.error.code).toBe('DOWNLOAD_FAILED');
+      expect(r.error.message).toContain('not a complete file');
+    }
+    expect(existsSync(savePath)).toBe(false);
+    expect(readdirSync(caseDir)).toEqual([]);
+  });
+
+  it('a save directory swapped for a symlink during the download is INVALID_PATH and writes nothing outside', async () => {
+    const root = mkdtempSync(join(dir, 'swap-'));
+    const inside = join(root, 'inside');
+    const outside = mkdtempSync(join(tmpdir(), 'lgmcp-outside-'));
+    const { mkdirSync, renameSync } = await import('node:fs');
+    mkdirSync(inside);
+    const { ctx } = harness(async () => {
+      renameSync(inside, join(root, 'moved'));
+      symlinkSync(outside, inside);
+      return pdfResponse();
+    }, realpathSync(root));
+    const savePath = join(inside, 'statement.pdf');
+    const r = await run({ account_id: ACCOUNT, period: MONTH, save_to_path: savePath }, ctx);
+    expect(isErr(r)).toBe(true);
+    if (isErr(r)) {
+      expect(r.error.code).toBe('INVALID_PATH');
+      expect(r.error.message).toContain('changed during the download');
+    }
+    expect(readdirSync(outside)).toEqual([]);
+    rmSync(outside, { recursive: true, force: true });
   });
 
   it('a 404 passes through; a 401 is UNAUTHORIZED with the neutral advice', async () => {
