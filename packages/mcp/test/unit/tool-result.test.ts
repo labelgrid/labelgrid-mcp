@@ -121,6 +121,40 @@ describe('toToolResult', () => {
       expect(parsed.requirements).toEqual(requirements);
       expect(parsed.sendback_at).toBe(sentBackAt);
     });
+
+    it('marks a non-string send-back time as truncated in the compact text', () => {
+      const r = toToolResult({
+        error: {
+          ...refusal,
+          message: 'm'.repeat(500_000),
+          sendback_at: { a: 'x'.repeat(500_000) },
+        },
+      });
+      expect(r.content[0].text.length).toBeLessThanOrEqual(400_000);
+      const parsed = JSON.parse(r.content[0].text).error;
+      expect(parsed.sendback_at).toBe('[truncated]');
+    });
+
+    it('bounds an oversized send-back time string', () => {
+      const r = toToolResult({ error: { ...refusal, sendback_at: 's'.repeat(500_000) } });
+      expect(r.content[0].text.length).toBeLessThanOrEqual(400_000);
+      const parsed = JSON.parse(r.content[0].text).error;
+      expect(parsed.sendback_at).toMatch(/\[truncated\]$/);
+    });
+
+    it('keeps an existing suggestion when requirements are truncated', () => {
+      const huge = Array.from({ length: 6_000 }, (_, i) => ({
+        code: 9001,
+        issue_ids: [i],
+        missing: ['review_document'],
+        document_types: ['x'.repeat(100)],
+      }));
+      const r = toToolResult({ error: { ...refusal, requirements: huge, suggestion: 'own' } });
+      expect(r.content[0].text.length).toBeLessThanOrEqual(400_000);
+      const parsed = JSON.parse(r.content[0].text).error;
+      expect(parsed.requirements).toBe('[truncated]');
+      expect(parsed.suggestion).toBe('own');
+    });
   });
 
   it('flags an error result with isError', () => {

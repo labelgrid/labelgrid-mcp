@@ -98,6 +98,18 @@ async function checkAgainstCatalog(listed) {
     process.exit(1);
   }
   const listedNames = new Set(listed.map((t) => t.name));
+  if (listed.length !== listedNames.size) {
+    const seen = new Set();
+    const repeated = new Set();
+    for (const t of listed) {
+      if (seen.has(t.name)) repeated.add(t.name);
+      seen.add(t.name);
+    }
+    console.error(
+      `gen-tool-docs: tools listed more than once in DIST_MODULES: ${[...repeated].join(', ')}`,
+    );
+    process.exit(1);
+  }
   const catalogNames = new Set(mod.allTools().map((t) => t.name));
   const missing = [...catalogNames].filter((name) => !listedNames.has(name));
   const extra = [...listedNames].filter((name) => !catalogNames.has(name));
