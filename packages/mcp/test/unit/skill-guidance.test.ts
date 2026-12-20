@@ -10,7 +10,16 @@ const skill = readFileSync(
 describe('release skill: answering review requests', () => {
   it('omits track_ids only when the file covers the whole release', () => {
     expect(skill).toMatch(
-      /Leave `track_ids` out only when the file covers the whole release: a document with no tracks counts for every track/,
+      /For any other request, leave `track_ids` out only when the file covers the whole release: a document with no tracks counts for every track/,
+    );
+  });
+
+  it('always sends track_ids for a track-scoped request', () => {
+    expect(skill).toMatch(
+      /A request whose `scope` is `track` is refused without `track_ids`: always list the tracks the file covers for it/,
+    );
+    expect(skill).toMatch(
+      /If an upload without `track_ids` is refused because a track link is required, the request is track-scoped: pass its tracks/,
     );
   });
 

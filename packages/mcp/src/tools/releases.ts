@@ -283,7 +283,7 @@ const uploadReviewDocument: ToolDef = {
   gate: 'full_write',
   title: 'Upload a review document',
   description:
-    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass its review_issue_id: get_release_review view documents lists answerable_issues (accepted types, scope), and a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit. track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; omit only when the file covers the whole release. Never drop review_issue_id to get an upload through. Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first.',
+    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass its review_issue_id: get_release_review view documents lists answerable_issues (accepted types, scope), and a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit. track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; a request with scope track is refused without them; otherwise omit only when the file covers the whole release. Never drop review_issue_id to get an upload through. Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first.',
   inputShape: {
     release_id: z.number().int().positive(),
     file_path: z.string(),

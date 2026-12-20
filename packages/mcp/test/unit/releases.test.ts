@@ -149,6 +149,7 @@ describe('get_release_review', () => {
           requires_feedback: true,
           custom_description: 'Please send the licence for track 2.',
           internal_blob: 'x',
+          affected_tracks: [{ id: 501, title: 'T', mix_version: 'Original' }],
           notes: [],
         },
         {
@@ -175,6 +176,7 @@ describe('get_release_review', () => {
         level: 'blocking',
         requires_feedback: true,
         custom_description: 'Please send the licence for track 2.',
+        affected_tracks: [{ id: 501, title: 'T' }],
         notes: [],
       },
       {
@@ -700,7 +702,7 @@ describe('upload_review_document', () => {
   it('upload_review_document names the source of each argument', () => {
     const desc = tool().description;
     expect(desc).toMatch(
-      /track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; omit only when the file covers the whole release/,
+      /track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; a request with scope track is refused without them; otherwise omit only when the file covers the whole release/,
     );
     expect(desc).toMatch(
       /a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit/,

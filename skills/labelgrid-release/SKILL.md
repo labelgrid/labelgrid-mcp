@@ -184,8 +184,11 @@ The server enforces the account's weekly submission limit.
   already uploaded. Never copy them into a new upload.
 - Add NEW proof for each request, covering every track it is about. A review document:
   `upload_review_document` with `review_issue_id`, an accepted `type`, and `track_ids`
-  for exactly the tracks the file covers. Leave `track_ids` out only when the file
-  covers the whole release: a document with no tracks counts for every track. A licence,
+  for exactly the tracks the file covers. A request whose `scope` is `track` is refused
+  without `track_ids`: always list the tracks the file covers for it. For any other
+  request, leave `track_ids` out only when the file covers the whole release: a document
+  with no tracks counts for every track. If an upload without `track_ids` is refused
+  because a track link is required, the request is track-scoped: pass its tracks. A licence,
   when `missing` lists `track_license`: `manage_track_license` with `action: 'upload'`
   and `type` on each of those tracks (a cover also needs `original_track_link`; a track
   holds one cover, so if one exists check `list_track_licenses` and decide with the user
