@@ -4,7 +4,7 @@
  * Only tools that pass {@link isToolEnabled} are registered. Each handler is
  * wrapped so it: (1) re-checks its gate at call time (defense in depth — the
  * registration filter is the first line), (2) runs the one-call handler, (3)
- * logs the tool name, redacted args and duration to stderr, and (4) shapes the
+ * logs the tool name, redacted args (or the subset a tool names) and duration to stderr, and (4) shapes the
  * result via {@link toToolResult} (API errors become isError results, never
  * protocol errors).
  */
@@ -12,6 +12,7 @@
 import { type ApiResult, type LabelGridClient, log } from '@labelgrid/core';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
 import { type Config, defaultExcludedToolsets } from './config.js';
 import { isToolEnabled } from './gating.js';
 import { DATA_HANDLING_NOTE, FULL_WRITES_NOTICE, LEGAL_SUMMARY } from './legal.js';
@@ -77,7 +78,8 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
       {
         title: tool.title,
         description: tool.description,
-        inputSchema: tool.inputShape,
+        // A strict tool refuses an unknown key instead of dropping it.
+        inputSchema: tool.strictInput ? z.object(tool.inputShape).strict() : tool.inputShape,
         annotations: { title: tool.title, ...tool.annotations },
       },
       async (args: Record<string, unknown>): Promise<CallToolResult> => {
@@ -114,7 +116,8 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
             error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
           }) as CallToolResult;
         }
-        log('info', `tool ${tool.name}`, { args: args ?? {}, duration_ms: Date.now() - startedAt });
+        const logged = tool.logArgs ? tool.logArgs(args ?? {}) : (args ?? {});
+        log('info', `tool ${tool.name}`, { args: logged, duration_ms: Date.now() - startedAt });
         return toToolResult(result) as CallToolResult;
       },
     );

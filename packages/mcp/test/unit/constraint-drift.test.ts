@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 // @ts-expect-error — plain ESM script without type declarations.
 import * as drift from '../../../../scripts/lib/constraint-drift.mjs';
+import * as coverage from '../../src/coverage.js';
 import { CONSTRAINT_BINDINGS } from '../../src/coverage.js';
 
 const { compareConstraints, constraintDigest, constraintsOf } = drift as {
@@ -1369,6 +1370,335 @@ describe('check-api-coverage exit status (built catalog)', () => {
       const r = cli(doc(apiPlatforms), fixtureTree(source, { brokenLib: true }));
       expect(r.stderr).toContain('check-api-coverage: error');
       expect(r.status).toBe(3);
+    });
+  });
+
+  describe('artist royalties manifest against the published operation shapes', () => {
+    const FLAT = 'GET /artist-royalties/transactions';
+    const AR_TOOLS = new Set([
+      'query_artist_royalties',
+      'manage_artist_expense',
+      'commit_artist_expense',
+      'download_statement',
+    ]);
+    const isArtist = (s: string) => s.includes('/artist-royalties/');
+    const pick = <T>(rec: Record<string, T>, keep: (k: string, v: T) => boolean) =>
+      Object.fromEntries(Object.entries(rec).filter(([k, v]) => keep(k, v)));
+    type Doc = {
+      paths: Record<string, Record<string, { parameters?: Array<Record<string, unknown>> }>>;
+      components: { schemas: Record<string, Record<string, unknown>> };
+    } & Record<string, unknown>;
+    type Manifest = Record<string, unknown> & {
+      EXCLUDED: Record<string, string>;
+      TOOL_LOCAL_FIELDS: Record<string, unknown>;
+      SERVED_BY: Record<string, { op: string; reviewed: string }>;
+    };
+
+    const nullable = (type: string, extra: Record<string, unknown> = {}) => ({
+      type: [type, 'null'],
+      ...extra,
+    });
+    const query = (name: string, schema: Record<string, unknown>) => ({
+      name,
+      in: 'query',
+      schema,
+    });
+    const path = (name: string) => ({
+      name,
+      in: 'path',
+      required: true,
+      schema: { type: 'string' },
+    });
+    const page = () => query('page', nullable('integer', { minimum: 1 }));
+    const perPage = () => query('per_page', nullable('integer', { minimum: 1, maximum: 1000 }));
+    const search = () => query('filter[search]', nullable('string', { maxLength: 255 }));
+    const uuid = (name: string) => query(name, nullable('string', { format: 'uuid' }));
+    const date = (name: string) => query(name, nullable('string', { format: 'date' }));
+    const json = (schema: unknown) => ({
+      description: '',
+      content: { 'application/json': { schema } },
+    });
+    const body = (ref: string) => ({
+      content: { 'application/json': { schema: { $ref: `#/components/schemas/${ref}` } } },
+    });
+    const TX_PAGE = { $ref: '#/components/schemas/ArtistTransactionPage' };
+
+    /** The twelve operations as published: parameters, request bodies, and the two list responses. */
+    const arDoc = (): Doc => ({
+      openapi: '3.1.0',
+      paths: {
+        '/artist-royalties/accounts': { get: { parameters: [search(), page(), perPage()] } },
+        '/artist-royalties/accounts/{account}': { get: { parameters: [path('account')] } },
+        '/artist-royalties/expenses': {
+          get: {
+            parameters: [
+              uuid('filter[account_id]'),
+              search(),
+              date('filter[start_date]'),
+              date('filter[end_date]'),
+              query(
+                'filter[committed_status]',
+                nullable('string', { enum: ['committed', 'uncommitted'] }),
+              ),
+              page(),
+              perPage(),
+            ],
+          },
+          post: { requestBody: { required: true, ...body('StoreArtistExpenseRequest') } },
+        },
+        '/artist-royalties/expenses/{expense}': {
+          get: { parameters: [path('expense')] },
+          patch: { parameters: [path('expense')], requestBody: body('UpdateArtistExpenseRequest') },
+          delete: { parameters: [path('expense')] },
+        },
+        '/artist-royalties/statements': {
+          get: {
+            parameters: [
+              uuid('filter[account_id]'),
+              query('filter[type]', nullable('string', { enum: ['month', 'quarter'] })),
+              query('filter[period]', nullable('string')),
+              search(),
+              page(),
+              perPage(),
+            ],
+          },
+        },
+        '/artist-royalties/accounts/{account}/statements/{period}': {
+          get: { parameters: [path('account'), path('period')] },
+        },
+        '/artist-royalties/accounts/{account}/statements/{period}/pdf': {
+          get: { parameters: [path('account'), path('period')] },
+        },
+        '/artist-royalties/transactions': {
+          get: {
+            parameters: [
+              uuid('account_id'),
+              date('filter[start_date]'),
+              date('filter[end_date]'),
+              page(),
+              perPage(),
+            ],
+            responses: { '200': json(TX_PAGE) },
+          },
+        },
+        '/artist-royalties/accounts/{account}/transactions': {
+          get: {
+            parameters: [
+              path('account'),
+              uuid('account_id'),
+              date('filter[start_date]'),
+              date('filter[end_date]'),
+              page(),
+              perPage(),
+            ],
+            responses: { '200': json(TX_PAGE) },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          StoreArtistExpenseRequest: {
+            type: 'object',
+            properties: {
+              date: { type: 'string', format: 'date-time' },
+              category: {
+                type: 'string',
+                enum: [
+                  'Royalty Payment',
+                  'Expense',
+                  'Adjustment',
+                  'Advance',
+                  'Mastering',
+                  'Marketing',
+                ],
+              },
+              amount: { type: 'number', minimum: -99999999.99, maximum: 99999999.99 },
+              account_id: nullable('string', { format: 'uuid' }),
+              release_id: nullable('string', { maxLength: 64 }),
+              artist_split_percentage: nullable('number', { minimum: 0, maximum: 100 }),
+              description: nullable('string', { maxLength: 16000 }),
+            },
+            required: ['date', 'category', 'amount'],
+          },
+          UpdateArtistExpenseRequest: {
+            type: 'object',
+            properties: {
+              commit: { type: 'boolean' },
+              date: { type: 'string', format: 'date-time' },
+              category: { type: 'string' },
+              amount: { type: 'number' },
+              description: nullable('string', { maxLength: 16000 }),
+              artist_split_percentage: nullable('number', { minimum: 0, maximum: 100 }),
+              account_id: nullable('string', { format: 'uuid' }),
+              release_id: nullable('string', { maxLength: 64 }),
+            },
+          },
+          ArtistTransactionPage: {
+            type: 'object',
+            properties: { data: { type: 'array', items: { type: 'object' } } },
+            required: ['data'],
+          },
+        },
+      },
+    });
+
+    const params = (doc: Doc, p: string) =>
+      doc.paths[p].get.parameters as Array<Record<string, unknown>>;
+    const param = (doc: Doc, p: string, name: string) => {
+      const found = params(doc, p).find((x) => x.name === name);
+      if (!found) throw new Error(`fixture has no ${name} on ${p}`);
+      return found as { schema: Record<string, unknown> };
+    };
+
+    let manifest: Manifest;
+    const source = (m: Manifest) =>
+      Object.entries(m)
+        .map(([k, v]) => `export const ${k} = ${JSON.stringify(v)};`)
+        .join('\n');
+    const real = coverage as unknown as Record<string, unknown>;
+
+    beforeAll(() => {
+      const { fields } = catalogFields();
+      const toolLocal: Record<string, unknown> = pick(
+        real.TOOL_LOCAL_FIELDS as Record<string, unknown>,
+        (k) => AR_TOOLS.has(k.slice(0, k.indexOf('.'))),
+      );
+      for (const f of fields) {
+        if (AR_TOOLS.has(f.key.slice(0, f.key.indexOf('.')))) continue;
+        toolLocal[f.key] = f.problems.length
+          ? { reason: 'fixture', reviewedTool: f.digest }
+          : 'fixture';
+      }
+      manifest = {
+        COVERAGE: pick(real.COVERAGE as Record<string, string>, (k) => isArtist(k)),
+        EXCLUDED: pick(real.EXCLUDED as Record<string, string>, (k) => isArtist(k)),
+        PENDING_DOCS: {},
+        CONSTRAINT_BINDINGS: (real.CONSTRAINT_BINDINGS as Array<{ op: string }>).filter((b) =>
+          isArtist(b.op),
+        ),
+        CONSTRAINT_UNPINNED: pick(real.CONSTRAINT_UNPINNED as Record<string, unknown>, (k) =>
+          isArtist(k),
+        ),
+        TOOL_LOCAL_FIELDS: toolLocal,
+        SERVED_BY: (real.SERVED_BY ?? {}) as Manifest['SERVED_BY'],
+      };
+    });
+
+    const check = (doc: Doc, m: Manifest = manifest) => cli(doc, fixtureTree(source(m)));
+
+    it('exits 0 and reports 12 endpoints', () => {
+      const r = check(arDoc());
+      expect(r.stderr).not.toContain('not covered by a tool');
+      expect(r.stderr).toContain('check-api-coverage: clean — 12 endpoints');
+      expect(r.status).toBe(0);
+    });
+
+    it("fails, naming both values, when a list's per_page maximum changes", () => {
+      const doc = arDoc();
+      param(doc, '/artist-royalties/accounts', 'per_page').schema.maximum = 500;
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        'GET /artist-royalties/accounts query:per_page → query_artist_royalties.per_page: maximum: API 500, tool 1000',
+      );
+    });
+
+    it('fails, naming the value, when the API gains an expense category', () => {
+      const doc = arDoc();
+      const store = doc.components.schemas.StoreArtistExpenseRequest as {
+        properties: { category: { enum: string[] } };
+      };
+      store.properties.category.enum.push('Touring');
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('the API accepts values the tool does not: Touring');
+    });
+
+    it('reopens the filter[type] exemption when its enum changes', () => {
+      const doc = arDoc();
+      (param(doc, '/artist-royalties/statements', 'filter[type]').schema.enum as string[]).push(
+        'year',
+      );
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        'exemption GET /artist-royalties/statements query:filter[type]: the API constraint changed since it was reviewed',
+      );
+    });
+
+    it('fails when a required artist tool-local entry is missing', () => {
+      const { 'query_artist_royalties.view': _, ...rest } = manifest.TOOL_LOCAL_FIELDS;
+      const r = check(arDoc(), { ...manifest, TOOL_LOCAL_FIELDS: rest });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        'query_artist_royalties.view: constrained tool field has no binding, exemption or tool-local entry',
+      );
+    });
+
+    it('fails when the flat transactions route gains an input the served route does not take', () => {
+      const doc = arDoc();
+      params(doc, '/artist-royalties/transactions').push(
+        query('filter[category]', nullable('string')),
+      );
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        `served-by ${FLAT}: query:filter[category] is an input of ${FLAT} that GET /artist-royalties/accounts/{account}/transactions does not take`,
+      );
+    });
+
+    it("fails when the flat route's per_page limit or its response schema differs", () => {
+      const limit = arDoc();
+      param(limit, '/artist-royalties/transactions', 'per_page').schema.maximum = 100;
+      const r1 = check(limit);
+      expect(r1.status).toBe(1);
+      expect(r1.stderr).toContain(`served-by ${FLAT}: query:per_page differs`);
+
+      const response = arDoc();
+      (response.paths['/artist-royalties/transactions'].get as Record<string, unknown>).responses =
+        { '200': json({ type: 'object', properties: { data: { type: 'array' } } }) };
+      const r2 = check(response);
+      expect(r2.status).toBe(1);
+      expect(r2.stderr).toContain(
+        `served-by ${FLAT}: the 200 application/json response schemas differ`,
+      );
+    });
+
+    it('fails when BOTH routes gain the same filter', () => {
+      const doc = arDoc();
+      for (const p of [
+        '/artist-royalties/transactions',
+        '/artist-royalties/accounts/{account}/transactions',
+      ]) {
+        params(doc, p).push(query('filter[type]', { type: 'string' }));
+      }
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`served-by ${FLAT}: the inputs changed since they were reviewed`);
+    });
+
+    it("fails when the flat route's account_id changes type", () => {
+      const doc = arDoc();
+      param(doc, '/artist-royalties/transactions', 'account_id').schema = { type: 'integer' };
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`served-by ${FLAT}: the inputs changed since they were reviewed`);
+    });
+
+    it('fails when a SERVED_BY key is not excluded or its target is not covered', () => {
+      const { [FLAT]: _, ...excluded } = manifest.EXCLUDED;
+      const r1 = check(arDoc(), { ...manifest, EXCLUDED: excluded });
+      expect(r1.status).toBe(1);
+      expect(r1.stderr).toContain(`served-by ${FLAT}: is not in EXCLUDED`);
+
+      const elsewhere = {
+        [FLAT]: { ...manifest.SERVED_BY[FLAT], op: 'GET /artist-royalties/elsewhere' },
+      };
+      const r2 = check(arDoc(), { ...manifest, SERVED_BY: elsewhere });
+      expect(r2.status).toBe(1);
+      expect(r2.stderr).toContain(
+        `served-by ${FLAT}: its target GET /artist-royalties/elsewhere is not in COVERAGE`,
+      );
     });
   });
 });

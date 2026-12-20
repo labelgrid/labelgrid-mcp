@@ -41,7 +41,7 @@ const TOOLSET_TITLES = {
   catalog: 'Catalog (labels, artists, writers, publishers, releases, tracks)',
   releases: 'Releases (review, delivery, links, licenses, checks)',
   insights: 'Insights (analytics & artificial streaming)',
-  finance: 'Finance (statements, transactions, royalties)',
+  finance: 'Finance (statements, transactions, royalties, artist royalties)',
   webhooks: 'Webhooks (off by default — enable via LABELGRID_TOOLSETS)',
   distribution: 'Distribution (full writes)',
 };
@@ -50,6 +50,7 @@ const GATE_LABEL = {
   read: 'read',
   safe_write: 'write',
   full_write: 'full-write',
+  expense_commit: 'full-write + opt-in',
 };
 
 const DIST = '../packages/mcp/dist';
@@ -60,6 +61,7 @@ const DIST_MODULES = [
   [`${DIST}/tools/releases.js`, 'releaseTools'],
   [`${DIST}/tools/insights.js`, 'insightsTools'],
   [`${DIST}/tools/finance.js`, 'financeTools'],
+  [`${DIST}/tools/artist-royalties.js`, 'artistRoyaltyTools'],
   [`${DIST}/tools/webhooks.js`, 'webhookTools'],
   [`${DIST}/tools/distribution.js`, 'distributionTools'],
 ];

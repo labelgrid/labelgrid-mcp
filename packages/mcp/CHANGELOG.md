@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Artist royalties tools in the `finance` toolset: `query_artist_royalties`
+  reads accounts, statements, transactions and expenses;
+  `manage_artist_expense` creates, edits and deletes uncommitted expenses;
+  `commit_artist_expense` commits an expense.
+- `download_statement` `format: 'artist_statement_pdf'` writes an artist
+  statement PDF.
+- `LABELGRID_ENABLE_EXPENSE_COMMITS`: committing an artist expense needs full
+  writes and this variable.
+
 ### Changed
 
+- The `finance` toolset now includes write tools. Set
+  `LABELGRID_READ_ONLY=true` to keep a read-only surface.
+- The dependency floors are `@modelcontextprotocol/sdk` ^1.29.0 and `zod`
+  ^3.25.76.
 - `distribute_release`, `upload_review_document`, `manage_track_license`,
   `add_review_issue_note` and `get_release_review` say which read each
   argument comes from and what each write needs: a proof refusal is answered

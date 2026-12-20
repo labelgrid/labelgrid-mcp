@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { LabelGridClient } from '@labelgrid/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -19,6 +20,7 @@ function config(overrides: Partial<Config> = {}): Config {
     setupMode: false,
     writes: true,
     fullWrites: false,
+    expenseCommits: false,
     toolsets: null,
     ...overrides,
   };
@@ -81,12 +83,12 @@ describe('buildServer registration', () => {
 });
 
 describe('buildServer default connected surface', () => {
-  it('exposes EXACTLY 25 tools by default (no webhooks, no full writes)', async () => {
+  it('exposes EXACTLY 27 tools by default (no webhooks, no full writes)', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connectWithTools(config(), fetchFn as unknown as typeof fetch, allTools());
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name);
-    expect(names).toHaveLength(25);
+    expect(names).toHaveLength(27);
     // Webhooks are default-off; full writes are unarmed.
     expect(names).not.toContain('list_webhooks');
     expect(names).not.toContain('manage_webhook');
@@ -142,7 +144,7 @@ describe('buildServer default connected surface', () => {
     }
   });
 
-  it('exposes all 35 tools when every toolset is named and full writes are armed', async () => {
+  it('exposes all 37 tools when every toolset is named and full writes are armed', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connectWithTools(
       config({
@@ -162,7 +164,7 @@ describe('buildServer default connected surface', () => {
       allTools(),
     );
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(35);
+    expect(tools).toHaveLength(37);
   });
 
   it('registers the nine reference resources', async () => {
@@ -316,7 +318,7 @@ describe('buildServer legal disclosure instructions', () => {
 describe('buildServer setup mode', () => {
   const setupCfg = () => config({ setupMode: true, token: null, writes: false });
 
-  it('lists the setup helper plus the 33-tool default catalog (webhooks excluded)', async () => {
+  it('lists the setup helper plus the 36-tool default catalog (webhooks excluded)', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connectWithTools(
       setupCfg(),
@@ -328,14 +330,14 @@ describe('buildServer setup mode', () => {
     // The setup helper leads, and the catalog is visible to introspection
     // (write gates do not hide tools here — nothing can execute without a
     // token). The webhooks default-off exclusion applies to the listing too,
-    // so the advertised surface matches reality: 33 catalog tools + setup.
+    // so the advertised surface matches reality: 36 catalog tools + setup.
     expect(names).toContain('setup');
     expect(names).toContain('get_account');
     expect(names).toContain('create_catalog_item');
     expect(names).toContain('distribute_release');
     expect(names).not.toContain('list_webhooks');
     expect(names).not.toContain('manage_webhook');
-    expect(names).toHaveLength(34);
+    expect(names).toHaveLength(37);
   });
 
   it('lists the webhook pair in setup mode when webhooks is named explicitly', async () => {
@@ -495,5 +497,196 @@ describe('buildServer handler exception safety', () => {
     await client.callTool({ name: 'boom', arguments: {} });
     const ok = await client.callTool({ name: 'get_account', arguments: { view: 'profile' } });
     expect(ok.isError).toBeFalsy();
+  });
+});
+
+describe('artist royalty tools on the configured surface', () => {
+  const ACCOUNT = '5b8e2f1c-3d4a-4b6c-8e9f-1a2b3c4d5e6f';
+  const EVERY_TOOLSET = 'account,reference,catalog,releases,insights,finance,webhooks,distribution';
+  const armed = {
+    LABELGRID_ENABLE_FULL_WRITES: 'true',
+    LABELGRID_FULL_WRITES_ACK: FULL_WRITES_ACK,
+  };
+  const commits = { ...armed, LABELGRID_ENABLE_EXPENSE_COMMITS: 'true' };
+  const env = (extra: Record<string, string> = {}) =>
+    loadConfig({
+      LABELGRID_API_TOKEN: 'tok',
+      LABELGRID_API_URL: 'https://api.example.test/api/public',
+      ...extra,
+    });
+  const quietEnv = (extra: Record<string, string> = {}) => {
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    return env(extra);
+  };
+  const committed = { id: 7, committed: true, amount: 120.5, category: 'Expense' };
+  const listed = async (cfg: Config, fetchFn: typeof fetch = vi.fn() as unknown as typeof fetch) =>
+    (await (await connectWithTools(cfg, fetchFn, allTools())).listTools()).tools.map((t) => t.name);
+
+  it('the three flags together: full writes list the commit even with LABELGRID_ENABLE_WRITES=false', async () => {
+    const off = await listed(quietEnv({ ...commits, LABELGRID_ENABLE_WRITES: 'false' }));
+    expect(off).not.toContain('manage_artist_expense');
+    expect(off).toContain('commit_artist_expense');
+    expect(off).toContain('query_artist_royalties');
+    const readOnly = await listed(
+      quietEnv({ ...commits, LABELGRID_ENABLE_WRITES: 'false', LABELGRID_READ_ONLY: 'true' }),
+    );
+    expect(readOnly).not.toContain('manage_artist_expense');
+    expect(readOnly).not.toContain('commit_artist_expense');
+  });
+
+  it('an environment that armed full writes before this version does not get commit_artist_expense', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, committed));
+    const client = await connectWithTools(
+      env(armed),
+      fetchFn as unknown as typeof fetch,
+      allTools(),
+    );
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).toHaveLength(35);
+    expect(names).not.toContain('commit_artist_expense');
+    const call = await client.callTool({
+      name: 'commit_artist_expense',
+      arguments: { expense_id: 7 },
+    });
+    expect(call.isError).toBe(true);
+    expect(fetchFn).not.toHaveBeenCalled();
+    const every = await listed(env({ ...armed, LABELGRID_TOOLSETS: EVERY_TOOLSET }));
+    expect(every).toHaveLength(37);
+    expect(every).not.toContain('commit_artist_expense');
+  });
+
+  it('the same environments plus LABELGRID_ENABLE_EXPENSE_COMMITS list it, and a commit reaches the API', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, committed));
+    const client = await connectWithTools(
+      env(commits),
+      fetchFn as unknown as typeof fetch,
+      allTools(),
+    );
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).toHaveLength(36);
+    expect(names).toContain('commit_artist_expense');
+    const every = await listed(env({ ...commits, LABELGRID_TOOLSETS: EVERY_TOOLSET }));
+    expect(every).toHaveLength(38);
+    expect(every).toContain('commit_artist_expense');
+
+    const call = await client.callTool({
+      name: 'commit_artist_expense',
+      arguments: { expense_id: 7 },
+    });
+    expect(call.isError).toBeFalsy();
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.method).toBe('PATCH');
+    expect(new URL(url).pathname).toBe('/api/public/artist-royalties/expenses/7');
+    expect(init.body).toBe('{"commit":true}');
+    const text = (call.content as Array<{ text: string }>)[0].text;
+    expect(JSON.parse(text)).toEqual(committed);
+  });
+
+  it('LABELGRID_TOOLSETS=accounting maps to finance, warns that finance holds write tools, and lists manage_artist_expense', async () => {
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const names = await listed(env({ LABELGRID_TOOLSETS: 'accounting' }));
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('"finance"');
+    expect(written).toContain('manage_artist_expense');
+    expect(written).toContain('LABELGRID_READ_ONLY=true');
+    expect(names).toContain('manage_artist_expense');
+    expect(names).toContain('query_artist_royalties');
+    const readOnly = await listed(
+      env({ LABELGRID_TOOLSETS: 'accounting', LABELGRID_READ_ONLY: 'true' }),
+    );
+    expect(readOnly).not.toContain('manage_artist_expense');
+    expect(readOnly).toContain('query_artist_royalties');
+  });
+
+  it('hides manage_artist_expense when writes are off and keeps query_artist_royalties', async () => {
+    const names = await listed(env({ LABELGRID_ENABLE_WRITES: 'false' }));
+    expect(names).not.toContain('manage_artist_expense');
+    expect(names).not.toContain('commit_artist_expense');
+    expect(names).toContain('query_artist_royalties');
+  });
+
+  it('refuses unknown keys and bad ids before any request, through the real client', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, committed));
+    const client = await connectWithTools(
+      env(commits),
+      fetchFn as unknown as typeof fetch,
+      allTools(),
+    );
+    const cases: Array<[string, Record<string, unknown>, string | undefined]> = [
+      ['commit_artist_expense', { expense_id: 7, amount: 1 }, 'amount'],
+      [
+        'manage_artist_expense',
+        { action: 'update', expense_id: 7, amount: 5, commit: true },
+        'commit',
+      ],
+      ['manage_artist_expense', { action: 'update', expense_id: 7, commit: true }, 'commit'],
+      [
+        'manage_artist_expense',
+        { action: 'delete', expense_id: 7, account_id: ACCOUNT },
+        'account_id',
+      ],
+      ['query_artist_royalties', { view: 'accounts', account_id: ACCOUNT }, 'account_id'],
+      ['query_artist_royalties', { view: 'account', account_id: '42' }, 'account_number'],
+      ['commit_artist_expense', { expense_id: Number.MAX_SAFE_INTEGER + 2 }, undefined],
+    ];
+    for (const [name, args, named] of cases) {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError, `${name} ${JSON.stringify(args)}`).toBe(true);
+      if (named !== undefined) {
+        expect((result.content as Array<{ text: string }>)[0].text).toContain(named);
+      }
+    }
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('expense arguments are not written to the log', async () => {
+    const description = 'Distinctive studio rental note';
+    const amount = 4321.98;
+    const account = '9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f';
+    const created = { id: 11, amount, category: 'Expense', account_id: account, description };
+    const fetchFn = vi.fn(async () => jsonResponse(201, created));
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const client = await connectWithTools(env(), fetchFn as unknown as typeof fetch, allTools());
+    const base = {
+      action: 'create',
+      date: '2026-02-03',
+      category: 'Expense',
+      amount,
+      description,
+      idempotency_key: 'expense-create-key-1',
+    };
+    const ok = await client.callTool({
+      name: 'manage_artist_expense',
+      arguments: { ...base, account_id: account },
+    });
+    expect(ok.isError).toBeFalsy();
+    // Refused by the handler: neither account_id nor release_id.
+    const refused = await client.callTool({ name: 'manage_artist_expense', arguments: base });
+    expect(refused.isError).toBe(true);
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool manage_artist_expense');
+    expect(written).toContain('"action":"create"');
+    expect(written).not.toContain(description);
+    expect(written).not.toContain(String(amount));
+    expect(written).not.toContain(account);
+  });
+
+  it('the README tool table lists every catalog tool', () => {
+    const readme = readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
+    const names = allTools().map((t) => t.name);
+    expect(names).toHaveLength(38);
+    for (const name of names) expect(readme).toContain(`| \`${name}\` |`);
+    expect(readme).toContain('_38 tools across');
+  });
+
+  it("the package's dependency floors are the verified versions", () => {
+    const pkg = JSON.parse(
+      readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+    ) as {
+      dependencies: Record<string, string>;
+    };
+    expect(pkg.dependencies['@modelcontextprotocol/sdk']).toBe('^1.29.0');
+    expect(pkg.dependencies.zod).toBe('^3.25.76');
   });
 });

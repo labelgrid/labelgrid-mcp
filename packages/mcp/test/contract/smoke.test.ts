@@ -28,6 +28,7 @@ function context(): ToolContext {
     setupMode: false,
     writes: true,
     fullWrites: false,
+    expenseCommits: false,
     toolsets: null,
   };
   const client = new LabelGridClient({

@@ -49,6 +49,12 @@
           "format": "string"
         },
         {
+          "name": "LABELGRID_ENABLE_EXPENSE_COMMITS",
+          "description": "Allow committing artist expenses. Disabled by default; also requires full writes.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
           "name": "LABELGRID_TOOLSETS",
           "description": "Comma-separated subset of toolsets to expose (account, reference, catalog, releases, insights, finance, webhooks, distribution; pre-0.3.0 names are accepted as aliases). Defaults to all except webhooks, which must be named explicitly to enable.",
           "isRequired": false,

@@ -1005,6 +1005,104 @@ export function compareConstraints(spec, tools, coverage, manifest) {
   return { compared, exempted, declared, unaccounted, exemptionDigests, failures };
 }
 
+/**
+ * A schema with its annotations removed at every depth (property names kept)
+ * and its keys sorted, for a digest that changes only with what it accepts.
+ */
+function bare(v, inMap = false) {
+  if (Array.isArray(v)) return v.map((x) => bare(x));
+  if (!v || typeof v !== 'object') return v;
+  const o = {};
+  for (const k of Object.keys(v).sort()) {
+    if (!inMap && ANNOTATIONS.has(k)) continue;
+    o[k] = bare(v[k], !inMap && (k === 'properties' || k === 'patternProperties'));
+  }
+  return o;
+}
+
+/** The `200` `application/json` response schema of an operation, its top-level `$ref` followed. */
+function okJsonSchema(spec, found) {
+  const response = follow(spec, found.operation.responses?.['200']);
+  const schema = response?.content?.['application/json']?.schema;
+  return schema === undefined ? undefined : deref(spec, schema);
+}
+
+/**
+ * Served-by comparison: an excluded operation recorded as served by a covered
+ * one (`SERVED_BY` in the manifest) must stay interchangeable with it.
+ *
+ * For each entry `{ op, selectors?, reviewed }` keyed by the excluded
+ * operation: the key is in `EXCLUDED` and `op` in `COVERAGE`; both are in the
+ * document; every input of the key operation is an input of `op` with an
+ * equal constraint set, except a `selectors` input, which `op` takes under the
+ * mapped name; the two `200` `application/json` response schemas are equal;
+ * and `reviewed` is the digest of both operations' inputs (each input's name
+ * and whole schema, annotations removed), so any change to either list, the
+ * same change to both included, reopens the entry.
+ *
+ * @returns {{ failures: string[], digests: Record<string, string> }}
+ */
+export function compareServedBy(spec, servedBy, coverage) {
+  const failures = [];
+  const digests = {};
+  for (const [key, entry] of Object.entries(servedBy ?? {})) {
+    const fail = (msg) => failures.push(`served-by ${key}: ${msg}`);
+    if (!(key in (coverage.EXCLUDED ?? {}))) fail('is not in EXCLUDED');
+    const op = entry?.op;
+    if (typeof op !== 'string' || !(op in (coverage.COVERAGE ?? {}))) {
+      fail(`its target ${op ?? '(none)'} is not in COVERAGE`);
+      continue;
+    }
+    const from = findOperation(spec, key);
+    const to = findOperation(spec, op);
+    if (!from) fail('is not in the API document');
+    if (!to) fail(`its target ${op} is not in the API document`);
+    if (!from || !to) continue;
+    try {
+      const mine = operationInputs(spec, from);
+      const theirs = operationInputs(spec, to);
+      const selectors = entry.selectors ?? {};
+      for (const [input, schema] of mine) {
+        if (input in selectors) {
+          if (!theirs.has(selectors[input])) {
+            fail(`the selector ${input} maps to ${selectors[input]}, which ${op} does not take`);
+          }
+          continue;
+        }
+        if (!theirs.has(input)) {
+          fail(`${input} is an input of ${key} that ${op} does not take`);
+          continue;
+        }
+        const a = constraintsOf(spec, schema);
+        const b = constraintsOf(spec, theirs.get(input));
+        for (const p of [...a.problems, ...b.problems]) fail(`${input}: API document: ${p}`);
+        if (
+          constraintDigest(a.constraints, a.enumOn) !== constraintDigest(b.constraints, b.enumOn)
+        ) {
+          fail(
+            `${input} differs: ${summarise(a.constraints)} here, ${summarise(b.constraints)} on ${op}`,
+          );
+        }
+      }
+      const mineOk = okJsonSchema(spec, from);
+      const theirsOk = okJsonSchema(spec, to);
+      if (mineOk === undefined || theirsOk === undefined || !same(mineOk, theirsOk)) {
+        fail('the 200 application/json response schemas differ');
+      }
+      const list = (inputs) =>
+        [...inputs.keys()].sort().map((name) => [name, bare(inputs.get(name))]);
+      const now = digestOf({ [key]: list(mine), [op]: list(theirs) });
+      digests[key] = now;
+      if (entry.reviewed !== now) {
+        fail(`the inputs changed since they were reviewed (now ${now})`);
+      }
+    } catch (err) {
+      fail(`could not be read: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { failures, digests };
+}
+
 function digestOf(value) {
   return `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16)}`;
 }

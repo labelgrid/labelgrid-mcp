@@ -1,6 +1,7 @@
 /**
  * Finance toolset: the consolidated financial query (statements, transactions,
- * royalty breakdowns) and statement downloads. All read-only.
+ * royalty breakdowns) and statement downloads, including artist statement PDFs.
+ * Both tools here are read-only; the toolset's artist expense tools write.
  *
  * `download_statement` fetches a file body. It validates the caller-supplied
  * `save_to_path` and writes ONLY there; a CSV without a save path is returned
@@ -11,11 +12,13 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   createWriteStream,
   constants as fsConstants,
   linkSync,
   openSync,
+  readSync,
   realpathSync,
   statSync,
   unlinkSync,
@@ -24,10 +27,18 @@ import {
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { ApiError, ApiResult } from '@labelgrid/core';
+import {
+  type ApiError,
+  type ApiResult,
+  STATEMENT_PERIOD_PATTERN,
+  accessHintError,
+  artistRoyaltyPaths,
+  isArtistAccountId,
+  statementPeriodType,
+} from '@labelgrid/core';
 import { z } from 'zod';
 import { applyProjection } from '../projection.js';
-import type { ToolDef } from './types.js';
+import type { ToolContext, ToolDef } from './types.js';
 
 const INLINE_CSV_LIMIT = 100 * 1024;
 
@@ -204,15 +215,72 @@ function writeNewFile(path: string, data: string | Buffer): ApiError | null {
 async function streamNewFile(
   path: string,
   body: ReadableStream<Uint8Array> | null,
+  opts: StreamOptions = {},
 ): Promise<{ bytes: number } | ApiError> {
   if (body === null) {
+    if (opts.requireBytes) return emptyDownload(path);
     const err = writeNewFile(path, Buffer.alloc(0));
     return err ?? { bytes: 0 };
   }
   const source = Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]);
   const tmpResult = await streamToTempSibling(path, source);
   if ('code' in tmpResult) return tmpResult;
+  const checked = checkTemp(tmpResult.tmp, path, opts);
+  if (checked !== null) {
+    unlinkSafe(tmpResult.tmp);
+    return checked;
+  }
   return finalizeNewFile(tmpResult.tmp, path);
+}
+
+/** What a finished transfer must show before it is moved into place. */
+type StreamOptions = {
+  /** A null body or zero bytes is EMPTY_DOWNLOAD. */
+  requireBytes?: boolean;
+  /** The file's first bytes must equal these, else DOWNLOAD_FAILED. */
+  signature?: Buffer;
+};
+
+function emptyDownload(path: string): ApiError {
+  return {
+    code: 'EMPTY_DOWNLOAD',
+    message: `The download returned no bytes; nothing was written to ${path}.`,
+    status: 0,
+  };
+}
+
+/** Checks the temp file against the stream options; null when it passes. */
+function checkTemp(tmp: string, path: string, opts: StreamOptions): ApiError | null {
+  if (!opts.requireBytes && opts.signature === undefined) return null;
+  let size: number;
+  try {
+    size = statSync(tmp).size;
+  } catch (err) {
+    return writeFailed(path, err);
+  }
+  if (opts.requireBytes && size === 0) return emptyDownload(path);
+  if (opts.signature !== undefined) {
+    const head = Buffer.alloc(opts.signature.length);
+    let read = 0;
+    try {
+      const fd = openSync(tmp, 'r');
+      try {
+        read = readSync(fd, head, 0, head.length, 0);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (err) {
+      return writeFailed(path, err);
+    }
+    if (read !== head.length || !head.equals(opts.signature)) {
+      return {
+        code: 'DOWNLOAD_FAILED',
+        message: `The download is not the expected file type; nothing was written to ${path}.`,
+        status: 0,
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -308,6 +376,69 @@ function writeFailed(path: string, err: unknown): ApiError {
   };
 }
 
+const ACCOUNT_ID_MESSAGE =
+  "account_id is the artist account's account_number (a UUID), not a numeric id.";
+
+const PDF_SIGNATURE = Buffer.from('%PDF-');
+
+function selectorError(message: string): ApiResult<unknown> {
+  return { error: { code: 'INVALID_SELECTOR', message, status: 0 } };
+}
+
+/**
+ * Writes an artist statement PDF to save_to_path. A file is published only for
+ * status 200, media type application/pdf, at least one byte and the PDF
+ * signature; anything else leaves no file behind.
+ */
+async function downloadArtistStatement(
+  args: Record<string, unknown>,
+  savePath: string | undefined,
+  client: ToolContext['client'],
+  downloadDir: string | undefined,
+): Promise<ApiResult<unknown>> {
+  const account = args.account_id;
+  const period = args.period;
+  if (account === undefined) {
+    return selectorError(
+      "format 'artist_statement_pdf' requires `account_id` — the account_number UUID.",
+    );
+  }
+  if (period === undefined) {
+    return selectorError("format 'artist_statement_pdf' requires `period` — YYYY-MM or Q1YYYY.");
+  }
+  if (savePath === undefined) {
+    return selectorError(
+      "format 'artist_statement_pdf' requires `save_to_path` — an absolute path to write the binary PDF to.",
+    );
+  }
+  if (!isArtistAccountId(account)) return selectorError(ACCOUNT_ID_MESSAGE);
+  if (statementPeriodType(period) === undefined) {
+    return selectorError('period must be a month YYYY-MM or a quarter Q1YYYY to Q4YYYY.');
+  }
+  const validated = validateSavePath(savePath, downloadDir);
+  if ('code' in validated) return { error: validated };
+  const result = await client.getRaw(artistRoyaltyPaths.statementPdf(account, period as string));
+  if (!result.ok) return { error: accessHintError(result.error) };
+  const res = result.res;
+  const mediaType = (res.headers.get('Content-Type') ?? '').split(';')[0].trim().toLowerCase();
+  if (res.status !== 200 || mediaType !== 'application/pdf') {
+    await res.body?.cancel().catch(() => {});
+    return {
+      error: {
+        code: 'DOWNLOAD_FAILED',
+        message: `The statement download answered ${res.status} with ${mediaType || 'no media type'}, not a PDF; nothing was written.`,
+        status: res.status,
+      },
+    };
+  }
+  const written = await streamNewFile(validated.canonicalPath, res.body, {
+    requireBytes: true,
+    signature: PDF_SIGNATURE,
+  });
+  if ('code' in written) return { error: written };
+  return { data: { saved_to: validated.canonicalPath, bytes: written.bytes } };
+}
+
 const queryFinancials: ToolDef = {
   name: 'query_financials',
   toolset: 'finance',
@@ -393,9 +524,11 @@ const downloadStatement: ToolDef = {
   gate: 'read',
   title: 'Download a statement file',
   description:
-    "Download statement files. `format: 'csv'` downloads statement line items — pass invoice_number for one statement, OR a start_date/end_date range to export across statements; with save_to_path the CSV is written there and the byte count returned; otherwise it is returned inline, truncated at 100KB (truncated: true) — use save_to_path for large exports. `format: 'invoice_pdf'` downloads the invoice PDF — invoice_number and save_to_path are both REQUIRED (the PDF is binary). An existing file is never overwritten (returns FILE_EXISTS).",
+    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'` downloads statement line items — pass invoice_number for one statement, OR a start_date/end_date range to export across statements; with save_to_path the CSV is written there and the byte count returned; otherwise it is returned inline, truncated at 100KB (truncated: true) — use save_to_path for large exports. `format: 'invoice_pdf'` downloads the invoice PDF — invoice_number and save_to_path are both REQUIRED (the PDF is binary). An existing file is never overwritten (returns FILE_EXISTS).",
   inputShape: {
-    format: z.enum(['csv', 'invoice_pdf']).describe('Which file.'),
+    format: z.enum(['csv', 'invoice_pdf', 'artist_statement_pdf']).describe('Which file.'),
+    account_id: z.string().uuid(ACCOUNT_ID_MESSAGE).optional(),
+    period: z.string().regex(STATEMENT_PERIOD_PATTERN).optional(),
     invoice_number: z
       .string()
       .optional()
@@ -411,6 +544,26 @@ const downloadStatement: ToolDef = {
   handler: async (args, { client, config }): Promise<ApiResult<unknown>> => {
     const invoice = args.invoice_number as string | undefined;
     const savePath = args.save_to_path as string | undefined;
+
+    // Each format takes only its own selectors.
+    const foreign =
+      args.format === 'artist_statement_pdf'
+        ? ['invoice_number', 'start_date', 'end_date']
+        : ['account_id', 'period'];
+    const misplaced = foreign.find((key) => args[key] !== undefined);
+    if (misplaced !== undefined) {
+      return {
+        error: {
+          code: 'INVALID_SELECTOR',
+          message: `format '${String(args.format)}' does not take \`${misplaced}\`.`,
+          status: 0,
+        },
+      };
+    }
+
+    if (args.format === 'artist_statement_pdf') {
+      return downloadArtistStatement(args, savePath, client, config.downloadDir);
+    }
 
     if (args.format === 'invoice_pdf') {
       if (invoice === undefined || invoice === '') {

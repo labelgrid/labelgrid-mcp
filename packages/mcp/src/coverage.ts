@@ -72,6 +72,20 @@ export const COVERAGE: Record<string, string> = {
   'GET /royalties/breakdown': 'query_financials',
   'GET /royalties/artificial-streams': 'query_artificial_streaming',
   'GET /artificial-streaming-fee/{period}': 'query_artificial_streaming',
+  // artist royalties
+  'GET /artist-royalties/accounts': 'query_artist_royalties',
+  'GET /artist-royalties/accounts/{account}': 'query_artist_royalties',
+  'GET /artist-royalties/statements': 'query_artist_royalties',
+  'GET /artist-royalties/accounts/{account}/statements/{period}': 'query_artist_royalties',
+  'GET /artist-royalties/accounts/{account}/statements/{period}/pdf': 'download_statement',
+  'GET /artist-royalties/accounts/{account}/transactions': 'query_artist_royalties',
+  'GET /artist-royalties/expenses': 'query_artist_royalties',
+  'GET /artist-royalties/expenses/{expense}': 'query_artist_royalties',
+  'POST /artist-royalties/expenses': 'manage_artist_expense',
+  // One tool per operation: the PATCH is listed under the tool that edits;
+  // commit_artist_expense sends it with `commit` alone, no constrained input.
+  'PATCH /artist-royalties/expenses/{expense}': 'manage_artist_expense',
+  'DELETE /artist-royalties/expenses/{expense}': 'manage_artist_expense',
   // webhooks
   'GET /webhooks': 'list_webhooks',
   'POST /webhooks': 'manage_webhook',
@@ -147,6 +161,8 @@ export const EXCLUDED: Record<string, string> = {
   'GET /analytics/streams-by-gender': 'served by get_analytics (summary)',
   'GET /analytics/streams-by-age': 'served by get_analytics (summary)',
   'GET /analytics/shares-by-country': 'served by get_analytics (summary)',
+  // The same rows as the per-account list; compared through SERVED_BY.
+  'GET /artist-royalties/transactions': 'served by query_artist_royalties (view transactions)',
   // Alternate/adjacent surfaces intentionally not exposed in v1.
   'GET /analytics/landing-pages/releases/{release}': 'landing-page analytics — not exposed in v1',
   'GET /analytics/landing-pages/labels/{label}': 'landing-page analytics — not exposed in v1',
@@ -161,6 +177,27 @@ export const EXCLUDED: Record<string, string> = {
   'GET /tracks/{track}/licenses/{trackLicense}/download':
     'license file download — not exposed in v1',
   'GET /transactions/csv': 'transaction CSV export — not exposed in v1',
+};
+
+/**
+ * Excluded endpoints served by a covered one, keyed by the excluded endpoint.
+ * The drift check compares the two: every input of the excluded endpoint must
+ * be an input of `op` with the same constraints (a `selectors` input is taken
+ * by `op` under the mapped name), their `200` JSON response schemas must be
+ * equal, and `reviewed` pins a digest of both input lists, so any change to
+ * either, the same change to both included, reopens the entry.
+ */
+export const SERVED_BY: Record<
+  string,
+  { op: string; selectors?: Record<string, string>; reviewed: string }
+> = {
+  // Reviewed: the transactions view sends `filter[start_date]`,
+  // `filter[end_date]`, `page` and `per_page`, and selects the account by path.
+  'GET /artist-royalties/transactions': {
+    op: 'GET /artist-royalties/accounts/{account}/transactions',
+    selectors: { 'query:account_id': 'path:account' },
+    reviewed: 'sha256:a12e0dcdc5679573',
+  },
 };
 
 export const PENDING_DOCS: Record<string, string> = {
@@ -358,6 +395,63 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
       items: { value: { minimum: 1 }, reason: 'track ids are positive integers' },
     },
   },
+  ...[
+    'GET /artist-royalties/accounts',
+    'GET /artist-royalties/expenses',
+    'GET /artist-royalties/statements',
+    'GET /artist-royalties/accounts/{account}/transactions',
+  ].flatMap((op): ConstraintBinding[] => [
+    {
+      op,
+      input: 'query:page',
+      tool: 'query_artist_royalties',
+      field: 'page',
+      wire: 'page',
+      expect: ['minimum'],
+    },
+    {
+      op,
+      input: 'query:per_page',
+      tool: 'query_artist_royalties',
+      field: 'per_page',
+      wire: 'per_page',
+      expect: ['minimum', 'maximum'],
+    },
+  ]),
+  {
+    op: 'GET /artist-royalties/expenses',
+    input: 'query:filter[committed_status]',
+    tool: 'query_artist_royalties',
+    field: 'committed_status',
+    wire: 'filter[committed_status]',
+    expect: ['enum'],
+  },
+  {
+    op: 'POST /artist-royalties/expenses',
+    input: 'body(application/json):category',
+    tool: 'manage_artist_expense',
+    field: 'category',
+    wire: 'category',
+    expect: ['enum'],
+  },
+  {
+    op: 'POST /artist-royalties/expenses',
+    input: 'body(application/json):amount',
+    tool: 'manage_artist_expense',
+    field: 'amount',
+    wire: 'amount',
+    expect: ['minimum', 'maximum'],
+  },
+  ...['POST /artist-royalties/expenses', 'PATCH /artist-royalties/expenses/{expense}'].map(
+    (op): ConstraintBinding => ({
+      op,
+      input: 'body(application/json):artist_split_percentage',
+      tool: 'manage_artist_expense',
+      field: 'artist_split_percentage',
+      wire: 'artist_split_percentage',
+      expect: ['minimum', 'maximum'],
+    }),
+  ),
 ];
 
 /**
@@ -395,6 +489,14 @@ export const CONSTRAINT_UNPINNED: Record<
     reviewed: 'sha256:2eef2910a3ce1244',
     reviewedTool: 'sha256:ec639a773fb855e8',
     reason: 'the summary tool sends no label filter',
+  },
+  'GET /artist-royalties/statements query:filter[type]': {
+    tool: 'query_artist_royalties',
+    mode: 'not-sent',
+    reviewed: 'sha256:84a904652c8f11af',
+    reviewedTool: 'sha256:a9b93e3fdd559acc',
+    reason:
+      'no caller field sends it: the statements view sends month or quarter from the period, both reviewed values; a change to the enum reopens this entry',
   },
   'GET /releases/{release}/review-documents query:view': {
     tool: 'get_release_review',
@@ -1092,6 +1194,8 @@ export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'query_artificial_streaming.response_format': 'output projection',
   'query_financials.view': 'selects the endpoint',
   'query_financials.response_format': 'output projection',
+  'query_artist_royalties.view': 'selects the endpoint',
+  'manage_artist_expense.action': 'selects the request method',
   'download_statement.format': 'selects the download endpoint',
   'list_webhooks.view': 'selects which webhook read to run',
   'manage_webhook.action': 'selects the request method',

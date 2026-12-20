@@ -29,6 +29,10 @@ export type ToolDef = {
   description: string;
   inputShape: z.ZodRawShape;
   annotations: ToolAnnotations;
+  /** Register the input as a strict object: an unknown key is refused before the handler. */
+  strictInput?: boolean;
+  /** The arguments written to the call log; the default logs them all (redacted). */
+  logArgs?: (args: Record<string, unknown>) => Record<string, unknown>;
   handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<ApiResult<unknown>>;
 };
 
@@ -38,7 +42,7 @@ export type ToolResult = {
 };
 
 /** Hard ceiling on the serialized text of a single tool result, in characters. */
-const MAX_TOOL_TEXT = 400_000;
+export const MAX_TOOL_TEXT = 400_000;
 
 /** Set on a refusal whose open requests were too large to return, when it has no suggestion. */
 const REQUIREMENTS_TRUNCATED_SUGGESTION =

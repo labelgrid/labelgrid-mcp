@@ -163,6 +163,54 @@ describe('loadConfig fullWrites gating', () => {
   });
 });
 
+describe('loadConfig expenseCommits', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const armed = {
+    LABELGRID_ENABLE_FULL_WRITES: 'true',
+    LABELGRID_FULL_WRITES_ACK: FULL_WRITES_ACK,
+  };
+
+  it('is false by default', () => {
+    expect(loadConfig(baseEnv()).expenseCommits).toBe(false);
+    expect(loadConfig(baseEnv(armed)).expenseCommits).toBe(false);
+    expect(loadConfig({}).expenseCommits).toBe(false);
+  });
+
+  it('stays false with only the flag, and warns once', () => {
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const c = loadConfig(baseEnv({ LABELGRID_ENABLE_EXPENSE_COMMITS: 'true' }));
+    expect(c.expenseCommits).toBe(false);
+    const warnings = err.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.includes('LABELGRID_ENABLE_EXPENSE_COMMITS'));
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('is true with full writes armed and the flag', () => {
+    const c = loadConfig(baseEnv({ ...armed, LABELGRID_ENABLE_EXPENSE_COMMITS: 'true' }));
+    expect(c.fullWrites).toBe(true);
+    expect(c.expenseCommits).toBe(true);
+  });
+
+  it('is false under LABELGRID_READ_ONLY', () => {
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const c = loadConfig(
+      baseEnv({ ...armed, LABELGRID_ENABLE_EXPENSE_COMMITS: 'true', LABELGRID_READ_ONLY: 'true' }),
+    );
+    expect(c.expenseCommits).toBe(false);
+  });
+
+  it('the accounting alias warning says finance holds write tools and names LABELGRID_READ_ONLY', () => {
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    loadConfig(baseEnv({ LABELGRID_TOOLSETS: 'accounting' }));
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('manage_artist_expense');
+    expect(written).toContain('commit_artist_expense');
+    expect(written).toContain('LABELGRID_READ_ONLY=true');
+    expect(written).not.toContain('LABELGRID_ENABLE_WRITES=false');
+  });
+});
+
 describe('loadConfig toolsets', () => {
   afterEach(() => vi.restoreAllMocks());
 
