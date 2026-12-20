@@ -187,7 +187,7 @@ function renderReviewDocuments(out: Output, payload: unknown, release: string): 
     } else {
       const despite = upload.can_upload === false ? ', even though can_upload is false' : '';
       lines.push(
-        `  answerable requests (an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request${despite}; \`labelgrid review issues --release ${release}\` shows the tracks):`,
+        `  answerable requests (an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request${despite}; \`labelgrid review issues --release ${release} --json\` lists the tracks a request is about (affected_tracks); if it lists none, confirm the tracks before uploading):`,
       );
       for (const issue of issues) {
         const label =

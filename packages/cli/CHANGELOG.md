@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- With `--json`, a refused `release distribute` prints `sendback_at` and
+  `requirements` when the API sends them.
+- `labelgrid review documents` points to `labelgrid review issues --json` for
+  the tracks a request is about, and says to confirm the tracks when it lists
+  none.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
