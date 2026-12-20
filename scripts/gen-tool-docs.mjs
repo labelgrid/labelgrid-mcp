@@ -79,7 +79,41 @@ async function loadTools() {
     }
     all.push(...mod[exportName]);
   }
+  await checkAgainstCatalog(all);
   return all;
+}
+
+/**
+ * Refuses a module list that has drifted from the catalog: a tool family missing
+ * from DIST_MODULES would otherwise be left out of the table while `--check` passes.
+ */
+async function checkAgainstCatalog(listed) {
+  const rel = `${DIST}/tools/all.js`;
+  const url = pathToFileURL(resolve(new URL('.', import.meta.url).pathname, rel)).href;
+  let mod;
+  try {
+    mod = await import(url);
+  } catch {
+    console.error(`gen-tool-docs: could not import ${rel} — run \`npm run build\` first.`);
+    process.exit(1);
+  }
+  const listedNames = new Set(listed.map((t) => t.name));
+  const catalogNames = new Set(mod.allTools().map((t) => t.name));
+  const missing = [...catalogNames].filter((name) => !listedNames.has(name));
+  const extra = [...listedNames].filter((name) => !catalogNames.has(name));
+  if (missing.length > 0 || extra.length > 0) {
+    if (missing.length > 0) {
+      console.error(
+        `gen-tool-docs: tools in the catalog but not in DIST_MODULES: ${missing.join(', ')}`,
+      );
+    }
+    if (extra.length > 0) {
+      console.error(
+        `gen-tool-docs: tools in DIST_MODULES but not in the catalog: ${extra.join(', ')}`,
+      );
+    }
+    process.exit(1);
+  }
 }
 
 function escapeCell(text) {
