@@ -171,7 +171,7 @@ const manageTrackLicense: ToolDef = {
   title: 'Manage a track license',
   description:
     'Manage license documents on a track (cover or cleared sample). ' +
-    '`upload` attaches a new license — `file_path` required, `type` selects cover/sample; optional metadata fields. ' +
+    '`upload` attaches a new license — `file_path` and `type` (cover/sample) required; a cover also needs `original_track_link`, and a track holds one cover: if the upload is refused because one exists, read list_track_licenses and use `update` only to replace that file. Other metadata is optional. ' +
     '`update` replaces the file and/or metadata — `track_license_id` (from list_track_licenses) and `file_path` required. ' +
     '`delete` permanently removes a license and its file — `track_license_id` required; cannot be undone. ' +
     'Immutability-governed once the release is live.',
@@ -231,7 +231,7 @@ const distributeRelease: ToolDef = {
   gate: 'full_write',
   title: 'Distribute a release',
   description:
-    'Submit a release to the stores/outlets — the FINAL action that sends it out; run_release_checks (check validate) should pass first. The server enforces the account’s weekly submission limit. Reuse the SAME idempotency_key when retrying an unobserved call; without one each call is a new submission. On proof_documents_required, any one listed proof answers each details entry: review_document → upload_review_document (with review_issue_id); track_license → manage_track_license.',
+    'Submit a release to the stores/outlets — the FINAL action that sends it out; run_release_checks (check validate) should pass first. The server enforces the account’s weekly submission limit. Reuse the SAME idempotency_key when retrying an unobserved call; without one each call is a new submission. A 422 proof_documents_required carries sendback_at (latest send-back) and requirements, one per request code: {code, issue_ids, missing, document_types}. For each, add new proof covering every track the request is about (affected_tracks of each issue in get_release_review view issues; if none are listed, ask, do not guess): upload_review_document with review_issue_id from issue_ids, a type from document_types (empty: no document answers it) and track_ids of the tracks the file covers, or, if missing lists track_license, manage_track_license on each such track. Branch on error code and requirements, not message.',
   inputShape: { release_id: releaseId, idempotency_key: idempotencyKey },
   annotations: { destructiveHint: true },
   handler: (args, { client }) =>

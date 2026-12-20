@@ -40,6 +40,10 @@ export type ToolResult = {
 /** Hard ceiling on the serialized text of a single tool result, in characters. */
 const MAX_TOOL_TEXT = 400_000;
 
+/** Set on a refusal whose open requests were too large to return, when it has no suggestion. */
+const REQUIREMENTS_TRUNCATED_SUGGESTION =
+  'The open requests were too large to return. Read them with get_release_review (view issues and view documents); do not repeat this call to retrieve them.';
+
 /** Maps an {@link ApiResult} to an MCP tool result: pretty JSON, error flagged. */
 export function toToolResult(r: ApiResult<unknown>): ToolResult {
   if ('data' in r) {
@@ -92,7 +96,7 @@ export function toToolResult(r: ApiResult<unknown>): ToolResult {
       return { content: [{ type: 'text', text: withoutIssuesText }], isError: true };
     }
   }
-  // Bound raw fields before encoding. Four string prefixes of at most 8,000 code units
+  // Bound raw fields before encoding. Five string prefixes of at most 8,000 code units
   // leave room even when JSON escaping expands each code unit to six characters.
   const compact: ApiError = {
     code: boundDiagnostic(bounded.code),
@@ -105,7 +109,26 @@ export function toToolResult(r: ApiResult<unknown>): ToolResult {
     errors_structured: bounded.errors_structured,
     details: bounded.details,
     blocking_issues: bounded.blocking_issues,
+    sendback_at:
+      bounded.sendback_at === undefined
+        ? undefined
+        : typeof bounded.sendback_at === 'string'
+          ? boundDiagnostic(bounded.sendback_at)
+          : '[truncated]',
   };
+  // The open requests are what a caller needs to recover: kept whole whenever they fit.
+  if (bounded.requirements !== undefined) {
+    const withRequirementsText = JSON.stringify(
+      { error: { ...compact, requirements: bounded.requirements } },
+      null,
+      2,
+    );
+    if (withRequirementsText.length <= MAX_TOOL_TEXT) {
+      return { content: [{ type: 'text', text: withRequirementsText }], isError: true };
+    }
+    compact.requirements = '[truncated]';
+    if (compact.suggestion === undefined) compact.suggestion = REQUIREMENTS_TRUNCATED_SUGGESTION;
+  }
   return {
     content: [{ type: 'text', text: JSON.stringify({ error: compact }, null, 2) }],
     isError: true,
