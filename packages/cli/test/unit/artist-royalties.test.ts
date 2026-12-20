@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { ARTIST_ROYALTIES_ACCESS_HINT, type ApiResult } from '@labelgrid/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  Buf,
   type ExchangeReply,
   type RunResult,
   TEST_TOKEN,
@@ -108,12 +109,20 @@ function writes(r: RunResult): number {
   return r.calls.filter((c) => c.method === 'exchange').length;
 }
 
-/** A stub whose GET of the expense returns `preview` and whose PATCH returns `committed`. */
-function commitStub(preview: ApiResult<unknown>, committed?: ApiResult<unknown>) {
+/**
+ * A stub whose GETs of the expense return `preview` (a list answers each read
+ * in turn, its last entry repeated) and whose PATCH returns `committed`.
+ */
+function commitStub(
+  preview: ApiResult<unknown> | Array<ApiResult<unknown>>,
+  committed?: ApiResult<unknown>,
+) {
+  const reads = Array.isArray(preview) ? preview : [preview];
+  let n = 0;
   return makeStubClient({
     resultFor: (method, path) => {
       if (path !== EXPENSE_PATH) return undefined;
-      if (method === 'get') return preview;
+      if (method === 'get') return reads[Math.min(n++, reads.length - 1)];
       if (method === 'patch') return committed;
       return undefined;
     },
@@ -279,6 +288,48 @@ describe('artist-royalties reads', () => {
     expect(r.stdout).toContain('E0041');
   });
 
+  it('expense prints API text escaped, and --json prints it as sent', async () => {
+    const description = 'A\nB\x1b[31mC\u202eD';
+    const clientCfg = { result: { data: { ...EXPENSE, description } } };
+    const human = await run(ar('expense', String(EXPENSE_ID)), { clientCfg });
+    expect(human.code).toBe(0);
+    expect(human.stdout).toContain('A\\x0aB\\x1b[31mC\\u{202e}D');
+    expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(human.stdout.replaceAll('\n', ''))).toBe(false);
+
+    const asJson = await run(['--json', ...ar('expense', String(EXPENSE_ID))], { clientCfg });
+    expect(asJson.code).toBe(0);
+    expect((JSON.parse(asJson.stdout) as { description: string }).description).toBe(description);
+  });
+
+  it('expense prints an API error message escaped', async () => {
+    const message = 'A\nB\x1b[31mC\u202eD';
+    const r = await run(ar('expense', String(EXPENSE_ID)), {
+      clientCfg: { result: { error: { code: 'NOT_FOUND', message, status: 404 } } },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('A\\x0aB\\x1b[31mC\\u{202e}D');
+    expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(r.stderr.replaceAll('\n', ''))).toBe(false);
+  });
+
+  it('an oversize statement names the PDF download, not paging', async () => {
+    const r = await run(ar('statement', ACCOUNT, '--period', MONTH), {
+      clientCfg: {
+        result: {
+          error: {
+            code: 'RESPONSE_TOO_LARGE',
+            message:
+              'The response body exceeds the limit. Narrow the request with pagination or filters.',
+            status: 200,
+          },
+        },
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('RESPONSE_TOO_LARGE');
+    expect(r.stderr).toContain('download-statement');
+    expect(r.stderr).not.toContain('pagination');
+  });
+
   it('statement without --period is a usage error', async () => {
     expectUsage(await run(ar('statement', ACCOUNT)), '--period');
   });
@@ -319,6 +370,16 @@ describe('artist-royalties reads', () => {
       expectUsage(await run(ar('delete-expense', id, '--yes')));
       expectUsage(await run(ar('commit-expense', id, '--yes')));
     }
+  });
+
+  it('a --token value is masked in a usage error', async () => {
+    const secret = 'tok-secret-value-123456';
+    const r = await run(ar('account', secret, '--token', secret));
+    expect(r.code).toBe(2);
+    expect(r.stderr).not.toContain(secret);
+    const inline = await run(ar('account', secret, `--token=${secret}`));
+    expect(inline.code).toBe(2);
+    expect(inline.stderr).not.toContain(secret);
   });
 
   it('--json prints a 15-digit balance digit for digit', async () => {
@@ -513,6 +574,20 @@ describe('artist-royalties download-statement', () => {
     }
   });
 
+  it('with --force, a PDF that ends after its signature replaces nothing', async () => {
+    const d = mkdtempSync(join(dir, 'pdf-short-'));
+    const out = join(d, 'statement.pdf');
+    writeFileSync(out, 'old statement');
+    const r = await run(
+      ar('download-statement', ACCOUNT, '--period', MONTH, '--out', out, '--force'),
+      { clientCfg: { rawResponse: () => pdf('%PDF-') } },
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('DOWNLOAD_FAILED');
+    expect(readFileSync(out, 'utf8')).toBe('old statement');
+    expect(readdirSync(d)).toEqual(['statement.pdf']);
+  });
+
   it('with --force, a real PDF replaces the file', async () => {
     const d = mkdtempSync(join(dir, 'pdf-replace-'));
     const out = join(d, 'statement.pdf');
@@ -546,7 +621,11 @@ describe('artist-royalties expense writes', () => {
         '--idempotency-key',
         KEY,
       ),
-      { clientCfg: { exchange: () => created(EXPENSE) } },
+      {
+        clientCfg: {
+          exchange: () => created({ ...EXPENSE, amount: 100.5, artist_split_percentage: 50 }),
+        },
+      },
     );
     expect(r.code).toBe(0);
     expect(r.calls).toHaveLength(1);
@@ -568,7 +647,7 @@ describe('artist-royalties expense writes', () => {
 
     const onRelease = await run(
       ar(...CREATE, '--amount', '20', '--release', RELEASE, '--idempotency-key', KEY),
-      { clientCfg: { exchange: () => created(RELEASE_EXPENSE) } },
+      { clientCfg: { exchange: () => created({ ...RELEASE_EXPENSE, amount: 20 }) } },
     );
     expect(onRelease.code).toBe(0);
     expect(exchangeOpts(onRelease).body).toStrictEqual({
@@ -608,6 +687,66 @@ describe('artist-royalties expense writes', () => {
     const sentKey = exchangeOpts(lost).idempotencyKey as string;
     expect(sentKey).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
     expect(lost.stderr).toMatch(new RegExp(`^idempotency key: ${sentKey}`, 'm'));
+    const outcome = lost.stderr.split('\n').find((l) => l.startsWith('UNKNOWN_OUTCOME'));
+    expect(outcome).toBeDefined();
+    expect(outcome).toContain('labelgrid artist-royalties expenses');
+    expect(outcome).toContain('same idempotency key');
+  });
+
+  it('create-expense tells a lost create to search every page, not only uncommitted', async () => {
+    const r = await run(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      clientCfg: {
+        exchange: () => ({
+          result: { error: { code: 'NETWORK_ERROR', message: 'x', status: 0 } },
+          status: 0,
+        }),
+      },
+    });
+    expect(r.code).toBe(1);
+    const keyLine = r.stderr.split('\n').find((l) => l.startsWith('idempotency key:'));
+    expect(keyLine).toBeDefined();
+    expect(keyLine).toContain('every page');
+    expect(keyLine).not.toContain('--status uncommitted');
+  });
+
+  it('create-expense sends nothing until the key is on stderr', async () => {
+    let shown = false;
+    const late = new Buf();
+    late.write = (chunk: string, done?: (err?: Error | null) => void): boolean => {
+      late.chunks.push(chunk);
+      setTimeout(() => {
+        shown = true;
+        done?.();
+      }, 20);
+      return false;
+    };
+    let shownAtRequest: boolean | undefined;
+    const r = await runReal(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      env: ENV,
+      stderr: late,
+      fetch: () => {
+        shownAtRequest = shown;
+        return json(EXPENSE, 201);
+      },
+    });
+    expect(r.code).toBe(0);
+    expect(shownAtRequest).toBe(true);
+
+    const broken = new Buf();
+    broken.write = (chunk: string, done?: (err?: Error | null) => void): boolean => {
+      broken.chunks.push(chunk);
+      if (chunk.startsWith('idempotency key:')) done?.(new Error('EPIPE'));
+      else done?.();
+      return false;
+    };
+    const refused = await runReal(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      env: ENV,
+      stderr: broken,
+      fetch: () => json(EXPENSE, 201),
+    });
+    expect(refused.fetches).toHaveLength(0);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain('KEY_NOT_SHOWN');
   });
 
   it('create-expense prints a receipt for a marked replay', async () => {
@@ -785,6 +924,40 @@ describe('artist-royalties expense writes', () => {
     expect(exchangeOpts(r).body).toStrictEqual({ release_id: 'R1', account_id: null });
   });
 
+  it('update-expense --clear-account on a response that shows only the id is UNKNOWN_OUTCOME', async () => {
+    const r = await run(ar('update-expense', String(EXPENSE_ID), '--clear-account'), {
+      clientCfg: { result: { data: { id: EXPENSE_ID } } },
+    });
+    expect(writes(r)).toBe(1);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+  });
+
+  it('update-expense --clear-split and --clear-description send null', async () => {
+    const split = await run(ar('update-expense', String(EXPENSE_ID), '--clear-split'), {
+      clientCfg: { result: { data: { ...EXPENSE, artist_split_percentage: null } } },
+    });
+    expect(split.code).toBe(0);
+    expect(exchangeOpts(split).body).toStrictEqual({ artist_split_percentage: null });
+
+    const description = await run(ar('update-expense', String(EXPENSE_ID), '--clear-description'), {
+      clientCfg: { result: { data: { ...EXPENSE, description: null } } },
+    });
+    expect(description.code).toBe(0);
+    expect(exchangeOpts(description).body).toStrictEqual({ description: null });
+
+    expectUsage(
+      await run(ar('update-expense', String(EXPENSE_ID), '--split', '5', '--clear-split')),
+      '--clear-split',
+    );
+    expectUsage(
+      await run(
+        ar('update-expense', String(EXPENSE_ID), '--description', 'x', '--clear-description'),
+      ),
+      '--clear-description',
+    );
+  });
+
   it('update-expense: --account with --clear-account is a usage error', async () => {
     expectUsage(
       await run(ar('update-expense', String(EXPENSE_ID), '--account', ACCOUNT, '--clear-account')),
@@ -868,8 +1041,10 @@ describe('artist-royalties commit-expense', () => {
       stub: commitStub({ data: EXPENSE }, COMMITTED),
     });
     expect(confirmed.code).toBe(0);
-    expect(confirmed.calls.map((c) => c.method)).toEqual(['get', 'exchange']);
-    expect(confirmed.calls[1].args).toStrictEqual([
+    // Read, confirm, read again to compare, then commit.
+    expect(confirmed.calls.map((c) => c.method)).toEqual(['get', 'get', 'exchange']);
+    expect(confirmed.calls[1].args[0]).toBe(EXPENSE_PATH);
+    expect(confirmed.calls[2].args).toStrictEqual([
       'PATCH',
       EXPENSE_PATH,
       { body: { commit: true } },
@@ -937,6 +1112,12 @@ describe('artist-royalties commit-expense', () => {
       ],
       ['account_id differs from the account', { data: accountMismatch }],
       ['release_id differs from the release', { data: releaseMismatch }],
+      [
+        'an account_id with no account object',
+        { data: { ...RELEASE_EXPENSE, account_id: ACCOUNT, account: null } },
+      ],
+      ['account_id absent on a release expense', { data: without(RELEASE_EXPENSE, 'account_id') }],
+      ['an account that is not an object', { data: { ...RELEASE_EXPENSE, account: 'x' } }],
     ];
     for (const [name, preview] of cases) {
       const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
@@ -981,16 +1162,88 @@ describe('artist-royalties commit-expense', () => {
     expect(writes(r)).toBe(0);
   });
 
-  it('commit-expense reports a term that changed between the preview and the commit', async () => {
+  it('commit-expense shows an escaped artist name on an account expense', async () => {
+    const name = 'A\nB\x1b[31mC\u202eD';
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: '',
+      stub: commitStub({
+        data: { ...EXPENSE, account: { account_number: ACCOUNT, artist: { id: 5, name } } },
+      }),
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('Type y to confirm');
+    expect(r.stderr).toContain('A\\x0aB\\x1b[31mC\\u{202e}D');
+    expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(r.stderr.replaceAll('\n', ''))).toBe(false);
+    expect(r.stderr.split('\n').some((l) => l.startsWith('B'))).toBe(false);
+    expect(writes(r)).toBe(0);
+  });
+
+  /** The stderr line that names a changed field and both of its values. */
+  function changedLine(stderr: string, field: string, was: string, now: string) {
+    return stderr
+      .split('\n')
+      .find((l) => l.includes(`${field} changed`) && l.includes(was) && l.includes(now));
+  }
+
+  it('commit-expense commits nothing when the expense changed after the preview', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub([{ data: EXPENSE }, { data: { ...EXPENSE, amount: 500 } }], {
+        data: { ...EXPENSE, committed: true, amount: 500 },
+      }),
+    });
+    expect(writes(r)).toBe(0);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('PREVIEW_STALE');
+    expect(changedLine(r.stderr, 'amount', '100', '500')).toBeDefined();
+  });
+
+  it('commit-expense commits nothing when the account changed after the preview', async () => {
+    const otherAccount = {
+      ...EXPENSE,
+      account_id: OTHER_ACCOUNT,
+      account: { account_number: OTHER_ACCOUNT, artist: { id: 6, name: 'Bea' } },
+    };
+    const toOther = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub([{ data: EXPENSE }, { data: otherAccount }], COMMITTED),
+    });
+    expect(writes(toOther)).toBe(0);
+    expect(toOther.code).toBe(1);
+    expect(toOther.stderr).toContain('PREVIEW_STALE');
+    expect(changedLine(toOther.stderr, 'account_id', ACCOUNT, OTHER_ACCOUNT)).toBeDefined();
+
+    const toRelease = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub([{ data: EXPENSE }, { data: RELEASE_EXPENSE }], COMMITTED),
+    });
+    expect(writes(toRelease)).toBe(0);
+    expect(toRelease.code).toBe(1);
+    expect(toRelease.stderr).toContain('PREVIEW_STALE');
+    expect(changedLine(toRelease.stderr, 'account_id', ACCOUNT, 'not set')).toBeDefined();
+  });
+
+  it('commit-expense fails when the committed record differs from the preview', async () => {
     const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
       answer: 'y',
       stub: commitStub({ data: EXPENSE }, { data: { ...EXPENSE, committed: true, amount: 500 } }),
     });
     expect(writes(r)).toBe(1);
-    const changed = r.stderr
-      .split('\n')
-      .find((l) => l.includes('amount') && l.includes('100') && l.includes('500'));
-    expect(changed).toBeDefined();
+    expect(r.code).toBe(1);
+    expect(changedLine(r.stderr, 'amount', '100', '500')).toBeDefined();
+    expect(r.stderr).toContain(
+      `COMMITTED_WITH_CHANGES: expense ${EXPENSE_ID} is committed; its terms differ from the preview.`,
+    );
+  });
+
+  it('commit-expense --yes prints API text escaped', async () => {
+    const description = 'A\nB\x1b[31mC\u202eD';
+    const r = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
+      stub: commitStub({ data: EXPENSE }, { data: { ...EXPENSE, committed: true, description } }),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('A\\x0aB\\x1b[31mC\\u{202e}D');
+    expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(r.stdout.replaceAll('\n', ''))).toBe(false);
   });
 
   it('commit-expense with a lost response fails with UNKNOWN_OUTCOME and says to read the expense', async () => {

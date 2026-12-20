@@ -24,7 +24,22 @@ import { resolveDeps, resolveToken } from './context.js';
 import { CliError, redactToken, scrubErrorMessage } from './errors.js';
 import { VERSION } from './version.js';
 
-export function buildProgram(deps: CliDeps = {}): Command {
+/** Every value given to `--token` in argv, as `--token <v>` or `--token=<v>`. */
+function argvTokens(argv: string[]): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--token' && i + 1 < argv.length) values.push(argv[i + 1]);
+    else if (arg.startsWith('--token=')) values.push(arg.slice('--token='.length));
+  }
+  return values.filter((v) => v.length > 0);
+}
+
+/**
+ * The program. `argvSecrets` are values masked from commander's own error
+ * output, besides the resolved token (a `--token` given on the command line).
+ */
+export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Command {
   const resolved = resolveDeps(deps);
   // The token to redact from commander's own error output. Resolved lazily on
   // first error write (env + stored token) so the happy path stays store-read-free.
@@ -54,7 +69,13 @@ export function buildProgram(deps: CliDeps = {}): Command {
     .exitOverride()
     .configureOutput({
       writeOut: (s) => resolved.stdout.write(s),
-      writeErr: (s) => resolved.stderr.write(redactToken(s, redactionToken())),
+      writeErr: (s) =>
+        resolved.stderr.write(
+          argvSecrets.reduce(
+            (text, secret) => redactToken(text, secret),
+            redactToken(s, redactionToken()),
+          ),
+        ),
     });
 
   registerAuth(program, resolved);
@@ -105,7 +126,7 @@ function addGlobalFlags(cmd: Command): void {
  */
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
   const resolved = resolveDeps(deps);
-  const program = buildProgram(deps);
+  const program = buildProgram(deps, argvTokens(argv));
   try {
     await program.parseAsync(argv, { from: 'user' });
     return 0;

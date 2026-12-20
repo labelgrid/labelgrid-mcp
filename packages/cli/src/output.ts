@@ -10,8 +10,23 @@
 
 import type { ApiError } from '@labelgrid/core';
 
-/** A minimal writable sink (process.stdout/stderr or a test buffer). */
-export type Sink = { write(chunk: string): unknown };
+/**
+ * A minimal writable sink (process.stdout/stderr or a test buffer). `done`,
+ * when given, is called once the chunk is written, with an error if it could
+ * not be.
+ */
+export type Sink = { write(chunk: string, done?: (err?: Error | null) => void): unknown };
+
+/** Writes a chunk and resolves once the sink reports it written; rejects on its error. */
+export function writeAndWait(sink: Sink, text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    try {
+      sink.write(text, (err) => (err ? reject(err) : resolve()));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
 
 export type Output = {
   json: boolean;

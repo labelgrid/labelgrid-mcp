@@ -148,6 +148,8 @@ export type AuthenticatedDownloadOpts = {
   requireBytes?: boolean;
   /** The file must start with these bytes, checked before it is moved into place. */
   signature?: Buffer;
+  /** These bytes must follow the signature within the file's last 1024 bytes. */
+  trailer?: Buffer;
   /** Prints an error and ends the command (defaults to the plain error line). */
   fail?: (error: ApiError) => never;
 };
@@ -198,10 +200,11 @@ export async function saveAuthenticatedDownload(
     res.body,
     force,
     progress.onProgress,
-    opts.requireBytes === true || opts.signature !== undefined
+    opts.requireBytes === true || opts.signature !== undefined || opts.trailer !== undefined
       ? {
           requireBytes: opts.requireBytes,
           signature: opts.signature,
+          trailer: opts.trailer,
           sourceError: TRANSFER_STOPPED,
         }
       : {},

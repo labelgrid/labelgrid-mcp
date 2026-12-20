@@ -23,6 +23,7 @@ import {
   commitArtistExpense,
   createArtistExpense,
   deleteArtistExpense,
+  isArtistAccountId,
   statementPeriodType,
   updateArtistExpense,
   withAccessHint,
@@ -34,7 +35,7 @@ import { buildContext } from '../context.js';
 import { displayText } from '../display.js';
 import { validateOutPath } from '../downloads.js';
 import { apiFailure } from '../errors.js';
-import { printApiError, printData, scrubSecrets } from '../output.js';
+import { printData, scrubSecrets, writeAndWait } from '../output.js';
 import {
   requireAccountId,
   requireDecimal,
@@ -48,12 +49,13 @@ const GROUP = 'labelgrid artist-royalties';
 
 const READ_BACK: ExpenseReadBack = {
   one: (id) => `\`${GROUP} expense ${id}\``,
-  list: `\`${GROUP} expenses --status uncommitted\``,
+  list: `\`${GROUP} expenses\` (every page; without --status)`,
 };
 
 const AMOUNT_RULES = { maxDecimals: 2, min: -99999999.99, max: 99999999.99, nonZero: true };
 const SPLIT_RULES = { maxDecimals: 2, min: 0, max: 100 };
 const PDF_SIGNATURE = Buffer.from('%PDF-', 'latin1');
+const PDF_TRAILER = Buffer.from('%%EOF', 'latin1');
 
 /** The terms a commit preview shows and compares with the committed record. */
 const TERMS = [
@@ -67,21 +69,45 @@ const TERMS = [
 
 /**
  * Prints a structured error, then (outside `--json`) its suggestion on its
- * own line, and ends the command with exit 1.
+ * own line, and ends the command with exit 1. The stderr lines show API text
+ * escaped; the `--json` error on stdout is the error as received.
  */
 function fail(ctx: CommandContext, error: ApiError): never {
-  printApiError(ctx.out, error);
-  if (!ctx.out.json && error.suggestion !== undefined) {
-    ctx.out.stderr.write(`${scrubSecrets(error.suggestion, ctx.out.secrets)}\n`);
+  const { stderr, stdout, secrets } = ctx.out;
+  stderr.write(
+    `${scrubSecrets(`${displayText(error.code)}: ${displayText(error.message)}`, secrets)}\n`,
+  );
+  if (ctx.out.json) {
+    stdout.write(`${scrubSecrets(JSON.stringify({ error }, null, 2), secrets)}\n`);
+  } else if (error.suggestion !== undefined) {
+    stderr.write(`${scrubSecrets(displayText(error.suggestion), secrets)}\n`);
   }
   throw apiFailure();
 }
 
-/** Prints a result's data, or fails with its error (a 401 gains the access advice). */
+/** A copy of API data with every string value and key escaped for a person. */
+function escapedCopy(value: unknown): unknown {
+  if (typeof value === 'string') return displayText(value);
+  if (Array.isArray(value)) return value.map(escapedCopy);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        displayText(k),
+        escapedCopy(v),
+      ]),
+    );
+  }
+  return value;
+}
+
+/**
+ * Prints a result's data (escaped outside `--json`), or fails with its error
+ * (a 401 gains the access advice). Returns the data as received.
+ */
 function show(ctx: CommandContext, result: ApiResult<unknown>): unknown {
   const checked = withAccessHint(result);
   if ('error' in checked) fail(ctx, checked.error);
-  printData(ctx.out, checked.data);
+  printData(ctx.out, ctx.out.json ? checked.data : escapedCopy(checked.data));
   return checked.data;
 }
 
@@ -142,7 +168,7 @@ function provePreview(data: unknown, expenseId: number): Preview | { lacks: stri
   if (account !== undefined) {
     const number = account.account_number;
     if (
-      typeof number !== 'string' ||
+      !isArtistAccountId(number) ||
       typeof expense.account_id !== 'string' ||
       number.toLowerCase() !== expense.account_id.toLowerCase()
     ) {
@@ -153,11 +179,16 @@ function provePreview(data: unknown, expenseId: number): Preview | { lacks: stri
       recipient: { kind: 'account', number, artist: record(account.artist)?.name },
     };
   }
+  // A release expense only when the record says plainly that it has no account.
+  if (expense.account !== null || expense.account_id !== null) {
+    return { lacks: 'an account_id that matches its account' };
+  }
   const release = record(expense.release);
   if (release === undefined) return { lacks: 'an account or a release' };
   const publicId = release.public_id;
   if (
     typeof publicId !== 'string' ||
+    !RELEASE_REF_PATTERN.test(publicId) ||
     expense.release_id === null ||
     expense.release_id === undefined ||
     String(expense.release_id) !== publicId
@@ -198,24 +229,51 @@ function sameTerm(field: (typeof TERMS)[number], before: unknown, after: unknown
   return JSON.stringify(before ?? null) === JSON.stringify(after ?? null);
 }
 
-/** Names, on stderr, each term that differs between the preview and the committed record. */
+/**
+ * Names, on stderr, each term that differs between the preview and a later
+ * record (`when` says which), and returns how many differ.
+ */
 function reportChangedTerms(
   ctx: CommandContext,
   before: Record<string, unknown>,
   after: unknown,
-): void {
-  const committed = record(after);
-  if (committed === undefined) return;
+  when: string,
+): number {
+  const later = record(after);
+  if (later === undefined) return 0;
+  let changed = 0;
   for (const field of TERMS) {
-    if (!sameTerm(field, before[field], committed[field])) {
+    if (!sameTerm(field, before[field], later[field])) {
+      changed += 1;
       ctx.out.stderr.write(
         scrubSecrets(
-          `${field} changed between the preview and the commit: was ${term(before[field])}, now ${term(committed[field])}.\n`,
+          `${field} changed ${when}: was ${term(before[field])}, now ${term(later[field])}.\n`,
           ctx.out.secrets,
         ),
       );
     }
   }
+  return changed;
+}
+
+/** The recipient as one comparable value: its kind and its identifier. */
+function recipientKey(r: Recipient): string {
+  return r.kind === 'account' ? `account:${r.number.toLowerCase()}` : `release:${r.publicId}`;
+}
+
+/** Reads the expense and proves it as a preview, or fails with what it lacks. */
+async function readPreview(ctx: CommandContext, expenseId: number): Promise<Preview> {
+  const read = withAccessHint(await ctx.client.get(artistRoyaltyPaths.expense(expenseId)));
+  if ('error' in read) fail(ctx, read.error);
+  const proved = provePreview(read.data, expenseId);
+  if ('lacks' in proved) {
+    fail(ctx, {
+      code: 'PREVIEW_INCOMPLETE',
+      message: `The expense read before the commit does not show ${proved.lacks}, so nothing was committed. Read it with ${READ_BACK.one(expenseId)}.`,
+      status: 0,
+    });
+  }
+  return proved;
 }
 
 type ExpenseFlags = {
@@ -348,6 +406,7 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
       if ('error' in result && result.error.code === 'RESPONSE_TOO_LARGE') {
         fail(ctx, {
           ...result.error,
+          message: 'The statement is over the response size limit.',
           suggestion: `Download it as a PDF instead: ${GROUP} download-statement ${account} --period ${opts.period} --out <absolute path>.`,
         });
       }
@@ -380,6 +439,7 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
             mediaType: 'application/pdf',
             requireBytes: true,
             signature: PDF_SIGNATURE,
+            trailer: PDF_TRAILER,
             fail: (error) => fail(ctx, accessHintError(error)),
           },
         );
@@ -506,12 +566,21 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
       }
       const ctx = context(resolved, cmd);
       const key = opts.idempotencyKey ?? randomUUID();
-      ctx.out.stderr.write(
-        scrubSecrets(
-          `idempotency key: ${key}. If the outcome is unclear, look for the expense with ${READ_BACK.list} first, and retry only with the same --idempotency-key, flags and token.\n`,
-          ctx.out.secrets,
-        ),
-      );
+      try {
+        await writeAndWait(
+          ctx.out.stderr,
+          scrubSecrets(
+            `idempotency key: ${key}. If the outcome is unclear, send the same create again within 24 hours with this --idempotency-key and the same flags and token; after that, look for the expense with ${READ_BACK.list}.\n`,
+            ctx.out.secrets,
+          ),
+        );
+      } catch {
+        fail(ctx, {
+          code: 'KEY_NOT_SHOWN',
+          message: 'The idempotency key could not be written to stderr, so nothing was sent.',
+          status: 0,
+        });
+      }
       show(ctx, await createArtistExpense(ctx.client, body, key, READ_BACK));
     });
 
@@ -526,11 +595,18 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
     .option('--release <release>', 'a release id or public id')
     .option('--clear-release', 'remove the release')
     .option('--split <percent>', 'artist split percentage, 0 to 100')
+    .option('--clear-split', 'remove the split percentage')
     .option('--description <text>', 'description')
+    .option('--clear-description', 'remove the description')
     .action(
       async (
         id: string,
-        opts: ExpenseFlags & { clearAccount?: boolean; clearRelease?: boolean },
+        opts: ExpenseFlags & {
+          clearAccount?: boolean;
+          clearRelease?: boolean;
+          clearSplit?: boolean;
+          clearDescription?: boolean;
+        },
         cmd: Command,
       ) => {
         const expenseId = requireExpenseId(cmd, 'id', id);
@@ -540,9 +616,17 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
         if (opts.release !== undefined && opts.clearRelease === true) {
           cmd.error('Pass --release or --clear-release, not both.');
         }
+        if (opts.split !== undefined && opts.clearSplit === true) {
+          cmd.error('Pass --split or --clear-split, not both.');
+        }
+        if (opts.description !== undefined && opts.clearDescription === true) {
+          cmd.error('Pass --description or --clear-description, not both.');
+        }
         const body = expenseBody(cmd, opts);
         if (opts.clearAccount === true) body.account_id = null;
         if (opts.clearRelease === true) body.release_id = null;
+        if (opts.clearSplit === true) body.artist_split_percentage = null;
+        if (opts.clearDescription === true) body.description = null;
         if (Object.keys(body).length === 0) {
           cmd.error(
             `Pass at least one field to change. To commit an expense, use \`${GROUP} commit-expense\`.`,
@@ -566,24 +650,14 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
   group
     .command('commit-expense <id>')
     .description(
-      "Commit an artist expense as stored: applies it to the artist's balance and cannot be undone. Reads it and prompts first; --yes sends the commit directly, without the read or the prompt",
+      "Commit an artist expense as stored: applies it to the artist's balance and cannot be undone. Reads it and prompts first, then reads it again and stops if its terms changed, which narrows but does not close the window before the commit; --yes sends the commit directly, without the reads or the prompt",
     )
     .action(async (id: string, _opts: unknown, cmd: Command) => {
       const expenseId = requireExpenseId(cmd, 'id', id);
       const ctx = context(resolved, cmd);
       let preview: Preview | undefined;
       if (!ctx.yes) {
-        const read = withAccessHint(await ctx.client.get(artistRoyaltyPaths.expense(expenseId)));
-        if ('error' in read) fail(ctx, read.error);
-        const proved = provePreview(read.data, expenseId);
-        if ('lacks' in proved) {
-          fail(ctx, {
-            code: 'PREVIEW_INCOMPLETE',
-            message: `The expense read before the commit does not show ${proved.lacks}, so nothing was committed. Read it with ${READ_BACK.one(expenseId)}.`,
-            status: 0,
-          });
-        }
-        preview = proved;
+        preview = await readPreview(ctx, expenseId);
         printTerms(ctx, expenseId, preview);
         await confirmOrAbort(
           ctx.out,
@@ -591,8 +665,39 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
           false,
           ctx.readLine,
         );
+        // Read again and compare: a change during the prompt stops the commit.
+        // The commit itself carries no precondition, so this narrows the
+        // window; it does not close it.
+        const current = await readPreview(ctx, expenseId);
+        let changed = reportChangedTerms(
+          ctx,
+          preview.expense,
+          current.expense,
+          'after the preview',
+        );
+        if (changed === 0 && recipientKey(current.recipient) !== recipientKey(preview.recipient)) {
+          changed = 1;
+          ctx.out.stderr.write('the recipient changed after the preview.\n');
+        }
+        if (changed > 0) {
+          fail(ctx, {
+            code: 'PREVIEW_STALE',
+            message:
+              'The expense changed after the preview, so nothing was committed. Run the command again to see its current terms.',
+            status: 0,
+          });
+        }
       }
       const committed = show(ctx, await commitArtistExpense(ctx.client, expenseId, READ_BACK));
-      if (preview !== undefined) reportChangedTerms(ctx, preview.expense, committed);
+      if (
+        preview !== undefined &&
+        reportChangedTerms(ctx, preview.expense, committed, 'between the preview and the commit') >
+          0
+      ) {
+        ctx.out.stderr.write(
+          `COMMITTED_WITH_CHANGES: expense ${expenseId} is committed; its terms differ from the preview.\n`,
+        );
+        throw apiFailure();
+      }
     });
 }

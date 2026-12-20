@@ -13,8 +13,9 @@ export const TEST_TOKEN = 'tok-test-value-abc123';
 
 export class Buf {
   chunks: string[] = [];
-  write(chunk: string): boolean {
+  write(chunk: string, done?: (err?: Error | null) => void): boolean {
     this.chunks.push(chunk);
+    done?.();
     return true;
   }
   get text(): string {
@@ -193,6 +194,8 @@ export type RealRunOpts = {
   readLine?: () => Promise<string>;
   /** Replaces re-sending a caught signal to the process (default: a recorder). */
   resendSignal?: (signal: NodeJS.Signals) => void;
+  /** Replaces the stderr buffer (e.g. one whose write calls back late). */
+  stderr?: Buf;
   /**
    * Answers every request the REAL core client sends. `io` exposes the output
    * buffers so a test can assert what was printed before the request left.
@@ -218,7 +221,7 @@ export type RealRunResult = {
  */
 export async function runReal(argv: string[], opts: RealRunOpts): Promise<RealRunResult> {
   const stdout = new Buf();
-  const stderr = new Buf();
+  const stderr = opts.stderr ?? new Buf();
   const fetches: FetchCall[] = [];
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();

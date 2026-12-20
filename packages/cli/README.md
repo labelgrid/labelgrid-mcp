@@ -174,9 +174,9 @@ labelgrid royalties breakdown --group-by release,dsp --filter start_date=2026-01
 
 Reads: `accounts`, `account <account>`, `statements`, `statement <account> --period <p>`, `download-statement <account> --period <p> --out <path>`, `transactions --account <account>`, `expenses` (`--status committed|uncommitted`), `expense <id>`. An account is its `account_number` (a UUID); a period is `YYYY-MM` or a quarter such as `Q12026`. `expenses --account` also lists expenses on releases that artist appears on. `download-statement` saves only a PDF.
 
-Writes: `create-expense`, `update-expense <id>` (only the flags given are sent; `--clear-account` / `--clear-release` remove one), `delete-expense <id>`, `commit-expense <id>`. Expenses can be created, edited and deleted until they are committed. Committing applies an expense to the artist's balance and cannot be undone: its `account` receives it, or with no account, the artists on its release as they are when the commit is posted. `commit-expense` reads the expense, shows its terms and the recipient, and then prompts.
+Writes: `create-expense`, `update-expense <id>` (only the flags given are sent; `--clear-account`, `--clear-release`, `--clear-split` and `--clear-description` each remove one), `delete-expense <id>`, `commit-expense <id>`. Expenses can be created, edited and deleted until they are committed. Committing applies an expense to the artist's balance and cannot be undone: its `account` receives it, or with no account, the artists on its release as they are when the commit is posted. `commit-expense` reads the expense, shows its terms and the recipient, and then prompts. After you confirm, it reads the expense again and commits nothing if a term or the recipient changed (`PREVIEW_STALE`). This narrows the window between the preview and the commit; it does not close it, so the commit can still apply a change made in that moment. When the committed record differs from the preview, the command names each change and ends with `COMMITTED_WITH_CHANGES` (exit 1).
 
-`create-expense` prints its idempotency key before the request. If the outcome is unclear, look for the expense with `labelgrid artist-royalties expenses --status uncommitted` first, and retry only with the same `--idempotency-key`, flags and token.
+`create-expense` waits until its idempotency key is written to stderr before sending the request; if the key cannot be written, nothing is sent (`KEY_NOT_SHOWN`). If the outcome is unclear, send the same create again within 24 hours with the same `--idempotency-key`, flags and token; after that, look for the expense with `labelgrid artist-royalties expenses` (every page; without `--status`) before creating it again.
 
 ```bash
 labelgrid artist-royalties statement 3f2b6c1e-9a4d-4c8b-a1e2-0f5d7c9b8a61 --period Q12026
@@ -263,7 +263,7 @@ About to distribute release 456 to the stores.
 Type y to confirm:
 ```
 
-Anything other than `y`/`yes` aborts (exit 1) before any API call. Pass `--yes` to skip the prompt in scripts. `artist-royalties commit-expense` reads the expense before its prompt and makes no change when the read does not show the terms it states; with `--yes` it sends the commit directly, without the read.
+Anything other than `y`/`yes` aborts (exit 1) before any API call. Pass `--yes` to skip the prompt in scripts. `artist-royalties commit-expense` reads the expense before its prompt and makes no change when the read does not show the terms it states, and reads it again after the confirmation, making no change when its terms changed; with `--yes` it sends the commit directly, without the reads.
 
 **How this differs from the LabelGrid MCP server:** the [MCP server](https://www.npmjs.com/package/@labelgrid/mcp) is driven by an AI agent, so its consequential actions are gated behind environment variables including an explicit acknowledgment sentence — nothing at runtime can ask a human. At a terminal, **you** are present for every command: the interactive confirmation (or your deliberate `--yes`) is the acknowledgment, so the CLI needs no environment arming.
 
