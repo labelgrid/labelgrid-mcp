@@ -763,6 +763,8 @@ describe('artist royalty tools on the configured surface', () => {
       amount,
       category: 'Expense',
       account_id: account,
+      release_id: null,
+      release: null,
       description,
       committed: false,
     };

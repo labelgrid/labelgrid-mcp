@@ -275,6 +275,29 @@ describe('createArtistExpense', () => {
     expect(changed.message).toContain('amount');
   });
 
+  it('a create that sent no release is not done on a record that shows one', async () => {
+    const withRelease = expenseText('')
+      .replace('"release_id":null', `"release_id":"${REL}"`)
+      .replace('"release":null', `"release":{"id":42,"public_id":"${REL}","title":"Tide"}`);
+    for (const headers of [{}, REPLAYED]) {
+      const { client } = clientWith(() => raw(201, withRelease, headers));
+      const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.status).toBe(201);
+      expect(error.message).toContain('a release that was not sent');
+      expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+      expect(error.message).toContain('do not send the create again');
+      expect(error.details).toEqual({ expense_id: EXPENSE_ID });
+    }
+
+    const { client } = clientWith(() =>
+      raw(201, expenseText('').replace('"release_id":null,', '')),
+    );
+    const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.message).toContain('does not show that it has no release');
+  });
+
   it('a create answered other than 201 is UNKNOWN_OUTCOME that says to look for it first, then send it again with the same key', async () => {
     const { client } = clientWith(() => raw(202, '{"id":7,"queued":true}'));
     const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
@@ -876,6 +899,72 @@ describe('an edit proves each number it sent', () => {
   });
 });
 
+describe('a sent date is shown only by that day', () => {
+  const dated = (got: string) =>
+    expenseText('').replace('"date":"2026-01-02 00:00:00"', `"date":"${got}"`);
+
+  it.each([
+    { got: '2026-01-020' },
+    { got: '2026-01-021 00:00:00' },
+    { got: '2026-01-02x' },
+    { got: '2026-01-02 ' },
+    { got: '2026-01-02 garbage' },
+    { got: '2026-01-02 24:00:00' },
+    { got: '2026-01-02 00:60:00' },
+    { got: '2026-01-02 00:00:00x' },
+  ])('an edit that sent 2026-01-02 is not shown by "$got"', async ({ got }) => {
+    const { client } = clientWith(() => raw(200, dated(got)));
+    const error = errorOf(
+      await updateArtistExpense(client, EXPENSE_ID, { date: '2026-01-02' }, READ_BACK),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(200);
+    expect(error.message).toContain('the new date');
+    expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+  });
+
+  it('a create that sent 2026-01-02 is not done on a record dated 2026-01-020', async () => {
+    const { client } = clientWith(() => raw(201, dated('2026-01-020')));
+    const error = errorOf(
+      await createArtistExpense(
+        client,
+        { date: '2026-01-02', category: 'Expense', amount: 100, account_id: ACCOUNT },
+        KEY,
+        READ_BACK,
+      ),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(201);
+    expect(error.message).toContain('the date sent');
+    expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+    expect(error.message).toContain('do not send the create again');
+    expect(error.details).toEqual({ expense_id: EXPENSE_ID });
+  });
+
+  it.each([
+    { got: '2026-01-02' },
+    { got: '2026-01-02 00:00:00' },
+    { got: '2026-01-02 13:45:10' },
+    { got: '2026-01-02 23:59:59' },
+  ])('an edit that sent 2026-01-02 is shown by "$got"', async ({ got }) => {
+    const { client } = clientWith(() => raw(200, dated(got)));
+    const result = await updateArtistExpense(client, EXPENSE_ID, { date: '2026-01-02' }, READ_BACK);
+    expect(dataOf(result).id).toBe(EXPENSE_ID);
+  });
+
+  it.each([{ got: '2026-01-03 00:00:00' }, { got: '2026-01-01 23:59:59' }])(
+    'an edit that sent 2026-01-02 is not shown by another day, "$got"',
+    async ({ got }) => {
+      const { client } = clientWith(() => raw(200, dated(got)));
+      const error = errorOf(
+        await updateArtistExpense(client, EXPENSE_ID, { date: '2026-01-02' }, READ_BACK),
+      );
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.status).toBe(200);
+    },
+  );
+});
+
 describe('an edit is done only as a 200 uncommitted record', () => {
   it.each([
     {
@@ -944,6 +1033,40 @@ describe('the writes check their input', () => {
       expect(error.code).toBe('INVALID_SELECTOR');
       expect(error.status).toBe(0);
       expect(calls).toHaveLength(0);
+    }
+  });
+
+  it('a date that is not YYYY-MM-DD is refused without a request', async () => {
+    for (const date of [
+      '2026-09-25T11:37:41.593067+00:00',
+      '2026-01-02 00:00:00',
+      20260102,
+      null,
+    ]) {
+      const attempts = [
+        {
+          status: 201,
+          send: (c: LabelGridClient) =>
+            createArtistExpense(
+              c,
+              { date, category: 'Expense', amount: 100, account_id: ACCOUNT },
+              KEY,
+              READ_BACK,
+            ),
+        },
+        {
+          status: 200,
+          send: (c: LabelGridClient) => updateArtistExpense(c, EXPENSE_ID, { date }, READ_BACK),
+        },
+      ];
+      for (const { status, send } of attempts) {
+        const { client, calls } = clientWith(() => raw(status, expenseText('')));
+        const error = errorOf(await send(client));
+        expect(error.code).toBe('INVALID_SELECTOR');
+        expect(error.status).toBe(0);
+        expect(error.message).toContain('YYYY-MM-DD');
+        expect(calls).toHaveLength(0);
+      }
     }
   });
 
