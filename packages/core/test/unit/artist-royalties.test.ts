@@ -665,6 +665,38 @@ describe('a replayed create is done only as a 201 expense record', () => {
   );
 
   it.each([
+    { name: 'a replayed 500', status: 500, text: '{"message":"Server Error"}' },
+    {
+      name: 'a replayed 422',
+      status: 422,
+      text: '{"message":"The amount may not be zero.","errors":{"amount":["The amount may not be zero."]}}',
+    },
+  ])('$name is UNKNOWN_OUTCOME that says not to send it again', async ({ status, text }) => {
+    const { client } = clientWith(() => raw(status, text, REPLAYED));
+    const error = expectNoResend(await createArtistExpense(client, body, KEY, READ_BACK), status);
+    expect(error.message).toContain(
+      `answered again with ${status} and no readable record, not a 201 expense record`,
+    );
+    expect(error.message).not.toContain(LOST_TEXT);
+  });
+
+  it('a replayed 401 still gets the access hint', async () => {
+    const { client } = clientWith(() => raw(401, '{"message":"Unauthenticated."}', REPLAYED));
+    const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+    expect(error.code).toBe('UNAUTHORIZED');
+    expect(error.status).toBe(401);
+    expect(error.suggestion).toBe(ARTIST_ROYALTIES_ACCESS_HINT);
+  });
+
+  it('a 500 that is not a replay still says to look for it first, then send it again', async () => {
+    const { client } = clientWith(() => raw(500, '{"message":"Server Error"}'));
+    const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(500);
+    expect(error.message).toContain(LOST_TEXT);
+  });
+
+  it.each([
     { name: 'a receipt at 202, replayed', replayed: true },
     { name: 'a receipt at 202, not replayed', replayed: false },
   ])('$name is UNKNOWN_OUTCOME with no readable record', async ({ replayed }) => {

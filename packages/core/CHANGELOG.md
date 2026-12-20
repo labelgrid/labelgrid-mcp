@@ -15,8 +15,8 @@ server and CLI — there are no API-stability promises before 1.0.
 ### Added
 
 - `LabelGridClient.exchange()`: sends one request and returns its result with
-  the HTTP status (0 when no response arrived) and whether a success carried
-  `Idempotency-Replayed: true`. The verbs return the same results as before.
+  the HTTP status (0 when no response arrived) and whether the response,
+  success or error, carried `Idempotency-Replayed: true`. The verbs return the same results as before.
 - Artist royalties helpers: the expense categories and editable fields, checks
   for an account number, a statement period, an expense id, a release
   reference, an expense date and an idempotency key, the endpoint path
