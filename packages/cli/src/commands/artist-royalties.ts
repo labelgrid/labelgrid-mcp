@@ -74,13 +74,21 @@ const TERMS = [
  */
 function fail(ctx: CommandContext, error: ApiError): never {
   const { stderr, stdout, secrets } = ctx.out;
-  stderr.write(
+  // A stderr that cannot be written does not stop the --json error or the exit with 1.
+  const toStderr = (text: string): void => {
+    try {
+      stderr.write(text);
+    } catch {
+      // Nothing more can be shown there; the exit code still reports the failure.
+    }
+  };
+  toStderr(
     `${scrubSecrets(`${displayText(error.code)}: ${displayText(error.message)}`, secrets)}\n`,
   );
   if (ctx.out.json) {
     stdout.write(`${scrubSecrets(JSON.stringify({ error }, null, 2), secrets)}\n`);
   } else if (error.suggestion !== undefined) {
-    stderr.write(`${scrubSecrets(displayText(error.suggestion), secrets)}\n`);
+    toStderr(`${scrubSecrets(displayText(error.suggestion), secrets)}\n`);
   }
   throw apiFailure();
 }
@@ -575,18 +583,28 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
       }
       const ctx = context(resolved, cmd);
       const key = opts.idempotencyKey ?? randomUUID();
+      // The key printed must be the key sent.
+      if (scrubSecrets(key, ctx.out.secrets) !== key) {
+        fail(ctx, {
+          code: 'KEY_NOT_SHOWN',
+          message:
+            'The idempotency key contains the API token and would be masked in the output, so nothing was sent. Pass a different --idempotency-key.',
+          status: 0,
+        });
+      }
       try {
         await writeAndWait(
           ctx.out.stderr,
           scrubSecrets(
-            `idempotency key: ${key}. If the outcome is unclear, send the same create again within 24 hours with this --idempotency-key and the same flags and token; after that, look for the expense with ${READ_BACK.list}.\n`,
+            `idempotency key: ${key}. If the outcome is unclear, send the same create again with this --idempotency-key and the same flags and token, within 24 hours of the first request made with this key; after that, or when you do not know when that was, look for the expense with ${READ_BACK.list}.\n`,
             ctx.out.secrets,
           ),
         );
       } catch {
         fail(ctx, {
           code: 'KEY_NOT_SHOWN',
-          message: 'The idempotency key could not be written to stderr, so nothing was sent.',
+          message:
+            'stderr did not confirm that the idempotency key was written, so nothing was sent.',
           status: 0,
         });
       }

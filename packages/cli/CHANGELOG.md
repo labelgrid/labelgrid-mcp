@@ -26,11 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a commit whose result differs from the preview exits 1 with
   `COMMITTED_WITH_CHANGES`. Without `--yes`, an expense that either read shows
   as already committed stops with `ALREADY_COMMITTED`. `create-expense` sends
-  nothing until its idempotency key is written to stderr (`KEY_NOT_SHOWN`
-  otherwise). `update-expense` takes `--clear-split` and
-  `--clear-description`. Text from the API is printed with control characters
-  escaped. `download-statement` writes nothing unless the download ends as a
-  complete PDF.
+  nothing until stderr confirms its idempotency key is written; when stderr
+  reports a failure or has not confirmed within 5 seconds, or when the key
+  would be masked in the output, it stops with `KEY_NOT_SHOWN`.
+  `update-expense` takes `--clear-split` and `--clear-description`. Text from
+  the API is printed with control characters escaped. `download-statement`
+  writes nothing unless the download ends as a complete PDF.
 
 ### Changed
 

@@ -186,6 +186,9 @@ export type RunResult = {
 
 export type FetchCall = { url: string; init: RequestInit };
 
+/** What `runReal` needs of a stderr recorder: a sink that keeps the text written. */
+export type Recorder = { write: Buf['write']; readonly text: string };
+
 export type RealRunOpts = {
   env?: NodeJS.ProcessEnv;
   /** The confirmation line; ignored when `readLine` is given. */
@@ -195,7 +198,7 @@ export type RealRunOpts = {
   /** Replaces re-sending a caught signal to the process (default: a recorder). */
   resendSignal?: (signal: NodeJS.Signals) => void;
   /** Replaces the stderr buffer (e.g. one whose write calls back late). */
-  stderr?: Buf;
+  stderr?: Recorder;
   /**
    * Answers every request the REAL core client sends. `io` exposes the output
    * buffers so a test can assert what was printed before the request left.
@@ -203,7 +206,7 @@ export type RealRunOpts = {
   fetch: (
     url: string,
     init: RequestInit,
-    io: { stdout: Buf; stderr: Buf },
+    io: { stdout: Buf; stderr: Recorder },
   ) => Response | Promise<Response>;
 };
 

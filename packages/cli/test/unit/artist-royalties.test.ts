@@ -8,8 +8,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Writable } from 'node:stream';
 import { ARTIST_ROYALTIES_ACCESS_HINT, type ApiResult } from '@labelgrid/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { WRITE_ACK_TIMEOUT_MS } from '../../src/output.js';
 import {
   Buf,
   type ExchangeReply,
@@ -68,6 +70,9 @@ beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'lg-cli-artist-royalties-'));
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function ar(...args: string[]): string[] {
   return ['artist-royalties', ...args];
@@ -132,6 +137,40 @@ function commitStub(
 function without(record: Record<string, unknown>, key: string): Record<string, unknown> {
   const { [key]: _omitted, ...rest } = record;
   return rest;
+}
+
+/**
+ * A stderr stream that fails the idempotency key line: it records each chunk,
+ * the number of error listeners when the key line arrives, and calls back with
+ * an error for that line only.
+ */
+class FailingKeyStream extends Writable {
+  chunks: string[] = [];
+  listenersAtKey: number | undefined;
+
+  constructor() {
+    super({ decodeStrings: false });
+  }
+
+  override _write(chunk: unknown, _enc: BufferEncoding, done: (err?: Error | null) => void): void {
+    const text = String(chunk);
+    this.chunks.push(text);
+    if (text.startsWith('idempotency key:')) {
+      this.listenersAtKey = this.listenerCount('error');
+      done(new Error('EPIPE'));
+    } else {
+      done();
+    }
+  }
+
+  get text(): string {
+    return this.chunks.join('');
+  }
+}
+
+/** Lets the event loop turn `n` times. */
+async function turns(n: number): Promise<void> {
+  for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe('artist-royalties reads', () => {
@@ -760,6 +799,108 @@ describe('artist-royalties expense writes', () => {
     expect(refused.fetches).toHaveLength(0);
     expect(refused.code).toBe(1);
     expect(refused.stderr).toContain('KEY_NOT_SHOWN');
+  });
+
+  it('create-expense sends nothing when its key would be masked in the output', async () => {
+    const r = await runReal(
+      ar(
+        ...CREATE,
+        '--amount',
+        '100',
+        '--account',
+        ACCOUNT,
+        '--idempotency-key',
+        `key-${TEST_TOKEN}`,
+      ),
+      { env: ENV, fetch: () => json(EXPENSE, 201) },
+    );
+    expect(r.fetches).toHaveLength(0);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('KEY_NOT_SHOWN');
+    expect(r.stderr).not.toContain(TEST_TOKEN);
+  });
+
+  it('create-expense ties the retry window to the first request with the key', async () => {
+    const r = await run(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      clientCfg: {
+        exchange: () => ({
+          result: { error: { code: 'NETWORK_ERROR', message: 'x', status: 0 } },
+          status: 0,
+        }),
+      },
+    });
+    expect(r.code).toBe(1);
+    const lines = r.stderr.split('\n');
+    const keyLine = lines.find((l) => l.startsWith('idempotency key:'));
+    const outcome = lines.find((l) => l.startsWith('UNKNOWN_OUTCOME'));
+    expect(keyLine).toContain('of the first request made with this');
+    expect(outcome).toContain('of the first request made with this');
+    expect(keyLine).toContain('every page');
+  });
+
+  it(
+    'create-expense gives up and sends nothing when stderr never confirms the key',
+    {
+      timeout: 2000,
+    },
+    async () => {
+      const quiet = new Buf();
+      quiet.write = (chunk: string): boolean => {
+        quiet.chunks.push(chunk);
+        return true;
+      };
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const running = runReal(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+          env: ENV,
+          stderr: quiet,
+          fetch: () => json(EXPENSE, 201),
+        });
+        for (let i = 0; i < 1000 && !quiet.text.includes('idempotency key:'); i++) await turns(1);
+        expect(quiet.text).toContain('idempotency key:');
+        await vi.advanceTimersByTimeAsync(WRITE_ACK_TIMEOUT_MS);
+        const r = await running;
+        expect(r.fetches).toHaveLength(0);
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('idempotency key:');
+        expect(r.stderr).toContain('KEY_NOT_SHOWN');
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('create-expense reports KEY_NOT_SHOWN when the stderr stream fails', async () => {
+    const stderr = new FailingKeyStream();
+    const r = await runReal(['--json', ...ar(...CREATE, '--amount', '100', '--account', ACCOUNT)], {
+      env: ENV,
+      stderr,
+      fetch: () => json(EXPENSE, 201),
+    });
+    expect(r.fetches).toHaveLength(0);
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
+    expect(stderr.listenersAtKey).toBeGreaterThanOrEqual(1);
+    await turns(2);
+    expect(stderr.listenerCount('error')).toBe(0);
+  });
+
+  it('create-expense ends with exit 1 when stderr cannot be written at all', async () => {
+    for (const asJson of [true, false]) {
+      const stderr = new Buf();
+      stderr.write = (): boolean => {
+        throw new Error('EIO');
+      };
+      const argv = ar(...CREATE, '--amount', '100', '--account', ACCOUNT);
+      const r = await runReal(asJson ? ['--json', ...argv] : argv, {
+        env: ENV,
+        stderr,
+        fetch: () => json(EXPENSE, 201),
+      });
+      expect(r.fetches).toHaveLength(0);
+      expect(r.code).toBe(1);
+      if (asJson) expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
+    }
   });
 
   it('create-expense prints a receipt for a marked replay', async () => {
