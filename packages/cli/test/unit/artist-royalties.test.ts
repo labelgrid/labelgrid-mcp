@@ -1138,6 +1138,48 @@ describe('artist-royalties commit-expense', () => {
     expect(writes(nullSplit)).toBe(1);
   });
 
+  it('commit-expense makes no write when release_id is not the string its release names', async () => {
+    const done = (x: Record<string, unknown>) => ({ data: { ...x, committed: true } });
+    const bad = [
+      { ...RELEASE_EXPENSE, release_id: [RELEASE] },
+      {
+        ...RELEASE_EXPENSE,
+        release_id: 123,
+        release: { id: 9, public_id: '123', title: 'Night Drive' },
+      },
+    ];
+    for (const record of bad) {
+      const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+        answer: 'y',
+        stub: commitStub({ data: record }, done(record)),
+      });
+      expect(r.calls.map((c) => c.method)).toEqual(['get']);
+      expect(writes(r)).toBe(0);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
+      expect(r.stderr).toContain('a release_id that matches its release');
+    }
+
+    const good = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: RELEASE_EXPENSE }, done(RELEASE_EXPENSE)),
+    });
+    expect(writes(good)).toBe(1);
+    expect(good.code).toBe(0);
+
+    const second = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        [{ data: RELEASE_EXPENSE }, { data: { ...RELEASE_EXPENSE, release_id: [RELEASE] } }],
+        done(RELEASE_EXPENSE),
+      ),
+    });
+    expect(second.calls.map((c) => c.method)).toEqual(['get', 'get']);
+    expect(writes(second)).toBe(0);
+    expect(second.code).toBe(1);
+    expect(second.stderr).toContain('PREVIEW_INCOMPLETE');
+  });
+
   it('commit-expense shows API text escaped', async () => {
     const title = 'A\nB\x1b[31mC\u202eD';
     const r = await run(ar('commit-expense', String(EXPENSE_ID)), {

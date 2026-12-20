@@ -189,9 +189,8 @@ function provePreview(data: unknown, expenseId: number): Preview | { lacks: stri
   if (
     typeof publicId !== 'string' ||
     !RELEASE_REF_PATTERN.test(publicId) ||
-    expense.release_id === null ||
-    expense.release_id === undefined ||
-    String(expense.release_id) !== publicId
+    typeof expense.release_id !== 'string' ||
+    expense.release_id !== publicId
   ) {
     return { lacks: 'a release_id that matches its release' };
   }
