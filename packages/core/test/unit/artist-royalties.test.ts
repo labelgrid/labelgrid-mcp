@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { type ApiResult, LabelGridClient } from '../../src/api/http.js';
+import { type ApiResult, type Exchange, LabelGridClient } from '../../src/api/http.js';
 import {
   ARTIST_EXPENSE_CATEGORIES,
   ARTIST_EXPENSE_FIELDS,
   ARTIST_ROYALTIES_ACCESS_HINT,
+  type ExchangeClient,
   type ExpenseReadBack,
   RELEASE_REF_PATTERN,
   STATEMENT_PERIOD_PATTERN,
@@ -100,6 +101,31 @@ function onRelease(over: Record<string, string>): string {
 }
 
 const relBody = { date: '2026-01-02', category: 'Expense', amount: 100, release_id: REL };
+
+/** The resend advice for a lost create: the list read first, the same-key resend second. */
+const LOST_TEXT = `so the expense may have been created. Look for it first with ${READ_BACK.list}, among committed and uncommitted expenses. When it is not listed and the first request made with this idempotency key was under 24 hours ago, send the same create again with the same idempotency key, fields and token: the API then returns the expense that request created, when it recorded one. Otherwise create it again only once it is not listed.`;
+
+/** The advice while the first request with the key is still running. */
+const PROCESSING_TEXT = `A request with this idempotency key is still running. Wait, then look for the expense with ${READ_BACK.list}, among committed and uncommitted expenses. When it is not listed and the first request made with this key was under 24 hours ago, retry with the same idempotency key, fields and token; otherwise wait and look again before creating it again.`;
+
+/** A client whose one exchange returns exactly what is given. */
+function stubClient(answer: Exchange<unknown>): ExchangeClient {
+  return { exchange: async <T>() => answer as Exchange<T> };
+}
+
+/** A create that may not be sent again: UNKNOWN_OUTCOME at the status given, pointing at the list. */
+function expectNoResend(result: ApiResult<unknown>, status: number) {
+  const error = errorOf(result);
+  expect(error.code).toBe('UNKNOWN_OUTCOME');
+  expect(error.status).toBe(status);
+  expect(error.message).toContain(READ_BACK.list);
+  expect(error.message).toContain('do not send the create again');
+  expect(error.message).not.toContain('send the same create');
+  expect(error.details).toBeUndefined();
+  return error;
+}
+
+const REPLAYED = { 'Idempotency-Replayed': 'true' };
 
 describe('artist royalties checks', () => {
   it('isArtistAccountId accepts a UUID in either case', () => {
@@ -249,7 +275,7 @@ describe('createArtistExpense', () => {
     expect(changed.message).toContain('amount');
   });
 
-  it('a create answered other than 201 is UNKNOWN_OUTCOME that says to send it again with the same key', async () => {
+  it('a create answered other than 201 is UNKNOWN_OUTCOME that says to look for it first, then send it again with the same key', async () => {
     const { client } = clientWith(() => raw(202, '{"id":7,"queued":true}'));
     const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
     expect(error.code).toBe('UNKNOWN_OUTCOME');
@@ -354,15 +380,38 @@ describe('createArtistExpense', () => {
       expect(error.message).toContain('do not send the create again');
       expect(error.details).toEqual({ expense_id: EXPENSE_ID });
     }
-    const omitted = onRelease({ '"account_id":null,': '', '"account":null,': '' });
-    expect(omitted).not.toContain('"account');
-    for (const response of [onRelease({}), omitted]) {
-      const { client } = clientWith(() => raw(201, response));
-      expect(dataOf(await createArtistExpense(client, relBody, KEY, READ_BACK)).id).toBe(
-        EXPENSE_ID,
-      );
-    }
+    const { client } = clientWith(() => raw(201, onRelease({})));
+    expect(dataOf(await createArtistExpense(client, relBody, KEY, READ_BACK)).id).toBe(EXPENSE_ID);
   });
+
+  const bothOmitted = onRelease({ '"account_id":null,': '', '"account":null,': '' });
+  it.each([
+    { name: 'both account fields omitted', response: bothOmitted, headers: {} },
+    {
+      name: 'account_id omitted',
+      response: onRelease({ '"account_id":null,': '' }),
+      headers: {},
+    },
+    { name: 'account omitted', response: onRelease({ '"account":null,': '' }), headers: {} },
+    {
+      name: 'both account fields omitted, on a 201 replay',
+      response: bothOmitted,
+      headers: REPLAYED,
+    },
+  ])(
+    'a create that sent no account is not done when its record does not show none: $name',
+    async ({ response, headers }) => {
+      expect(bothOmitted).not.toContain('"account');
+      const { client } = clientWith(() => raw(201, response, headers));
+      const error = errorOf(await createArtistExpense(client, relBody, KEY, READ_BACK));
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.status).toBe(201);
+      expect(error.message).toBe(
+        `The create returned expense ${EXPENSE_ID}, but its record does not show that it has no account. Read it with ${READ_BACK.one(EXPENSE_ID)} before acting on it; do not send the create again.`,
+      );
+      expect(error.details).toEqual({ expense_id: EXPENSE_ID });
+    },
+  );
 
   it('a 2xx without an expense id is UNKNOWN_OUTCOME', async () => {
     for (const response of [
@@ -377,7 +426,7 @@ describe('createArtistExpense', () => {
     }
   });
 
-  it('a lost response is UNKNOWN_OUTCOME that says to send it again with the same key', async () => {
+  it('a lost response is UNKNOWN_OUTCOME that says to look for it first, then send it again with the same key', async () => {
     const cases = [
       rejecting(new TypeError('socket hang up')),
       rejecting(timeout()),
@@ -390,32 +439,28 @@ describe('createArtistExpense', () => {
       expect(error.message).toContain('may have been created');
       expect(error.message).toContain(READ_BACK.list);
       expect(error.message).toContain('among committed and uncommitted expenses');
-      expect(error.message).toContain('Within 24 hours');
-      expect(error.message).toContain(
-        'Within 24 hours of the first request made with this idempotency key',
-      );
-      expect(error.message).toContain('do not know when');
-      expect(error.message.indexOf('same idempotency key')).toBeLessThan(
-        error.message.indexOf(READ_BACK.list),
+      expect(error.message).toContain(LOST_TEXT);
+      expect(error.message.indexOf(READ_BACK.list)).toBeLessThan(
+        error.message.indexOf('same idempotency key'),
       );
       expect(error.message).toContain('same idempotency key, fields and token');
+      expect(error.message).not.toContain('creates it once');
       expect(error.message.toLowerCase()).not.toContain('try again');
     }
   });
 
-  it('a 409 idempotency_key_processing says to wait and retry with the same key', async () => {
+  it('a 409 idempotency_key_processing says to wait and look for it first, then retry with the same key', async () => {
     const { client } = clientWith(() =>
       raw(409, '{"message":"Still running.","error_code":"idempotency_key_processing"}'),
     );
     const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
     expect(error.code).toBe('idempotency_key_processing');
-    expect(error.suggestion).toContain('Wait');
-    expect(error.suggestion).toContain('same idempotency key');
-    expect(error.suggestion).toContain('same idempotency key, fields and token');
-    expect(error.suggestion).toContain('within 24 hours of the first request made with this key');
-    expect(error.suggestion).toContain(READ_BACK.list);
-    expect(error.suggestion).toContain('committed and uncommitted');
-    expect(error.suggestion).toContain('wait and look again');
+    expect(error.suggestion).toBe(PROCESSING_TEXT);
+    const suggestion = String(error.suggestion);
+    expect(suggestion.indexOf(READ_BACK.list)).toBeLessThan(
+      suggestion.indexOf('same idempotency key,'),
+    );
+    expect(suggestion).not.toContain('creates it once');
 
     const other = clientWith(() =>
       raw(409, '{"message":"Conflict.","error_code":"other_conflict"}'),
@@ -556,6 +601,311 @@ describe('updateArtistExpense', () => {
       expect(error.message).toContain('may have been applied');
       expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
     }
+  });
+});
+
+describe('a replayed create is done only as a 201 expense record', () => {
+  const body = { date: '2026-01-02', category: 'Expense', amount: 100, account_id: ACCOUNT };
+
+  it.each([
+    {
+      name: 'a replayed 200 with a matching record',
+      status: 200,
+      says: `expense ${EXPENSE_ID}`,
+      client: () => clientWith(() => raw(200, expenseText(''), REPLAYED)).client,
+    },
+    {
+      name: 'a replayed 202 with a matching record',
+      status: 202,
+      says: `expense ${EXPENSE_ID}`,
+      client: () => clientWith(() => raw(202, expenseText(''), REPLAYED)).client,
+    },
+    {
+      name: 'a replayed 202 with a queued id',
+      status: 202,
+      says: 'expense 7',
+      client: () => clientWith(() => raw(202, '{"id":7,"queued":true}', REPLAYED)).client,
+    },
+    {
+      name: 'a replayed 201 with no id',
+      status: 201,
+      says: 'no expense record',
+      client: () => clientWith(() => raw(201, null, REPLAYED)).client,
+    },
+    {
+      name: 'a replayed 201 whose body is over the size ceiling',
+      status: 201,
+      says: 'no readable record',
+      client: () =>
+        clientWith(() => raw(201, expenseText(''), { ...REPLAYED, 'Content-Length': '20000000' }))
+          .client,
+    },
+    {
+      name: 'a replayed 201 the client could not read',
+      status: 201,
+      says: 'no readable record',
+      client: () =>
+        stubClient({
+          result: { error: { code: 'RESPONSE_TOO_LARGE', message: 'Too large.', status: 201 } },
+          status: 201,
+          replayed: true,
+        }),
+    },
+  ])(
+    '$name is UNKNOWN_OUTCOME that says not to send it again',
+    async ({ status, says, client }) => {
+      const error = expectNoResend(
+        await createArtistExpense(client(), body, KEY, READ_BACK),
+        status,
+      );
+      expect(error.message).toContain(
+        `answered again with ${status} and ${says}, not a 201 expense record`,
+      );
+    },
+  );
+
+  it.each([
+    { name: 'a replayed 500', status: 500, text: '{"message":"Server Error"}' },
+    {
+      name: 'a replayed 422',
+      status: 422,
+      text: '{"message":"The amount may not be zero.","errors":{"amount":["The amount may not be zero."]}}',
+    },
+  ])('$name is UNKNOWN_OUTCOME that says not to send it again', async ({ status, text }) => {
+    const { client } = clientWith(() => raw(status, text, REPLAYED));
+    const error = expectNoResend(await createArtistExpense(client, body, KEY, READ_BACK), status);
+    expect(error.message).toContain(
+      `answered again with ${status} and no readable record, not a 201 expense record`,
+    );
+    expect(error.message).not.toContain(LOST_TEXT);
+  });
+
+  it('a replayed 401 still gets the access hint', async () => {
+    const { client } = clientWith(() => raw(401, '{"message":"Unauthenticated."}', REPLAYED));
+    const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+    expect(error.code).toBe('UNAUTHORIZED');
+    expect(error.status).toBe(401);
+    expect(error.suggestion).toBe(ARTIST_ROYALTIES_ACCESS_HINT);
+  });
+
+  it('a 500 that is not a replay still says to look for it first, then send it again', async () => {
+    const { client } = clientWith(() => raw(500, '{"message":"Server Error"}'));
+    const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(500);
+    expect(error.message).toContain(LOST_TEXT);
+  });
+
+  it.each([
+    { name: 'a receipt at 202, replayed', replayed: true },
+    { name: 'a receipt at 202, not replayed', replayed: false },
+  ])('$name is UNKNOWN_OUTCOME with no readable record', async ({ replayed }) => {
+    const client = stubClient({
+      result: { data: null, replayUnavailable: true },
+      status: 202,
+      replayed,
+    });
+    const error = expectNoResend(await createArtistExpense(client, body, KEY, READ_BACK), 202);
+    expect(error.message).toContain('no readable record');
+  });
+
+  it.each([
+    {
+      name: 'a client receipt at 201',
+      client: () =>
+        stubClient({
+          result: { data: null, replayUnavailable: true },
+          status: 201,
+          replayed: false,
+        }),
+    },
+    {
+      name: 'the API replay of a stored answer with no body',
+      client: () =>
+        clientWith(() =>
+          raw(201, null, { 'Idempotency-Response-Unavailable': 'true', ...REPLAYED }),
+        ).client,
+    },
+  ])('$name is the record-unavailable receipt', async ({ client }) => {
+    const data = dataOf(await createArtistExpense(client(), body, KEY, READ_BACK));
+    expect(data.created).toBe(true);
+    expect(data.record_unavailable).toBe(true);
+    expect(String(data.note)).toContain(READ_BACK.list);
+  });
+});
+
+describe('a release selector matches by the kind of id it is', () => {
+  const numericPublicId = onRelease({
+    '"release_id":"a8Xk29QpLm"': '"release_id":"42"',
+    '"id":42': '"id":99',
+    '"public_id":"a8Xk29QpLm"': '"public_id":"42"',
+  });
+
+  it.each([
+    { name: 'the number 42', sent: 42 },
+    { name: 'the string "42"', sent: '42' },
+  ])(
+    '$name is an internal id, so a record whose public id is "42" does not show it',
+    async ({ sent }) => {
+      const { client } = clientWith(() => raw(201, numericPublicId));
+      const error = errorOf(
+        await createArtistExpense(
+          client,
+          { ...relBody, release_id: sent } as typeof relBody,
+          KEY,
+          READ_BACK,
+        ),
+      );
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.status).toBe(201);
+      expect(error.message).toContain('release_id');
+    },
+  );
+
+  it.each([
+    { name: 'the string "042"', sent: '042' },
+    { name: 'the number 42', sent: 42 },
+    { name: 'the string "42"', sent: '42' },
+    { name: 'the public id', sent: REL },
+  ])('$name matches the record of release 42', async ({ sent }) => {
+    const { client } = clientWith(() => raw(201, onRelease({})));
+    const result = await createArtistExpense(
+      client,
+      { ...relBody, release_id: sent } as typeof relBody,
+      KEY,
+      READ_BACK,
+    );
+    expect(dataOf(result).id).toBe(EXPENSE_ID);
+  });
+
+  it.each([
+    {
+      name: 'the string "1e5" against a record whose public id is "1e5"',
+      sent: '1e5',
+      response: onRelease({
+        '"release_id":"a8Xk29QpLm"': '"release_id":"1e5"',
+        '"id":42': '"id":99',
+        '"public_id":"a8Xk29QpLm"': '"public_id":"1e5"',
+      }),
+    },
+    {
+      name: 'the string "1e30", not a safe integer, against release 1e30',
+      sent: '1e30',
+      response: onRelease({ '"id":42': '"id":1e30' }),
+    },
+  ])('$name does not show it', async ({ sent, response }) => {
+    expect(RELEASE_REF_PATTERN.test(sent)).toBe(true);
+    const { client } = clientWith(() => raw(201, response));
+    const error = errorOf(
+      await createArtistExpense(client, { ...relBody, release_id: sent }, KEY, READ_BACK),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(201);
+    expect(error.message).toContain('release_id');
+  });
+
+  it('the string "1e5" is an internal id, so it matches the record of release 100000', async () => {
+    expect(RELEASE_REF_PATTERN.test('1e5')).toBe(true);
+    const { client } = clientWith(() => raw(201, onRelease({ '"id":42': '"id":100000' })));
+    const result = await createArtistExpense(
+      client,
+      { ...relBody, release_id: '1e5' },
+      KEY,
+      READ_BACK,
+    );
+    expect(dataOf(result).id).toBe(EXPENSE_ID);
+  });
+});
+
+describe('an edit proves each number it sent', () => {
+  const withField = (field: string, value: string) =>
+    field === 'amount'
+      ? expenseText('').replace('"amount":100', `"amount":${value}`)
+      : expenseText('').replace('"artist_split_percentage":null', `"${field}":${value}`);
+
+  it.each([
+    { name: 'split 0 against " "', field: 'artist_split_percentage', sent: 0, got: '" "' },
+    { name: 'amount 0 against " "', field: 'amount', sent: 0, got: '" "' },
+    { name: 'amount 100 against "1e2"', field: 'amount', sent: 100, got: '"1e2"' },
+    {
+      name: 'amount 100 against "100.000000000000001"',
+      field: 'amount',
+      sent: 100,
+      got: '"100.000000000000001"',
+    },
+    { name: "amount '' against 0", field: 'amount', sent: '', got: '0' },
+    { name: 'amount true against 1', field: 'amount', sent: true, got: '1' },
+    { name: 'amount null against null', field: 'amount', sent: null, got: 'null' },
+    { name: "amount '0x64' against 100", field: 'amount', sent: '0x64', got: '100' },
+    { name: 'amount 100 against "+100"', field: 'amount', sent: 100, got: '"+100"' },
+    { name: 'amount 100 against " 100"', field: 'amount', sent: 100, got: '" 100"' },
+    { name: 'amount 0.5 against ".5"', field: 'amount', sent: 0.5, got: '".5"' },
+    { name: 'amount 5 against "5."', field: 'amount', sent: 5, got: '"5."' },
+    { name: "amount ' ' against 0", field: 'amount', sent: ' ', got: '0' },
+  ])('$name does not show the sent value', async ({ field, sent, got }) => {
+    const { client } = clientWith(() => raw(200, withField(field, got)));
+    const error = errorOf(
+      await updateArtistExpense(client, EXPENSE_ID, { [field]: sent } as never, READ_BACK),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(200);
+    expect(error.message).toContain(`the new ${field}`);
+    expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+  });
+
+  it.each([
+    { name: 'amount 100.5 against "100.50"', field: 'amount', sent: 100.5, got: '"100.50"' },
+    { name: 'amount -5 against "-5.00"', field: 'amount', sent: -5, got: '"-5.00"' },
+    { name: 'amount 100 against "100"', field: 'amount', sent: 100, got: '"100"' },
+    { name: 'amount 0 against "0.00"', field: 'amount', sent: 0, got: '"0.00"' },
+    { name: 'amount 0.5 against "0.50"', field: 'amount', sent: 0.5, got: '"0.50"' },
+    { name: 'amount 100.5 against "0100.50"', field: 'amount', sent: 100.5, got: '"0100.50"' },
+    { name: 'amount 0 against "-0.00"', field: 'amount', sent: 0, got: '"-0.00"' },
+    { name: 'amount -5 against -5', field: 'amount', sent: -5, got: '-5' },
+    { name: 'split "1e2" against 100', field: 'artist_split_percentage', sent: '1e2', got: '100' },
+    { name: 'split null against null', field: 'artist_split_percentage', sent: null, got: 'null' },
+  ])('$name shows the sent value', async ({ field, sent, got }) => {
+    const { client } = clientWith(() => raw(200, withField(field, got)));
+    const result = await updateArtistExpense(
+      client,
+      EXPENSE_ID,
+      { [field]: sent } as never,
+      READ_BACK,
+    );
+    expect(dataOf(result).id).toBe(EXPENSE_ID);
+  });
+});
+
+describe('an edit is done only as a 200 uncommitted record', () => {
+  it.each([
+    {
+      name: 'an edit answered 202',
+      status: 202,
+      response: expenseText(''),
+      says: 'The edit answered 202, not 200, so its outcome is unknown.',
+    },
+    {
+      name: 'an edit whose record is committed',
+      status: 200,
+      response: expenseText('').replace('"committed":false', '"committed":true'),
+      says: "The edit's response does not show the expense uncommitted, so its outcome is unknown.",
+    },
+  ])('$name is UNKNOWN_OUTCOME', async ({ status, response, says }) => {
+    const { client } = clientWith(() => raw(status, response));
+    const error = errorOf(
+      await updateArtistExpense(client, EXPENSE_ID, { amount: 100 }, READ_BACK),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(status);
+    expect(error.message).toBe(
+      `${says} Read it with ${READ_BACK.one(EXPENSE_ID)} before editing it again.`,
+    );
+  });
+
+  it('an edit answered 200 with the record uncommitted is done', async () => {
+    const { client } = clientWith(() => raw(200, expenseText('')));
+    const result = await updateArtistExpense(client, EXPENSE_ID, { amount: 100 }, READ_BACK);
+    expect(dataOf(result).id).toBe(EXPENSE_ID);
   });
 });
 

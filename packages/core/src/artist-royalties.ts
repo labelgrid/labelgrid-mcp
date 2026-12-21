@@ -212,15 +212,23 @@ export async function createArtistExpense(
     artistRoyaltyPaths.expenses(),
     { body, idempotency: true, idempotencyKey },
   );
-  const lost = `so the expense may have been created. Within 24 hours of the first request made with this idempotency key, send the same create again with the same idempotency key, fields and token: the API returns the expense it created, or creates it once. After that, or when you do not know when that first request was made, look for it with ${readBack.list}, among committed and uncommitted expenses, before creating it again.`;
+  const lost = `so the expense may have been created. Look for it first with ${readBack.list}, among committed and uncommitted expenses. When it is not listed and the first request made with this idempotency key was under 24 hours ago, send the same create again with the same idempotency key, fields and token: the API then returns the expense that request created, when it recorded one. Otherwise create it again only once it is not listed.`;
+  // A replay answers for an earlier request, and a resend may not be answered
+  // by a replay, so a replay that is not a 201 expense record is never resent.
+  const replayUnknown = (what: string) =>
+    unknownOutcome(
+      `The create was answered again with ${status} and ${what}, not a 201 expense record. Look for the expense with ${readBack.list}, among committed and uncommitted expenses, before acting on it; do not send the create again.`,
+      status,
+    );
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
+    if (replayed) return replayUnknown('no readable record');
     if (error.status === 409 && error.code === 'idempotency_key_processing') {
       return {
         error: {
           ...error,
-          suggestion: `A request with this idempotency key is still running. Wait, then retry with the same idempotency key, fields and token, within 24 hours of the first request made with this key. After that, or when you do not know when that was, look for the expense with ${readBack.list}, among committed and uncommitted expenses; when it is not listed, wait and look again before creating it again.`,
+          suggestion: `A request with this idempotency key is still running. Wait, then look for the expense with ${readBack.list}, among committed and uncommitted expenses. When it is not listed and the first request made with this key was under 24 hours ago, retry with the same idempotency key, fields and token; otherwise wait and look again before creating it again.`,
         },
       };
     }
@@ -234,6 +242,8 @@ export async function createArtistExpense(
     return result;
   }
   if (result.replayUnavailable === true) {
+    // The receipt for a stored record the API can no longer return is a 201.
+    if (status !== 201) return replayUnknown('no readable record');
     return {
       data: {
         created: true,
@@ -243,10 +253,13 @@ export async function createArtistExpense(
     };
   }
   const id = expenseIdOf(result.data);
+  if (replayed && (status !== 201 || id === undefined)) {
+    return replayUnknown(id === undefined ? 'no expense record' : `expense ${id}`);
+  }
   if (id === undefined) {
     return unknownOutcome(`The create returned no expense record, ${lost}`, status);
   }
-  if (!replayed && status !== 201) {
+  if (status !== 201) {
     return unknownOutcome(`The create answered ${status}, not 201, ${lost}`, status);
   }
   const expense = record(result.data) ?? {};
@@ -268,17 +281,25 @@ export async function createArtistExpense(
     };
   }
   // An expense with an account goes to that account: a create that sent none
-  // is not done when its record shows one.
-  const shown = (value: unknown) => value !== undefined && value !== null;
-  if (body.account_id === undefined && (shown(expense.account_id) || shown(expense.account))) {
-    return {
-      error: {
-        code: 'UNKNOWN_OUTCOME',
-        message: `The create returned expense ${id}, but its record shows an account that was not sent. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
-        status,
-        details: { expense_id: id },
-      },
-    };
+  // is done only when its record shows none.
+  if (body.account_id === undefined) {
+    const shown = (value: unknown) => value !== undefined && value !== null;
+    const accountProblem =
+      shown(expense.account_id) || shown(expense.account)
+        ? 'shows an account that was not sent'
+        : expense.account_id !== null || expense.account !== null
+          ? 'does not show that it has no account'
+          : undefined;
+    if (accountProblem !== undefined) {
+      return {
+        error: {
+          code: 'UNKNOWN_OUTCOME',
+          message: `The create returned expense ${id}, but its record ${accountProblem}. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
+          status,
+          details: { expense_id: id },
+        },
+      };
+    }
   }
   if (replayed) {
     return {
@@ -292,15 +313,36 @@ export async function createArtistExpense(
   return result;
 }
 
+/** A string the API reads as a number: optional sign, digits with an optional fraction or exponent, surrounding whitespace. */
+const NUMERIC_STRING_PATTERN = /^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/;
+
+/** A sent number: a finite number, or a string the API reads as a number. */
+function sentNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+  if (typeof value === 'string' && NUMERIC_STRING_PATTERN.test(value)) return Number(value);
+  return Number.NaN;
+}
+
+/**
+ * A returned number: a finite number, or a plain decimal string that is
+ * exactly the number it converts to, leading and trailing zeros aside.
+ */
+function gotNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+  if (typeof value !== 'string' || !/^-?\d+(\.\d+)?$/.test(value)) return Number.NaN;
+  const negative = value.startsWith('-');
+  const [whole = '', fraction = ''] = (negative ? value.slice(1) : value).split('.');
+  const digits = whole.replace(/^0+(?=\d)/, '');
+  const decimals = fraction.replace(/0+$/, '');
+  const magnitude = decimals === '' ? digits : `${digits}.${decimals}`;
+  const normal = negative && magnitude !== '0' ? `-${magnitude}` : magnitude;
+  const n = Number(value);
+  return normal === String(n) ? n : Number.NaN;
+}
+
 function sameNumber(sent: unknown, got: unknown): boolean {
-  if (sent === null) return got === null;
-  const a = typeof sent === 'number' ? sent : Number(sent);
-  const b =
-    typeof got === 'number'
-      ? got
-      : typeof got === 'string' && got !== ''
-        ? Number(got)
-        : Number.NaN;
+  const a = sentNumber(sent);
+  const b = gotNumber(got);
   return Number.isFinite(a) && Number.isFinite(b) && a === b;
 }
 
@@ -315,8 +357,11 @@ function showsField(
     case 'date':
       return typeof sent === 'string' && typeof got === 'string' && got.startsWith(sent);
     case 'amount':
-    case 'artist_split_percentage':
+      // The API never stores an expense without an amount.
       return sameNumber(sent, got);
+    case 'artist_split_percentage':
+      // A null split clears it.
+      return sent === null ? got === null : sameNumber(sent, got);
     case 'account_id': {
       const account = expense.account;
       if (sent === null) return got === null && (account === null || account === undefined);
@@ -340,14 +385,14 @@ function showsField(
       if (typeof got !== 'string') return false;
       const publicId = release?.public_id;
       if (publicId !== undefined && publicId !== null && publicId !== got) return false;
-      const s = String(sent);
-      const nestedId = release?.id;
-      return (
-        got === s ||
-        (/^[0-9]+$/.test(s) &&
-          (typeof nestedId === 'number' || typeof nestedId === 'string') &&
-          String(nestedId) === s)
-      );
+      // The API reads a numeric selector as the internal id and anything else
+      // as the public id, so each matches only the id of its own kind.
+      const internal =
+        (typeof sent === 'number' && Number.isFinite(sent)) ||
+        (typeof sent === 'string' && NUMERIC_STRING_PATTERN.test(sent));
+      if (!internal) return got === sent;
+      const n = Number(sent);
+      return Number.isSafeInteger(n) && typeof release?.id === 'number' && release.id === n;
     }
     case 'description':
       if (typeof sent === 'string') {
@@ -361,8 +406,8 @@ function showsField(
 }
 
 /**
- * Edits an uncommitted expense. Done only when the response has the same id
- * and shows every sent field with its new value.
+ * Edits an uncommitted expense. Done only on a 200 whose record has the same
+ * id, shows every sent field with its new value, and is still uncommitted.
  */
 export async function updateArtistExpense(
   client: ExchangeClient,
@@ -403,6 +448,12 @@ export async function updateArtistExpense(
       status,
     );
   }
+  if (status !== 200) {
+    return unknownOutcome(
+      `The edit answered ${status}, not 200, so its outcome is unknown. ${readFirst}`,
+      status,
+    );
+  }
   for (const field of ARTIST_EXPENSE_FIELDS) {
     if (body[field] === undefined) continue;
     if (!showsField(field, body[field], expense)) {
@@ -411,6 +462,12 @@ export async function updateArtistExpense(
         status,
       );
     }
+  }
+  if (expense.committed !== false) {
+    return unknownOutcome(
+      `The edit's response does not show the expense uncommitted, so its outcome is unknown. ${readFirst}`,
+      status,
+    );
   }
   return result;
 }
