@@ -3,6 +3,7 @@ import { LabelGridClient } from '@labelgrid/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { type Config, FULL_WRITES_ACK, loadConfig } from '../../src/config.js';
 import { buildServer } from '../../src/server.js';
 import { accountTools } from '../../src/tools/account.js';
@@ -310,6 +311,85 @@ describe('buildServer tool invocation', () => {
       expect(text, name).not.toContain(secret);
       expect(text, name).toContain('[redacted]');
     }
+  });
+
+  it('the log line for a tool that throws does not hold the configured token', async () => {
+    const secret = 'tok_secret_value_9f3a';
+    const thrower: ToolDef = {
+      ...accountTools[0],
+      name: 'throw_token',
+      inputShape: {},
+      handler: async () => {
+        throw new Error(`boom ${secret}`);
+      },
+    };
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(
+      config({ token: secret }),
+      fetchFn as unknown as typeof fetch,
+      [thrower],
+    );
+    const result = await client.callTool({ name: 'throw_token', arguments: {} });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool throw_token threw');
+    expect(written).toContain('[redacted]');
+    expect(written).not.toContain(secret);
+    const text = (result.content as Array<{ text: string }>).map((c) => c.text).join('\n');
+    expect(text).not.toContain(secret);
+  });
+
+  it('the log line for a tool call does not hold the configured token in an argument key or value', async () => {
+    const secret = 'tok_secret_value_9f3a';
+    const inputShape = { note: z.string(), filters: z.record(z.string()) };
+    const ok: ToolDef = {
+      ...accountTools[0],
+      name: 'note_ok',
+      inputShape,
+      handler: async () => ({ data: { ok: true } }),
+    };
+    const refused: ToolDef = {
+      ...accountTools[0],
+      name: 'note_refused',
+      inputShape,
+      handler: async () => ({
+        error: { code: 'VALIDATION_FAILED', message: 'The note is not accepted.', status: 422 },
+      }),
+    };
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(
+      config({ token: secret }),
+      fetchFn as unknown as typeof fetch,
+      [ok, refused],
+    );
+    for (const name of ['note_ok', 'note_refused']) {
+      err.mockClear();
+      await client.callTool({
+        name,
+        arguments: { note: `see ${secret}`, filters: { [`k${secret}`]: 'v' } },
+      });
+      const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(written, name).toContain(`tool ${name}`);
+      expect(written, name).toContain('[redacted]');
+      expect(written, name).not.toContain(secret);
+    }
+  });
+
+  it('the log line keeps hiding a value under a secret-named argument', async () => {
+    const tool: ToolDef = {
+      ...accountTools[0],
+      name: 'takes_token_id',
+      inputShape: { token_id: z.number() },
+      handler: async () => ({ data: { ok: true } }),
+    };
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(config(), fetchFn as unknown as typeof fetch, [tool]);
+    await client.callTool({ name: 'takes_token_id', arguments: { token_id: 987654 } });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool takes_token_id');
+    expect(written).not.toContain('987654');
   });
 
   it('errors when calling a gated-off tool and never invokes its handler', async () => {

@@ -526,6 +526,10 @@ export function compareFixedPayloads(spec, list) {
   }
   for (const entry of list) {
     const label = `fixed payload ${entry?.op ?? '(no op)'} ${entry?.input ?? '(no input)'} (${entry?.tool ?? 'no tool'})`;
+    if (typeof entry?.input !== 'string' || typeof entry?.type !== 'string') {
+      failures.push(`${label}: the manifest entry needs a string input and type`);
+      continue;
+    }
     const found = typeof entry?.op === 'string' ? findOperation(spec, entry.op) : undefined;
     if (!found) {
       failures.push(`${label}: the operation is not in the API document`);

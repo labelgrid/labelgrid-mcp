@@ -8,8 +8,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Writable } from 'node:stream';
 import { ARTIST_ROYALTIES_ACCESS_HINT, type ApiResult } from '@labelgrid/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { WRITE_ACK_TIMEOUT_MS } from '../../src/output.js';
 import {
   Buf,
   type ExchangeReply,
@@ -68,6 +70,9 @@ beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'lg-cli-artist-royalties-'));
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function ar(...args: string[]): string[] {
   return ['artist-royalties', ...args];
@@ -132,6 +137,40 @@ function commitStub(
 function without(record: Record<string, unknown>, key: string): Record<string, unknown> {
   const { [key]: _omitted, ...rest } = record;
   return rest;
+}
+
+/**
+ * A stderr stream that fails the idempotency key line: it records each chunk,
+ * the number of error listeners when the key line arrives, and calls back with
+ * an error for that line only.
+ */
+class FailingKeyStream extends Writable {
+  chunks: string[] = [];
+  listenersAtKey: number | undefined;
+
+  constructor() {
+    super({ decodeStrings: false });
+  }
+
+  override _write(chunk: unknown, _enc: BufferEncoding, done: (err?: Error | null) => void): void {
+    const text = String(chunk);
+    this.chunks.push(text);
+    if (text.startsWith('idempotency key:')) {
+      this.listenersAtKey = this.listenerCount('error');
+      done(new Error('EPIPE'));
+    } else {
+      done();
+    }
+  }
+
+  get text(): string {
+    return this.chunks.join('');
+  }
+}
+
+/** Lets the event loop turn `n` times. */
+async function turns(n: number): Promise<void> {
+  for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe('artist-royalties reads', () => {
@@ -380,6 +419,27 @@ describe('artist-royalties reads', () => {
     const inline = await run(ar('account', secret, `--token=${secret}`));
     expect(inline.code).toBe(2);
     expect(inline.stderr).not.toContain(secret);
+  });
+
+  it('a padded --token value is masked in a usage error', async () => {
+    const secret = 'tok-secret-value-123456';
+    for (const argv of [
+      ar('account', secret, '--token', ` ${secret} `),
+      ar('account', secret, `--token= ${secret} `),
+    ]) {
+      const r = await run(argv);
+      expect(r.code).toBe(2);
+      expect(r.stderr).not.toContain(secret);
+      expect(r.stderr).toContain('[redacted]');
+    }
+  });
+
+  it('a --token value that extends the env token is masked whole in a usage error', async () => {
+    const longer = `${TEST_TOKEN}xyz`;
+    const r = await run(ar('account', longer, '--token', longer));
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('(received "[redacted]")');
+    expect(r.stderr).not.toContain('xyz');
   });
 
   it('--json prints a 15-digit balance digit for digit', async () => {
@@ -747,6 +807,123 @@ describe('artist-royalties expense writes', () => {
     expect(refused.fetches).toHaveLength(0);
     expect(refused.code).toBe(1);
     expect(refused.stderr).toContain('KEY_NOT_SHOWN');
+  });
+
+  it('create-expense sends nothing when its key would be masked in the output', async () => {
+    const r = await runReal(
+      ar(
+        ...CREATE,
+        '--amount',
+        '100',
+        '--account',
+        ACCOUNT,
+        '--idempotency-key',
+        `key-${TEST_TOKEN}`,
+      ),
+      { env: ENV, fetch: () => json(EXPENSE, 201) },
+    );
+    expect(r.fetches).toHaveLength(0);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('KEY_NOT_SHOWN');
+    expect(r.stderr).not.toContain(TEST_TOKEN);
+    expect(r.stderr).toContain('if an earlier request was made with this key');
+    expect(r.stderr).toContain('every page');
+  });
+
+  it('create-expense sends nothing when the token overlaps the end of its key', async () => {
+    const r = await runReal(
+      ar(...CREATE, '--amount', '100', '--account', ACCOUNT, '--idempotency-key', TEST_TOKEN),
+      {
+        env: { ...ENV, LABELGRID_API_TOKEN: `${TEST_TOKEN}.` },
+        fetch: () => json(EXPENSE, 201),
+      },
+    );
+    expect(r.fetches).toHaveLength(0);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('KEY_NOT_SHOWN');
+  });
+
+  it('create-expense ties the retry window to the first request with the key', async () => {
+    const r = await run(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+      clientCfg: {
+        exchange: () => ({
+          result: { error: { code: 'NETWORK_ERROR', message: 'x', status: 0 } },
+          status: 0,
+        }),
+      },
+    });
+    expect(r.code).toBe(1);
+    const lines = r.stderr.split('\n');
+    const keyLine = lines.find((l) => l.startsWith('idempotency key:'));
+    const outcome = lines.find((l) => l.startsWith('UNKNOWN_OUTCOME'));
+    expect(keyLine).toContain('of the first request made with this');
+    expect(outcome).toContain('of the first request made with this');
+    expect(keyLine).toContain('every page');
+  });
+
+  it(
+    'create-expense gives up and sends nothing when stderr never confirms the key',
+    {
+      timeout: 2000,
+    },
+    async () => {
+      const quiet = new Buf();
+      quiet.write = (chunk: string): boolean => {
+        quiet.chunks.push(chunk);
+        return true;
+      };
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const running = runReal(ar(...CREATE, '--amount', '100', '--account', ACCOUNT), {
+          env: ENV,
+          stderr: quiet,
+          fetch: () => json(EXPENSE, 201),
+        });
+        for (let i = 0; i < 1000 && !quiet.text.includes('idempotency key:'); i++) await turns(1);
+        expect(quiet.text).toContain('idempotency key:');
+        await vi.advanceTimersByTimeAsync(WRITE_ACK_TIMEOUT_MS);
+        const r = await running;
+        expect(r.fetches).toHaveLength(0);
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('idempotency key:');
+        expect(r.stderr).toContain('KEY_NOT_SHOWN');
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('create-expense reports KEY_NOT_SHOWN when the stderr stream fails', async () => {
+    const stderr = new FailingKeyStream();
+    const r = await runReal(['--json', ...ar(...CREATE, '--amount', '100', '--account', ACCOUNT)], {
+      env: ENV,
+      stderr,
+      fetch: () => json(EXPENSE, 201),
+    });
+    expect(r.fetches).toHaveLength(0);
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
+    expect(stderr.listenersAtKey).toBeGreaterThanOrEqual(1);
+    await turns(2);
+    expect(stderr.listenerCount('error')).toBe(0);
+  });
+
+  it('create-expense ends with exit 1 when stderr cannot be written at all', async () => {
+    for (const asJson of [true, false]) {
+      const stderr = new Buf();
+      stderr.write = (): boolean => {
+        throw new Error('EIO');
+      };
+      const argv = ar(...CREATE, '--amount', '100', '--account', ACCOUNT);
+      const r = await runReal(asJson ? ['--json', ...argv] : argv, {
+        env: ENV,
+        stderr,
+        fetch: () => json(EXPENSE, 201),
+      });
+      expect(r.fetches).toHaveLength(0);
+      expect(r.code).toBe(1);
+      if (asJson) expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
+    }
   });
 
   it('create-expense prints a receipt for a marked replay', async () => {
@@ -1136,6 +1313,88 @@ describe('artist-royalties commit-expense', () => {
     });
     expect(nullSplit.code).toBe(0);
     expect(writes(nullSplit)).toBe(1);
+  });
+
+  it('commit-expense makes no write when release_id is not the string its release names', async () => {
+    const done = (x: Record<string, unknown>) => ({ data: { ...x, committed: true } });
+    const bad = [
+      { ...RELEASE_EXPENSE, release_id: [RELEASE] },
+      {
+        ...RELEASE_EXPENSE,
+        release_id: 123,
+        release: { id: 9, public_id: '123', title: 'Night Drive' },
+      },
+    ];
+    for (const record of bad) {
+      const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+        answer: 'y',
+        stub: commitStub({ data: record }, done(record)),
+      });
+      expect(r.calls.map((c) => c.method)).toEqual(['get']);
+      expect(writes(r)).toBe(0);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
+      expect(r.stderr).toContain('a release_id that matches its release');
+    }
+
+    const good = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: RELEASE_EXPENSE }, done(RELEASE_EXPENSE)),
+    });
+    expect(writes(good)).toBe(1);
+    expect(good.code).toBe(0);
+
+    const second = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        [{ data: RELEASE_EXPENSE }, { data: { ...RELEASE_EXPENSE, release_id: [RELEASE] } }],
+        done(RELEASE_EXPENSE),
+      ),
+    });
+    expect(second.calls.map((c) => c.method)).toEqual(['get', 'get']);
+    expect(writes(second)).toBe(0);
+    expect(second.code).toBe(1);
+    expect(second.stderr).toContain('PREVIEW_INCOMPLETE');
+  });
+
+  it('commit-expense says when a preview read shows the expense committed', async () => {
+    const line = `ALREADY_COMMITTED: Expense ${EXPENSE_ID} is already committed; this command sent no commit.`;
+    const already = { data: { ...EXPENSE, committed: true } };
+    const cases: Array<[string[], ApiResult<unknown> | Array<ApiResult<unknown>>]> = [
+      [ar('commit-expense', String(EXPENSE_ID)), already],
+      [ar('commit-expense', String(EXPENSE_ID)), [{ data: EXPENSE }, already]],
+      [['--json', ...ar('commit-expense', String(EXPENSE_ID))], already],
+    ];
+    for (const [argv, reads] of cases) {
+      const r = await run(argv, { answer: 'y', stub: commitStub(reads, COMMITTED) });
+      expect(writes(r)).toBe(0);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(line);
+      expect(r.stderr).not.toContain('PREVIEW_INCOMPLETE');
+      if (argv[0] === '--json') expect(JSON.parse(r.stdout).error.code).toBe('ALREADY_COMMITTED');
+    }
+
+    const other = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: { ...EXPENSE, id: OTHER_EXPENSE_ID, committed: true } }, COMMITTED),
+    });
+    expect(other.stderr).toContain('PREVIEW_INCOMPLETE');
+    expect(other.stderr).not.toContain('ALREADY_COMMITTED');
+
+    const yes = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
+      clientCfg: {
+        exchange: () => ({
+          result: {
+            error: { code: 'VALIDATION_FAILED', message: 'Already committed.', status: 422 },
+          },
+          status: 422,
+        }),
+      },
+    });
+    expect(yes.calls.map((c) => c.method)).toEqual(['exchange']);
+    expect(yes.stderr).toContain('VALIDATION_FAILED');
+    expect(yes.stderr).not.toContain('ALREADY_COMMITTED');
+    expect(yes.code).toBe(1);
   });
 
   it('commit-expense shows API text escaped', async () => {

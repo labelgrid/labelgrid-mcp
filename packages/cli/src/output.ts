@@ -11,19 +11,90 @@
 import type { ApiError } from '@labelgrid/core';
 
 /**
- * A minimal writable sink (process.stdout/stderr or a test buffer). `done`,
- * when given, is called once the chunk is written, with an error if it could
- * not be.
+ * A minimal writable sink (process.stdout/stderr or a test buffer). When
+ * `done` is given, `write` calls it exactly once: with no argument when the
+ * chunk is written, or with the error when it is not. A sink that returns and
+ * never calls it is treated as one that did not write the chunk. A `write`
+ * that blocks cannot be interrupted.
  */
 export type Sink = { write(chunk: string, done?: (err?: Error | null) => void): unknown };
 
-/** Writes a chunk and resolves once the sink reports it written; rejects on its error. */
-export function writeAndWait(sink: Sink, text: string): Promise<void> {
+/** How long {@link writeAndWait} waits for a sink to confirm a write, by default. */
+export const WRITE_ACK_TIMEOUT_MS = 5000;
+
+type ErrorListener = (err: Error) => void;
+type ErrorEvents = {
+  once(event: 'error', listener: ErrorListener): unknown;
+  off(event: 'error', listener: ErrorListener): unknown;
+};
+
+/** The sink's error events, when it emits them. */
+function errorEvents(sink: Sink): ErrorEvents | undefined {
+  const s = sink as Partial<ErrorEvents>;
+  return typeof s.once === 'function' && typeof s.off === 'function'
+    ? (sink as unknown as ErrorEvents)
+    : undefined;
+}
+
+/**
+ * Writes a chunk and resolves once the sink confirms it written. Rejects, once,
+ * on the first of: the sink's error, a thrown `write`, an `error` event, or no
+ * confirmation within `timeoutMs`. The bound limits how long the wait lasts
+ * after `write` returns; it cannot interrupt a `write` that blocks, and a
+ * confirmation that arrives before the wait has ended is accepted.
+ *
+ * When the wait ends while the write has not called back (a timeout), the
+ * `error` listener stays attached until that callback fires and is removed one
+ * turn after it, so a late failure's `error` event is swallowed, not thrown. A
+ * `write` that throws leaves no write outstanding; its listener goes at once.
+ */
+export function writeAndWait(
+  sink: Sink,
+  text: string,
+  timeoutMs: number = WRITE_ACK_TIMEOUT_MS,
+): Promise<void> {
   return new Promise((resolve, reject) => {
+    const events = errorEvents(sink);
+    let settled = false;
+    let outstanding = false;
+    const onError: ErrorListener = (err) => settle(false, err, false);
+    const stopListening = (): void => {
+      events?.off('error', onError);
+    };
+    function settle(ok: boolean, err: unknown, keepListener: boolean): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // A stream calls back with its error first and emits `error` after; the
+      // listener stays one turn longer so that event is heard, not thrown.
+      // While the write is outstanding, its callback removes the listener.
+      if (keepListener) setImmediate(stopListening);
+      else if (!outstanding) stopListening();
+      if (ok) resolve();
+      else reject(err);
+    }
+    function onWritten(err?: Error | null): void {
+      outstanding = false;
+      if (settled) setImmediate(stopListening);
+      else if (err) settle(false, err, true);
+      else settle(true, undefined, false);
+    }
+    events?.once('error', onError);
+    const timer = setTimeout(
+      () =>
+        settle(
+          false,
+          new Error(`The sink did not report the write within ${timeoutMs} ms.`),
+          false,
+        ),
+      timeoutMs,
+    );
     try {
-      sink.write(text, (err) => (err ? reject(err) : resolve()));
+      outstanding = true;
+      sink.write(text, onWritten);
     } catch (err) {
-      reject(err);
+      outstanding = false;
+      settle(false, err, false);
     }
   });
 }

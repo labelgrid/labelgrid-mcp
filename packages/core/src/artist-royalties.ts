@@ -193,8 +193,8 @@ function unknownOutcome(message: string, status: number, cause?: string): ApiRes
 
 /**
  * Creates an expense under the caller's idempotency key. Done only on a 201
- * whose uncommitted record shows every sent field; a replay of an earlier
- * request is marked as one.
+ * whose uncommitted record shows every sent field and no account that was not
+ * sent; a replay of an earlier request is checked the same way and marked as one.
  */
 export async function createArtistExpense(
   client: ExchangeClient,
@@ -202,6 +202,9 @@ export async function createArtistExpense(
   idempotencyKey: string,
   readBack: ExpenseReadBack,
 ): Promise<ApiResult<unknown>> {
+  if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+    return invalidSelector('The idempotency key must be 8 to 128 letters, digits, _ or -.');
+  }
   const body = pickExpenseFields(input);
   const { result, status, replayed } = await safeExchange(
     client,
@@ -209,7 +212,7 @@ export async function createArtistExpense(
     artistRoyaltyPaths.expenses(),
     { body, idempotency: true, idempotencyKey },
   );
-  const lost = `so the expense may have been created. Within 24 hours, send the same create again with the same idempotency key, fields and token: the API returns the expense it created, or creates it once. After 24 hours, look for it with ${readBack.list}, among committed and uncommitted expenses, before creating it again.`;
+  const lost = `so the expense may have been created. Within 24 hours of the first request made with this idempotency key, send the same create again with the same idempotency key, fields and token: the API returns the expense it created, or creates it once. After that, or when you do not know when that first request was made, look for it with ${readBack.list}, among committed and uncommitted expenses, before creating it again.`;
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
@@ -217,8 +220,7 @@ export async function createArtistExpense(
       return {
         error: {
           ...error,
-          suggestion:
-            'A request with this idempotency key is still running. Wait, then retry with the same idempotency key, fields and token.',
+          suggestion: `A request with this idempotency key is still running. Wait, then retry with the same idempotency key, fields and token, within 24 hours of the first request made with this key. After that, or when you do not know when that was, look for the expense with ${readBack.list}, among committed and uncommitted expenses; when it is not listed, wait and look again before creating it again.`,
         },
       };
     }
@@ -244,16 +246,7 @@ export async function createArtistExpense(
   if (id === undefined) {
     return unknownOutcome(`The create returned no expense record, ${lost}`, status);
   }
-  if (replayed) {
-    return {
-      data: {
-        replayed: true,
-        note: `This is the first response to this idempotency key, returned again; the expense may have changed since. Read it with ${readBack.one(id)} before acting on it.`,
-        expense: result.data,
-      },
-    };
-  }
-  if (status !== 201) {
+  if (!replayed && status !== 201) {
     return unknownOutcome(`The create answered ${status}, not 201, ${lost}`, status);
   }
   const expense = record(result.data) ?? {};
@@ -271,6 +264,28 @@ export async function createArtistExpense(
         message: `The create returned expense ${id}, but its record does not show ${what}. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
         status,
         details: { expense_id: id },
+      },
+    };
+  }
+  // An expense with an account goes to that account: a create that sent none
+  // is not done when its record shows one.
+  const shown = (value: unknown) => value !== undefined && value !== null;
+  if (body.account_id === undefined && (shown(expense.account_id) || shown(expense.account))) {
+    return {
+      error: {
+        code: 'UNKNOWN_OUTCOME',
+        message: `The create returned expense ${id}, but its record shows an account that was not sent. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
+        status,
+        details: { expense_id: id },
+      },
+    };
+  }
+  if (replayed) {
+    return {
+      data: {
+        replayed: true,
+        note: `This is the first response to this idempotency key, returned again; the expense may have changed since. Read it with ${readBack.one(id)} before acting on it.`,
+        expense: result.data,
       },
     };
   }
@@ -319,17 +334,19 @@ function showsField(
       if (sent === null) {
         return got === null && (expense.release === null || expense.release === undefined);
       }
-      if (got === null || got === undefined) return false;
-      const present = (value: unknown) => value !== undefined && value !== null;
-      if (release !== undefined && present(release.public_id)) {
-        if (String(got) !== String(release.public_id)) return false;
-      }
+      if (typeof sent !== 'string' && typeof sent !== 'number') return false;
+      // The record names its release by public id, a string; a nested public
+      // id, when present, is that same string.
+      if (typeof got !== 'string') return false;
+      const publicId = release?.public_id;
+      if (publicId !== undefined && publicId !== null && publicId !== got) return false;
       const s = String(sent);
+      const nestedId = release?.id;
       return (
-        String(got) === s ||
-        (release !== undefined &&
-          ((present(release.public_id) && String(release.public_id) === s) ||
-            (present(release.id) && String(release.id) === s)))
+        got === s ||
+        (/^[0-9]+$/.test(s) &&
+          (typeof nestedId === 'number' || typeof nestedId === 'string') &&
+          String(nestedId) === s)
       );
     }
     case 'description':

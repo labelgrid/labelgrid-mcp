@@ -24,11 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmation and stops with `PREVIEW_STALE` if its terms or recipient
   changed; this narrows the window before the commit but does not close it,
   and a commit whose result differs from the preview exits 1 with
-  `COMMITTED_WITH_CHANGES`. `create-expense` sends nothing until its
-  idempotency key is written to stderr (`KEY_NOT_SHOWN` otherwise).
-  `update-expense` takes `--clear-split` and `--clear-description`. Text from
-  the API is printed with control characters escaped. `download-statement`
-  writes nothing unless the download ends as a complete PDF.
+  `COMMITTED_WITH_CHANGES`. Without `--yes`, an expense that either read shows
+  as already committed stops with `ALREADY_COMMITTED`. `create-expense` sends
+  nothing until stderr confirms its idempotency key is written; when stderr
+  reports a failure or has not confirmed within 5 seconds, or when the key
+  would be masked in the output, it stops with `KEY_NOT_SHOWN`.
+  `update-expense` takes `--clear-split` and `--clear-description`. Outside
+  `--json`, text from the API is printed with control characters escaped.
+  `download-statement` writes nothing unless the download ends as a complete
+  PDF.
 
 ### Changed
 
@@ -41,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A usage error never prints a value given with `--token`.
+- A usage error and an `UNEXPECTED_ERROR` line never print a value given with
+  `--token`, as typed or trimmed, or the token the command read.
 - A download with `--force` reports its size without reading the destination
   back. On a filesystem without hardlinks, a download never removes a file
   that was already there and never writes through a path swapped in during

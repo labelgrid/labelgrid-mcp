@@ -21,10 +21,19 @@ import { registerUpload } from './commands/upload.js';
 import { registerWebhook } from './commands/webhook.js';
 import type { CliDeps } from './context.js';
 import { resolveDeps, resolveToken } from './context.js';
+import type { TokenStore } from './credentials.js';
 import { CliError, redactToken, scrubErrorMessage } from './errors.js';
 import { VERSION } from './version.js';
 
-/** Every value given to `--token` in argv, as `--token <v>` or `--token=<v>`. */
+/** The values given, without empty strings or duplicates. */
+function distinct(values: string[]): string[] {
+  return [...new Set(values.filter((v) => v.length > 0))];
+}
+
+/**
+ * Every value given to `--token` in argv, as `--token <v>` or `--token=<v>`,
+ * both as typed and trimmed (the value sent is trimmed).
+ */
 function argvTokens(argv: string[]): string[] {
   const values: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -32,7 +41,42 @@ function argvTokens(argv: string[]): string[] {
     if (arg === '--token' && i + 1 < argv.length) values.push(argv[i + 1]);
     else if (arg.startsWith('--token=')) values.push(arg.slice('--token='.length));
   }
-  return values.filter((v) => v.length > 0);
+  return distinct(values.flatMap((v) => [v, v.trim()]));
+}
+
+/**
+ * The token values an invocation holds: each `--token` value and the env token,
+ * as typed and trimmed, and `recorded` (what the token store returned or was
+ * given). Reads nothing, so it cannot fail.
+ */
+export function knownTokens(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  recorded: readonly string[] = [],
+): string[] {
+  const fromEnv = env.LABELGRID_API_TOKEN;
+  return distinct([
+    ...argvTokens(argv),
+    ...(fromEnv === undefined ? [] : [fromEnv, fromEnv.trim()]),
+    ...recorded,
+  ]);
+}
+
+/** The store, recording every token it returns or is given into `seen`. */
+function recordingStore(store: TokenStore, seen: string[]): TokenStore {
+  return {
+    save(token: string): string {
+      seen.push(token);
+      return store.save(token);
+    },
+    load(): string | null {
+      const token = store.load();
+      if (token !== null) seen.push(token);
+      return token;
+    },
+    clear: () => store.clear(),
+    describe: () => store.describe(),
+  };
 }
 
 /**
@@ -46,7 +90,14 @@ export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Co
   let cached: { value: string | undefined } | undefined;
   const redactionToken = (): string | undefined => {
     if (cached === undefined) {
-      cached = { value: resolveToken(resolved.env, resolved.tokenStore, undefined)?.token };
+      let value: string | undefined;
+      try {
+        value = resolveToken(resolved.env, resolved.tokenStore, undefined)?.token;
+      } catch {
+        // A store that cannot be read holds nothing to mask; the usage error stays one.
+        value = undefined;
+      }
+      cached = { value };
     }
     return cached.value;
   };
@@ -71,10 +122,10 @@ export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Co
       writeOut: (s) => resolved.stdout.write(s),
       writeErr: (s) =>
         resolved.stderr.write(
-          argvSecrets.reduce(
-            (text, secret) => redactToken(text, secret),
-            redactToken(s, redactionToken()),
-          ),
+          [redactionToken(), ...argvSecrets]
+            .filter((secret): secret is string => secret !== undefined && secret !== '')
+            .sort((a, b) => b.length - a.length)
+            .reduce((text, secret) => redactToken(text, secret), s),
         ),
     });
 
@@ -125,9 +176,12 @@ function addGlobalFlags(cmd: Command): void {
  * script prefix). Returns the process exit code.
  */
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
-  const resolved = resolveDeps(deps);
-  const program = buildProgram(deps, argvTokens(argv));
+  const env = deps.env ?? process.env;
+  const recorded: string[] = [];
   try {
+    const resolved = resolveDeps(deps);
+    const tokenStore = recordingStore(resolved.tokenStore, recorded);
+    const program = buildProgram({ ...deps, tokenStore }, argvTokens(argv));
     await program.parseAsync(argv, { from: 'user' });
     return 0;
   } catch (err) {
@@ -138,9 +192,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       // Help/version display exits 0; every other commander error is usage (2).
       return err.exitCode === 0 ? 0 : 2;
     }
+    // Masks the tokens this invocation held; nothing is read again here.
     const message = err instanceof Error ? err.message : 'Unexpected error.';
-    const token = resolveToken(resolved.env, resolved.tokenStore, undefined)?.token;
-    resolved.stderr.write(`UNEXPECTED_ERROR: ${scrubErrorMessage(message, token)}\n`);
+    const line = `UNEXPECTED_ERROR: ${scrubErrorMessage(message, knownTokens(argv, env, recorded))}\n`;
+    try {
+      (deps.stderr ?? process.stderr).write(line);
+    } catch {
+      // The exit code still reports the failure.
+    }
     return 1;
   }
 }

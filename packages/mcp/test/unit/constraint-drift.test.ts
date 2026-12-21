@@ -1641,6 +1641,20 @@ describe('check-api-coverage exit status (built catalog)', () => {
       expect(r3.stderr).toContain('body(application/json):commit');
     });
 
+    it('a fixed payload entry without a type is a failure', () => {
+      const untyped = arDoc();
+      updateBody(untyped).properties.commit = {};
+      const noType = { op: FIXED_ENTRY.op, tool: FIXED_ENTRY.tool, input: FIXED_ENTRY.input };
+      const r1 = drift.compareFixedPayloads(untyped, [noType]).failures;
+      expect(r1).toHaveLength(1);
+      expect(r1[0]).toContain('input and type');
+
+      const noInput = { op: FIXED_ENTRY.op, tool: FIXED_ENTRY.tool, type: FIXED_ENTRY.type };
+      const r2 = drift.compareFixedPayloads(arDoc(), [noInput]).failures;
+      expect(r2).toHaveLength(1);
+      expect(r2[0]).toContain('input and type');
+    });
+
     const check = (doc: Doc, m: Manifest = manifest) => cli(doc, fixtureTree(source(m)));
 
     it('exits 0 and reports 12 endpoints', () => {

@@ -1,6 +1,273 @@
-import { describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { Writable } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WRITE_ACK_TIMEOUT_MS, writeAndWait } from '../../src/output.js';
+import { knownTokens, runCli } from '../../src/program.js';
 import { VERSION } from '../../src/version.js';
-import { TEST_TOKEN, makeStubClient, run } from '../helpers.js';
+import { Buf, TEST_TOKEN, makeStubClient, memoryStore, run } from '../helpers.js';
+
+const secret = 'tok-secret-value-123456';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+/** Lets the event loop turn `n` times. */
+async function turns(n: number): Promise<void> {
+  for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+/** The outcome of `p`, or 'still waiting' when a real 1000 ms timer ends first. */
+async function raced(p: Promise<unknown>): Promise<unknown> {
+  let timer: NodeJS.Timeout | undefined;
+  const waiting = new Promise((resolve) => {
+    timer = setTimeout(() => resolve('still waiting'), 1000);
+  });
+  try {
+    return await Promise.race([
+      p.then(
+        () => 'resolved',
+        (err: unknown) => err,
+      ),
+      waiting,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Records whether `p` is still pending, resolved or rejected. */
+function track(p: Promise<unknown>): { state: string; error?: unknown } {
+  const t: { state: string; error?: unknown } = { state: 'pending' };
+  p.then(
+    () => {
+      t.state = 'resolved';
+    },
+    (err: unknown) => {
+      t.state = 'rejected';
+      t.error = err;
+    },
+  );
+  return t;
+}
+
+type Done = (err?: Error | null) => void;
+
+/** An event-emitting sink whose write is the function given. */
+function emitterSink(write: (chunk: string, done?: Done) => unknown) {
+  const sink = new EventEmitter() as EventEmitter & { write: typeof write };
+  sink.write = write;
+  return sink;
+}
+
+describe('writeAndWait', () => {
+  it('resolves once the sink calls back', async () => {
+    const buf = new Buf();
+    await expect(writeAndWait(buf, 'x\n')).resolves.toBeUndefined();
+    expect(buf.text).toBe('x\n');
+    const late = {
+      write: (_chunk: string, done?: Done) => {
+        setTimeout(() => done?.(), 20);
+        return false;
+      },
+    };
+    await expect(writeAndWait(late, 'x\n')).resolves.toBeUndefined();
+  });
+
+  it("rejects with the sink's error", async () => {
+    const sink = { write: (_chunk: string, done?: Done) => done?.(new Error('EPIPE')) };
+    await expect(writeAndWait(sink, 'x\n')).rejects.toThrow('EPIPE');
+  });
+
+  it('rejects when write throws', async () => {
+    const sink = {
+      write: () => {
+        throw new Error('EIO');
+      },
+    };
+    await expect(writeAndWait(sink, 'x\n')).rejects.toThrow('EIO');
+  });
+
+  it('gives up on a sink that never calls back', async () => {
+    const chunks: string[] = [];
+    const silent = {
+      write: (chunk: string) => {
+        chunks.push(chunk);
+        return true;
+      },
+    };
+    const outcome = await raced(writeAndWait(silent, 'x\n', 20));
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/did not report/);
+    expect(chunks).toEqual(['x\n']);
+  });
+
+  it('waits WRITE_ACK_TIMEOUT_MS by default', async () => {
+    expect(WRITE_ACK_TIMEOUT_MS).toBe(5000);
+    vi.useFakeTimers();
+    const silent = { write: () => true };
+    const t = track(writeAndWait(silent, 'x\n'));
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(t.state).toBe('pending');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.state).toBe('rejected');
+  });
+
+  it('the wait holds the process with a referenced timer', async () => {
+    const spy = vi.spyOn(globalThis, 'setTimeout');
+    const silent = { write: () => true };
+    const settled = writeAndWait(silent, 'x\n', 50).then(
+      () => 'resolved',
+      (err: unknown) => err,
+    );
+    const at = spy.mock.calls.findIndex((call) => call[1] === 50);
+    expect(at).toBeGreaterThanOrEqual(0);
+    const timer = spy.mock.results[at]?.value as NodeJS.Timeout;
+    expect(timer.hasRef()).toBe(true);
+    expect(await settled).toBeInstanceOf(Error);
+  });
+
+  it('a stream that fails calls back first and emits error after, and both are handled', async () => {
+    const stream = new Writable({
+      decodeStrings: false,
+      write(_chunk, _enc, done) {
+        done(new Error('EPIPE'));
+      },
+    });
+    const order: string[] = [];
+    let atEvent: number | undefined;
+    const write = stream.write.bind(stream);
+    stream.write = ((chunk: string, done?: Done) =>
+      write(chunk, (err) => {
+        order.push('callback');
+        done?.(err);
+      })) as typeof stream.write;
+    const emit = stream.emit.bind(stream);
+    stream.emit = ((event: string | symbol, ...args: unknown[]) => {
+      if (event === 'error') {
+        order.push('event');
+        atEvent = stream.listenerCount('error');
+        if (atEvent === 0) return false;
+      }
+      return emit(event, ...args);
+    }) as typeof stream.emit;
+
+    await expect(writeAndWait(stream, 'x\n', 1000)).rejects.toThrow('EPIPE');
+    await turns(2);
+    expect(order).toEqual(['callback', 'event']);
+    expect(atEvent).toBeGreaterThanOrEqual(1);
+    expect(stream.listenerCount('error')).toBe(0);
+  });
+
+  it('an error event before any callback rejects the wait', async () => {
+    let unheard = false;
+    const sink = emitterSink(() => {
+      setTimeout(() => {
+        if (sink.listenerCount('error') > 0) sink.emit('error', new Error('gone'));
+        else unheard = true;
+      }, 5);
+      return true;
+    });
+    const outcome = await raced(writeAndWait(sink, 'x\n', 1000));
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toBe('gone');
+    expect(unheard).toBe(false);
+    expect(sink.listenerCount('error')).toBe(0);
+  });
+
+  it('leaves no timer and no listener after a good write', async () => {
+    vi.useFakeTimers();
+    const sink = emitterSink((_chunk, done) => {
+      done?.();
+      return true;
+    });
+    await writeAndWait(sink, 'x\n');
+    expect(vi.getTimerCount()).toBe(0);
+    expect(sink.listenerCount('error')).toBe(0);
+  });
+
+  it('failures on one sink leave no listener behind', async () => {
+    let kept: Done | undefined;
+    let mode: 'keep' | 'throw' | 'fail' = 'keep';
+    const sink = emitterSink((_chunk, done) => {
+      if (mode === 'keep') {
+        kept = done;
+        return true;
+      }
+      if (mode === 'throw') throw new Error('EIO');
+      done?.(new Error('EPIPE'));
+      return false;
+    });
+
+    const first = writeAndWait(sink, 'x\n', 20);
+    const firstOutcome = await raced(first);
+    expect(firstOutcome).toBeInstanceOf(Error);
+    await turns(2);
+    // The timed-out write is still outstanding: its listener stays.
+    expect(sink.listenerCount('error')).toBe(1);
+
+    mode = 'throw';
+    await expect(writeAndWait(sink, 'x\n', 1000)).rejects.toThrow('EIO');
+    await turns(2);
+    expect(sink.listenerCount('error')).toBe(1);
+
+    mode = 'fail';
+    await expect(writeAndWait(sink, 'x\n', 1000)).rejects.toThrow('EPIPE');
+    await turns(2);
+    expect(sink.listenerCount('error')).toBe(1);
+
+    expect(() => kept?.()).not.toThrow();
+    expect(() => kept?.(new Error('late'))).not.toThrow();
+    await turns(2);
+    expect(sink.listenerCount('error')).toBe(0);
+    await expect(first).rejects.toBe(firstOutcome);
+  });
+
+  it('keeps the error listener until a timed-out write calls back', async () => {
+    let held: Done | undefined;
+    const sink = emitterSink((_chunk, done) => {
+      held = done;
+      return true;
+    });
+    const outcome = await raced(writeAndWait(sink, 'x\n', 20));
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/did not report/);
+    await turns(2);
+    expect(sink.listenerCount('error')).toBe(1);
+
+    held?.(new Error('EPIPE'));
+    const atEmit = sink.listenerCount('error');
+    let heard = false;
+    expect(() => {
+      heard = sink.emit('error', new Error('EPIPE'));
+    }).not.toThrow();
+    expect(atEmit).toBe(1);
+    expect(heard).toBe(true);
+    await turns(1);
+    expect(sink.listenerCount('error')).toBe(0);
+
+    expect(await raced(writeAndWait(sink, 'x\n', 20))).toBeInstanceOf(Error);
+    expect(sink.listenerCount('error')).toBe(1);
+    held?.();
+    expect(sink.listenerCount('error')).toBe(1);
+    await turns(1);
+    expect(sink.listenerCount('error')).toBe(0);
+  });
+
+  it('a confirmation is accepted however long the write took', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const sink = {
+      write: (_chunk: string, done?: Done) => {
+        vi.setSystemTime(Date.now() + 6000);
+        done?.();
+        return true;
+      },
+    };
+    await expect(writeAndWait(sink, 'x\n')).resolves.toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
 
 describe('exit codes', () => {
   it('success is 0', async () => {
@@ -157,6 +424,73 @@ describe('unexpected-error output is scrubbed', () => {
     expect(r.stderr).not.toContain(TEST_TOKEN);
   });
 
+  it('redacts a --token value from an unexpected error message', async () => {
+    for (const given of [secret, ` ${secret} `]) {
+      const r = await run(['auth', 'whoami', '--token', given], {
+        env: {},
+        createClient: () => {
+          throw new Error(`connection to ${secret} refused`);
+        },
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('UNEXPECTED_ERROR:');
+      expect(r.stderr).toContain('[redacted]');
+      expect(r.stderr).not.toContain(secret);
+    }
+  });
+
+  it('reports an error instead of rejecting when the token store cannot be read', async () => {
+    const store = {
+      ...memoryStore(),
+      load(): string | null {
+        throw new Error(`store unreadable near ${secret}`);
+      },
+    };
+    const a = await run(['auth', 'whoami', '--token', secret], { env: {}, store });
+    expect(a.code).toBe(1);
+    expect(a.stderr).toContain('UNEXPECTED_ERROR:');
+    expect(a.stderr).not.toContain(secret);
+
+    const b = await run(['frobnicate'], { env: {}, store });
+    expect(b.code).toBe(2);
+    expect(b.stderr).toContain('frobnicate');
+  });
+
+  it('masks the stored token the command used when the store changes afterwards', async () => {
+    let loads = 0;
+    const store = {
+      ...memoryStore(),
+      load(): string | null {
+        loads += 1;
+        return loads === 1 ? secret : null;
+      },
+    };
+    const r = await run(['auth', 'whoami'], {
+      env: {},
+      store,
+      createClient: () => {
+        throw new Error(`connection to ${secret} refused`);
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNEXPECTED_ERROR:');
+    expect(r.stderr).toContain('[redacted]');
+    expect(r.stderr).not.toContain(secret);
+  });
+
+  it('knownTokens lists every spelling and reads nothing', () => {
+    const tokens = knownTokens(
+      ['--token', ' a-b ', '--token=c-d', '--token', ''],
+      { LABELGRID_API_TOKEN: ' e-f ' },
+      ['g-h'],
+    );
+    for (const value of [' a-b ', 'a-b', 'c-d', ' e-f ', 'e-f', 'g-h']) {
+      expect(tokens).toContain(value);
+    }
+    expect(tokens).not.toContain('');
+    expect(new Set(tokens).size).toBe(tokens.length);
+  });
+
   it('leaves a structured API error unchanged (no [redacted] mask)', async () => {
     const r = await run(['auth', 'whoami'], {
       clientCfg: {
@@ -167,5 +501,26 @@ describe('unexpected-error output is scrubbed', () => {
     expect(r.stderr).toContain('NOT_FOUND: nope');
     expect(r.stderr).not.toContain('[redacted]');
     expect(r.stderr).not.toContain('UNEXPECTED_ERROR');
+  });
+
+  it('an unexpected error ends with exit 1 when stderr cannot be written', async () => {
+    const code = runCli(['auth', 'whoami'], {
+      env: { LABELGRID_API_TOKEN: TEST_TOKEN },
+      stdout: new Buf(),
+      stderr: {
+        write() {
+          throw new Error('EIO');
+        },
+      },
+      tokenStore: memoryStore(),
+      createClient: () => {
+        throw new Error('boom');
+      },
+      readLine: async () => '',
+      stdinIsTTY: false,
+      readSecret: async () => '',
+      resendSignal: () => {},
+    });
+    await expect(code).resolves.toBe(1);
   });
 });
