@@ -250,6 +250,7 @@ describe('per-tool allowlists', () => {
       'verdict',
       'awaiting_explanation',
       'customer_reason',
+      'allow_user_note',
     ]);
     expect([...CONCISE_ALLOWLISTS.get_delivery_queue]).toEqual([
       'state',
@@ -537,5 +538,292 @@ describe('applyCatalogProjection', () => {
     const error = { code: 'NOT_FOUND', message: 'nope', status: 404 };
     const r = applyCatalogProjection({ error }, 'get_catalog_item', 'release', undefined);
     expect('error' in r && r.error).toBe(error);
+  });
+
+  describe('store rows in a concise release read', () => {
+    const meta = { current_page: 1, per_page: 2, total: 2 };
+    const offByGenre = () => ({
+      distro_outlet_id: 'store-a',
+      enabled: false,
+      rights_claim_behavior: 0,
+      exclusive_period: null,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: {
+        genre_id: 12,
+        genre_name: 'Comedy',
+        suggested_genres: [
+          { id: 3, name: 'Pop', parent: 'x' },
+          { id: 4, name: 'Dance' },
+        ],
+        internal_ref: 'drop',
+      },
+    });
+    const on = () => ({
+      distro_outlet_id: 'store-b',
+      enabled: true,
+      exclusive_period: '4',
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    });
+    const onWithReason = () => ({
+      distro_outlet_id: 'store-c',
+      enabled: true,
+      last_ineligibility_reason_code: 'spoken_word_duration_unavailable',
+      ineligibility_detail: null,
+    });
+    const offNoReason = () => ({
+      distro_outlet_id: 'store-d',
+      enabled: false,
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    });
+    const notMapped = () => ({
+      distro_outlet_id: 'store-e',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_mapped',
+      ineligibility_detail: {
+        genre_id: 31,
+        genre_name: 'Audiobook',
+        suggested_genres: [{ id: 5, name: 'Spoken' }],
+      },
+    });
+    const nullGenre = () => ({
+      distro_outlet_id: 'store-f',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: { genre_id: null, genre_name: null, suggested_genres: [] },
+    });
+
+    const offProjected = {
+      distro_outlet_id: 'store-a',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: {
+        genre_id: 12,
+        genre_name: 'Comedy',
+        suggested_genres: [
+          { id: 3, name: 'Pop' },
+          { id: 4, name: 'Dance' },
+        ],
+      },
+    };
+    const onProjected = {
+      distro_outlet_id: 'store-b',
+      enabled: true,
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    };
+    const onWithReasonProjected = {
+      distro_outlet_id: 'store-c',
+      enabled: true,
+      last_ineligibility_reason_code: 'spoken_word_duration_unavailable',
+      ineligibility_detail: null,
+    };
+    const offNoReasonProjected = {
+      distro_outlet_id: 'store-d',
+      enabled: false,
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    };
+    const notMappedProjected = {
+      distro_outlet_id: 'store-e',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_mapped',
+      ineligibility_detail: {
+        genre_id: 31,
+        genre_name: 'Audiobook',
+        suggested_genres: [{ id: 5, name: 'Spoken' }],
+      },
+    };
+    const nullGenreProjected = {
+      distro_outlet_id: 'store-f',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: { genre_id: null, genre_name: null, suggested_genres: [] },
+    };
+
+    /** What the generic walk alone leaves of the first two store rows. */
+    const offWalked = {
+      distro_outlet_id: 'store-a',
+      ineligibility_detail: {
+        genre_id: 12,
+        suggested_genres: [
+          { id: 3, name: 'Pop' },
+          { id: 4, name: 'Dance' },
+        ],
+      },
+    };
+    const onWalked = { distro_outlet_id: 'store-b' };
+
+    it("keeps each store row's switch, reason and genre detail on a concise get_catalog_item", () => {
+      const r = applyCatalogProjection(
+        {
+          data: {
+            id: 7,
+            title: 'R',
+            dsp_configs: [
+              offByGenre(),
+              on(),
+              onWithReason(),
+              offNoReason(),
+              notMapped(),
+              nullGenre(),
+            ],
+          },
+        },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        id: 7,
+        title: 'R',
+        dsp_configs: [
+          offProjected,
+          onProjected,
+          onWithReasonProjected,
+          offNoReasonProjected,
+          notMappedProjected,
+          nullGenreProjected,
+        ],
+        _projection: 'concise',
+      });
+    });
+
+    it("leaves each concise search_catalog release row's store rows as the generic walk leaves them", () => {
+      const r = applyCatalogProjection(
+        {
+          data: {
+            data: [
+              { id: 7, dsp_configs: [offByGenre()] },
+              { id: 8, dsp_configs: [on()] },
+            ],
+            meta,
+          },
+        },
+        'search_catalog',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        data: [
+          { id: 7, dsp_configs: [offWalked] },
+          { id: 8, dsp_configs: [onWalked] },
+        ],
+        meta,
+        _projection: 'concise',
+      });
+    });
+
+    it('keeps the store rows and the review status of one release row together', () => {
+      const r = applyCatalogProjection(
+        { data: { ...unanswered(), dsp_configs: [offByGenre()] } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        ...unansweredProjected,
+        dsp_configs: [offProjected],
+        _projection: 'concise',
+      });
+    });
+
+    it('does not pick dsp_configs nested under another row', () => {
+      const onTrack = applyCatalogProjection(
+        { data: { id: 5, title: 'T', release: { id: 7, dsp_configs: [offByGenre()] } } },
+        'get_catalog_item',
+        'track',
+        undefined,
+      );
+      expect('data' in onTrack && onTrack.data).toEqual({
+        id: 5,
+        title: 'T',
+        release: { id: 7, dsp_configs: [offWalked] },
+        _projection: 'concise',
+      });
+      const underTracks = applyCatalogProjection(
+        { data: { id: 7, tracks: [{ id: 5, dsp_configs: [offByGenre()] }] } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in underTracks && underTracks.data).toEqual({
+        id: 7,
+        tracks: [{ id: 5, dsp_configs: [offWalked] }],
+        _projection: 'concise',
+      });
+    });
+
+    it("a non-release entity's own top-level dsp_configs keeps the generic projection", () => {
+      for (const entity of ['track', 'label']) {
+        const r = applyCatalogProjection(
+          { data: { id: 5, title: 'T', dsp_configs: [offByGenre(), on()] } },
+          'get_catalog_item',
+          entity,
+          undefined,
+        );
+        expect('data' in r && r.data).toEqual({
+          id: 5,
+          title: 'T',
+          dsp_configs: [offWalked, onWalked],
+          _projection: 'concise',
+        });
+      }
+    });
+
+    it('a non-object store row stays as it is and a non-object detail is dropped', () => {
+      const r = applyCatalogProjection(
+        {
+          data: {
+            id: 7,
+            dsp_configs: [
+              'store-x',
+              { distro_outlet_id: 'store-y', enabled: false, ineligibility_detail: 'x' },
+            ],
+          },
+        },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        id: 7,
+        dsp_configs: ['store-x', { distro_outlet_id: 'store-y', enabled: false }],
+        _projection: 'concise',
+      });
+    });
+
+    it('detailed mode returns the store rows verbatim', () => {
+      const data = { id: 7, title: 'R', dsp_configs: [offByGenre(), on()] };
+      const r = applyCatalogProjection({ data }, 'get_catalog_item', 'release', 'detailed');
+      expect('data' in r && r.data).toBe(data);
+    });
+
+    it('an empty or absent dsp_configs stays as it is', () => {
+      const empty = applyCatalogProjection(
+        { data: { id: 7, dsp_configs: [] } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in empty && empty.data).toEqual({
+        id: 7,
+        dsp_configs: [],
+        _projection: 'concise',
+      });
+      const absent = applyCatalogProjection(
+        { data: { id: 7, title: 'R' } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in absent && absent.data).toEqual({
+        id: 7,
+        title: 'R',
+        _projection: 'concise',
+      });
+      expect('data' in absent && absent.data).not.toHaveProperty('dsp_configs');
+    });
   });
 });

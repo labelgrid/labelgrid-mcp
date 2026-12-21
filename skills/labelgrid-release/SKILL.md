@@ -155,8 +155,14 @@ quality report before confirming the release.
   full-write) or `labelgrid release confirm-review <release-id>` (CLI; prompts for
   confirmation) after reviewing. Accepting the hold sends the release onward toward
   distribution — do it only on explicit user direction, never to "unstick" a workflow.
-  If confirmation returns `blocking_issues_open`, resolve each entry in `blocking_issues`
-  or add the requested customer note to that review issue, then retry confirmation.
+  If confirmation returns `blocking_issues_open`, each entry in `blocking_issues` gives
+  only an issue `id` and `code`. Read `get_release_review` with `view: 'quality_report'`
+  and `response_format: 'detailed'` (it also shows `hold`, `stale` and
+  `checks_in_progress`; `view: 'issues'` is empty during a hold) and find each blocker by
+  `id`; if one is not there, stop and report it. When its `requires_feedback` and
+  `allow_user_note` are both true and its `status` is `confirmed`, answer it with a note;
+  otherwise fix it on the release. Read its `level` again before retrying confirmation;
+  if it is still `blocking`, stop and tell the user: never add another note to retry.
 
 ### Step 7 — Distribute (final, consequential)
 
@@ -174,9 +180,11 @@ The server enforces the account's weekly submission limit.
 
 **If distribution is refused for missing proof:**
 
-- `proof_documents_required` means the release was sent back and still needs proof. The
-  error carries `sendback_at` (the latest send-back) and `requirements`, one entry per
-  request code: `issue_ids`, `missing`, `document_types`.
+- `proof_documents_required` (the tool result's `error.code`) means the release was sent
+  back and still needs proof. The error carries `sendback_at` (the latest send-back) and
+  `requirements`, one entry per request code: `issue_ids`, `missing`, `document_types`,
+  and when present `issue_code` (the `code` that `view: 'issues'` shows for that issue)
+  and `insufficient_reasons`.
 - For every id in `issue_ids`, read the issue (`get_release_review`, `view: 'issues'`):
   its `affected_tracks` are the tracks the request is about. Then read
   `view: 'documents'`: `upload.answerable_issues` gives, per listed request, the accepted
@@ -199,8 +207,14 @@ The server enforces the account's weekly submission limit.
   that upload is refused, use the licence route when `missing` lists `track_license`;
   otherwise report the refusal to the user. Never drop `review_issue_id` to get an
   upload through: a general upload does not answer the request.
-- A document judged insufficient does not answer a request (`view: 'documents'` shows
-  `verdict` and `verdict_reason`). Uploading the same file again does not help.
+- A document judged insufficient does not answer a request. `insufficient_reasons` may be
+  absent or empty; when it lists reasons (such as `unsigned` or `track_not_named`), they
+  cover every file judged insufficient for that request, not one file. Before asking the
+  user to replace a file, read `view: 'documents'` and check each file's `verdict` and
+  `verdict_reason`; ask only for the files judged insufficient, with a file that fixes
+  the reason. Uploading the same file again does not help: a copy keeps its verdict.
+  Upload a corrected or replacement file under a new `idempotency_key`; reuse a key only
+  to retry the same unchanged upload whose outcome you did not see.
 - If the issue lists no affected tracks, do not pick a track. The refusal message may
   name the tracks; show it to the user and confirm before asking for or uploading a
   file. Never branch on the message text.
@@ -230,20 +244,48 @@ Drafts are freely editable. Once a release is submitted or distributed some fiel
 changing one returns a 403 with code `RELEASE_LOCKED_FIELDS` naming exactly which fields
 cannot change.
 
+### A store row is off or gives a reason
+
+- Read the release with `get_catalog_item` (`entity: 'release'`): each `dsp_configs` row
+  has `enabled`, `last_ineligibility_reason_code` and `ineligibility_detail`. Concise
+  `search_catalog` rows do not carry them. `enabled` and the code are independent: a row
+  can be on and still give a code, so read both.
+- A non-null `ineligibility_detail` means that store does not take the release's genre
+  (`ineligibility_detail.genre_name`; the code is for example `genre_not_allowed`).
+  `ineligibility_detail.suggested_genres` lists genres the store accepts and can be
+  empty. Changing the genre is the user's call: show the options and never pick one
+  without asking.
+- Another `last_ineligibility_reason_code` with a null detail: tell the user the code and
+  do not guess a fix. A null code gives no reason. Branch on these fields, not on any
+  text.
+
 ### Review issues after submission
 
 - MCP: `get_release_review` with `view: 'issues'` — each issue carries a `code` (see
-  `list_reference_data` `type: 'issue_definitions'`), severity, and a `level`. Explain a
-  fix or add context with `add_review_issue_note` (`review_issue_id` comes from the
-  issues view).
+  `list_reference_data` `type: 'issue_definitions'`), severity, a `level` and
+  `allow_user_note`. Explain a fix or add context with `add_review_issue_note` on an
+  issue whose `allow_user_note` is true (`review_issue_id` is the issue's `id` from the
+  issues view, or from `view: 'quality_report'` while the release is on hold).
 - CLI: `labelgrid review issues --release <release-id>` and
   `labelgrid review note --issue <issue-id> --text "<note>"`.
 - Route on `level`: `blocking` (fix it, or answer it when it asks for an answer),
   `answered` (your reply is in and LabelGrid acts next: do not add the same answer
-  again, even though `requires_feedback` is still true), `requires_feedback` (reply with
-  a note), `informational`. The issue with code `metadata.ai-disclosure-understated` is
-  answered with a note saying how the audio was made, never with a document. Some issues
-  take neither a note nor a document and must be fixed on the release.
+  again, even though `requires_feedback` is still true), `requires_feedback` (it needs
+  your answer), `informational`. The issue with code `metadata.ai-disclosure-understated`
+  is answered with a note saying how the audio was made, never with a document. Some
+  issues take neither a note nor a document and must be fixed on the release.
+- Answer with a note only when the issue's `allow_user_note` is true; `requires_feedback`
+  does not tell you that. A note to an issue with `allow_user_note: false` is refused
+  (`ISSUE_NOTES_NOT_ALLOWED`): fix it on the release, or upload a document when
+  `view: 'documents'` lists the issue in `answerable_issues`. If `upload_review_document`
+  is refused with `DOCUMENT_ISSUE_NOT_ACCEPTING`, read the same issue again by its `id`
+  before switching to a note, and switch only if it shows `allow_user_note: true`,
+  `status` `confirmed` and a `level` other than `answered`. If `allow_user_note` is
+  missing from the read, read it again; if it is still missing, stop and tell the user.
+  A note never replaces proof that a `requirements` entry or `answerable_issues` still
+  asks for, and the proof-of-rights checks below still apply. Branch on the tool result's
+  `error.code` (it carries the API's `error_code`) and `allow_user_note`, never on the
+  message; with the CLI, pass `--json` to read a refusal as JSON.
 - Notes carry `verdict`, `awaiting_explanation` and `customer_reason`. A null `verdict`
   with `awaiting_explanation: true` is a decision whose explanation is pending.
 - A note is 10 to 2,000 characters and every call appends one. After a call whose
