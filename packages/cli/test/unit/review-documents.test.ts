@@ -1071,6 +1071,24 @@ describe('review upload-document', () => {
       }
     });
 
+    it('a --tracks value that holds a token with a comma is masked whole', async () => {
+      const token = 'tokpart1,tokpart2';
+      const r = await runReal(
+        ['--yes', ...base, pdfPath, '--type', 'rights_proof', '--tracks', token],
+        {
+          env: { LABELGRID_API_TOKEN: token, LABELGRID_API_URL: API },
+          readLine: async () => 'y',
+          fetch: () => json(created, 201),
+        },
+      );
+      expect(r.code).toBe(2);
+      expect(r.fetches).toHaveLength(0);
+      expect(r.stderr).toContain('--tracks');
+      expect(r.stderr).toContain('[redacted]');
+      expect(r.stderr).not.toContain('tokpart1');
+      expect(r.stderr).not.toContain('tokpart2');
+    });
+
     it('a non-decimal --issue', async () => {
       for (const issue of ['abc', '0', '9e3', '0x10', '-1']) {
         const r = await refused([

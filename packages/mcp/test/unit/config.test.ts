@@ -88,6 +88,32 @@ describe('loadConfig timeouts', () => {
     expect(loadConfig(baseEnv({ LABELGRID_TIMEOUT_MS: '12.5' })).timeoutMs).toBeUndefined();
     expect(loadConfig(baseEnv({ LABELGRID_TIMEOUT_MS: '0' })).timeoutMs).toBeUndefined();
   });
+
+  it('a timeout variable set to the token warns without it', () => {
+    const secret = 'tok_secret_value_9f3a';
+    const writes: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    let c: ReturnType<typeof loadConfig>;
+    try {
+      c = loadConfig({
+        LABELGRID_API_TOKEN: secret,
+        LABELGRID_TIMEOUT_MS: secret,
+        LABELGRID_TRANSFER_TIMEOUT_MS: ` ${secret} `,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const written = writes.join('\n');
+    expect(written).toContain('LABELGRID_TIMEOUT_MS');
+    expect(written).toContain('LABELGRID_TRANSFER_TIMEOUT_MS');
+    expect(written).toContain('[redacted]');
+    expect(written).not.toContain(secret);
+    expect(c.timeoutMs).toBeUndefined();
+    expect(c.rawTimeoutMs).toBeUndefined();
+  });
 });
 
 describe('loadConfig download directory', () => {
@@ -234,6 +260,25 @@ describe('loadConfig toolsets', () => {
     const written = err.mock.calls.map((call) => String(call[0])).join('\n');
     expect(written).toContain('bogus');
     expect(c.toolsets?.has('catalog')).toBe(true);
+  });
+
+  it('a toolset list that holds the token warns without it, whole or split at a comma', () => {
+    const secret = 'tok_secret_value_9f3a';
+    const cases: Array<[string, string]> = [
+      [secret, `catalog,${secret}`],
+      ['tokpart1,tokpart2', 'catalog,tokpart1,tokpart2'],
+    ];
+    for (const [token, toolsets] of cases) {
+      const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      const c = loadConfig({ LABELGRID_API_TOKEN: token, LABELGRID_TOOLSETS: toolsets });
+      const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+      err.mockRestore();
+      expect(written, toolsets).toContain('Unknown toolset in LABELGRID_TOOLSETS');
+      expect(written, toolsets).not.toContain(secret);
+      expect(written, toolsets).not.toContain('tokpart1');
+      expect(written, toolsets).not.toContain('tokpart2');
+      expect(c.toolsets?.has('catalog'), toolsets).toBe(true);
+    }
   });
 
   it('translates legacy toolset names to their current toolset', () => {

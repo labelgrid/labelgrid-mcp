@@ -35,7 +35,7 @@ import { buildContext } from '../context.js';
 import { displayText } from '../display.js';
 import { validateOutPath } from '../downloads.js';
 import { apiFailure } from '../errors.js';
-import { printData, scrubSecrets, writeAndWait } from '../output.js';
+import { maskData, maskError, printData, scrubSecrets, writeAndWait } from '../output.js';
 import {
   requireAccountId,
   requireDecimal,
@@ -70,11 +70,13 @@ const TERMS = [
 
 /**
  * Prints a structured error, then (outside `--json`) its suggestion on its
- * own line, and ends the command with exit 1. The stderr lines show API text
- * escaped; the `--json` error on stdout is the error as received.
+ * own line, and ends the command with exit 1. The error is masked first; the
+ * stderr lines show its text escaped, the `--json` error on stdout is the
+ * masked error as it is.
  */
-function fail(ctx: CommandContext, error: ApiError): never {
+function fail(ctx: CommandContext, received: ApiError): never {
   const { stderr, stdout, secrets } = ctx.out;
+  const error = maskError(received, secrets);
   // A stderr that cannot be written does not stop the --json error or the exit with 1.
   const toStderr = (text: string): void => {
     try {
@@ -87,7 +89,7 @@ function fail(ctx: CommandContext, error: ApiError): never {
     `${scrubSecrets(`${displayText(error.code)}: ${displayText(error.message)}`, secrets)}\n`,
   );
   if (ctx.out.json) {
-    stdout.write(`${scrubSecrets(JSON.stringify({ error }, null, 2), secrets)}\n`);
+    stdout.write(`${JSON.stringify({ error }, null, 2)}\n`);
   } else if (error.suggestion !== undefined) {
     toStderr(`${scrubSecrets(displayText(error.suggestion), secrets)}\n`);
   }
@@ -110,13 +112,14 @@ function escapedCopy(value: unknown): unknown {
 }
 
 /**
- * Prints a result's data (escaped outside `--json`), or fails with its error
- * (a 401 gains the access advice). Returns the data as received.
+ * Prints a result's data (masked, then escaped outside `--json`), or fails
+ * with its error (a 401 gains the access advice). Returns the data as received.
  */
 function show(ctx: CommandContext, result: ApiResult<unknown>): unknown {
   const checked = withAccessHint(result);
   if ('error' in checked) fail(ctx, checked.error);
-  printData(ctx.out, ctx.out.json ? checked.data : escapedCopy(checked.data));
+  const masked = maskData(checked.data, ctx.out.secrets);
+  printData(ctx.out, ctx.out.json ? masked : escapedCopy(masked));
   return checked.data;
 }
 
@@ -128,10 +131,14 @@ function paging(opts: { page?: string; perPage?: string }): Record<string, unkno
   return { page: opts.page, per_page: opts.perPage };
 }
 
-/** A term as shown to a person: API text escaped, a null as "not set". */
-function term(value: unknown): string {
+/**
+ * A term as shown to a person: masked with `secrets`, then serialised and
+ * escaped; a null as "not set".
+ */
+function term(value: unknown, secrets: readonly string[]): string {
   if (value === null || value === undefined) return 'not set';
-  return displayText(typeof value === 'string' ? value : JSON.stringify(value));
+  const masked = maskData(value, secrets);
+  return displayText(typeof masked === 'string' ? masked : JSON.stringify(masked));
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -242,25 +249,26 @@ function proveTerms(expense: Record<string, unknown>): Preview | { lacks: string
 function printTerms(ctx: CommandContext, expenseId: number, preview: Preview): void {
   const e = preview.expense;
   const r = preview.recipient;
+  const s = ctx.out.secrets;
   const lines = [
     `expense ${expenseId}`,
-    `date: ${term(e.date)}`,
-    `category: ${term(e.category)}`,
-    `amount: ${term(e.amount)}`,
-    `ledger amount: ${term(e.ledger_amount)}`,
-    `split: ${e.artist_split_percentage === null ? 'not set' : `${term(e.artist_split_percentage)}%`}`,
+    `date: ${term(e.date, s)}`,
+    `category: ${term(e.category, s)}`,
+    `amount: ${term(e.amount, s)}`,
+    `ledger amount: ${term(e.ledger_amount, s)}`,
+    `split: ${e.artist_split_percentage === null ? 'not set' : `${term(e.artist_split_percentage, s)}%`}`,
     r.kind === 'account'
-      ? `account: ${term(r.number)} (${term(r.artist)})`
-      : `release: ${term(r.title)} (${term(r.publicId)})`,
+      ? `account: ${term(r.number, s)} (${term(r.artist, s)})`
+      : `release: ${term(r.title, s)} (${term(r.publicId, s)})`,
   ];
-  ctx.out.stderr.write(scrubSecrets(`${lines.join('\n')}\n`, ctx.out.secrets));
+  ctx.out.stderr.write(scrubSecrets(`${lines.join('\n')}\n`, s));
 }
 
-function commitPrompt(expenseId: number, r: Recipient): string {
+function commitPrompt(expenseId: number, r: Recipient, s: readonly string[]): string {
   const asStored = `commit artist expense ${expenseId} as stored when the request is made`;
   return r.kind === 'account'
-    ? `${asStored}, to account ${term(r.number)} (${term(r.artist)}): this applies it to the artist's balance and cannot be undone`
-    : `${asStored}, split among the artists on release ${term(r.title)} (${term(r.publicId)}) as they are when the commit is posted: this applies it to their balances and cannot be undone`;
+    ? `${asStored}, to account ${term(r.number, s)} (${term(r.artist, s)}): this applies it to the artist's balance and cannot be undone`
+    : `${asStored}, split among the artists on release ${term(r.title, s)} (${term(r.publicId, s)}) as they are when the commit is posted: this applies it to their balances and cannot be undone`;
 }
 
 function sameTerm(field: (typeof TERMS)[number], before: unknown, after: unknown): boolean {
@@ -324,7 +332,7 @@ function noteChanges(
       ctx,
       field === 'recipient'
         ? `the recipient changed ${when}.\n`
-        : `${field} changed ${when}: was ${term(before[field])}, now ${term(after[field])}.\n`,
+        : `${field} changed ${when}: was ${term(before[field], ctx.out.secrets)}, now ${term(after[field], ctx.out.secrets)}.\n`,
     );
   }
 }
@@ -744,7 +752,7 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
         printTerms(ctx, expenseId, preview);
         await confirmOrAbort(
           ctx.out,
-          commitPrompt(expenseId, preview.recipient),
+          commitPrompt(expenseId, preview.recipient, ctx.out.secrets),
           false,
           ctx.readLine,
         );

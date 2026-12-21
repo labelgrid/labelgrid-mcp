@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the reads return.
 - A tool result, and the log line for a tool call or for a tool that throws,
   never contain the configured API token; it is replaced with `[redacted]`.
+- The configured API token is also masked in a resource read, in the error for
+  a tool call refused before its handler runs, in a protocol error, in the
+  startup and configuration warnings and in the inline CSV of
+  `download_statement`, including a token that holds a character JSON escapes
+  or sits where a long text is cut. A token is replaced in the data before the
+  result text is built, so the text stays valid JSON. Listings, tool names and
+  schemas are never rewritten.
 - `download_statement` on a filesystem without hardlinks never removes a file
   that was already at `save_to_path`, and never writes through a path swapped
   in during the copy.

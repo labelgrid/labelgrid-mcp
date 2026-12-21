@@ -331,6 +331,20 @@ describe('download_statement format=csv', () => {
     expect(d.bytes).toBe(200 * 1024);
   });
 
+  it('a token across the inline CSV cut leaves no part of it', async () => {
+    const secret = 'tok_secret_value_9f3a';
+    const csv = `${'x'.repeat(100 * 1024 - 10)}${secret},tail\n`;
+    const { ctx } = harness(async () => new Response(csv, { status: 200 }));
+    const r = await byName('download_statement').handler(
+      { format: 'csv', invoice_number: 'INV-1' },
+      { ...ctx, config: { ...ctx.config, token: secret } },
+    );
+    const d = data(r) as { content: string; truncated: boolean; bytes: number };
+    expect(d.content).not.toContain('tok_secret');
+    expect(d.truncated).toBe(true);
+    expect(d.bytes).toBe(Buffer.byteLength(csv));
+  });
+
   it('returns inline CSV untruncated when small', async () => {
     const { ctx } = harness(csvResponder);
     const r = await byName('download_statement').handler(

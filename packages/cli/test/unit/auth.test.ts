@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { memoryStore, run } from '../helpers.js';
+import { TEST_TOKEN, memoryStore, run } from '../helpers.js';
 
 describe('auth login/logout', () => {
   it('login --token stores the token without echoing its value', async () => {
@@ -64,6 +64,31 @@ describe('auth login/logout', () => {
     const r = await run(['auth', 'logout'], { env: {}, store: memoryStore(null) });
     expect(r.code).toBe(0);
     expect(r.stdout).toContain('No stored token');
+  });
+
+  it('login masks the token when storing a padded --token fails', async () => {
+    const store = {
+      ...memoryStore(),
+      save(): string {
+        throw new Error('could not store padded-tok-123');
+      },
+    };
+    const r = await run(['auth', 'login', '--token', ' padded-tok-123 '], { env: {}, store });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNEXPECTED_ERROR:');
+    expect(r.stderr).not.toContain('padded-tok-123');
+  });
+
+  it('a failed hidden read masks the env token', async () => {
+    const r = await run(['auth', 'login'], {
+      env: { LABELGRID_API_TOKEN: TEST_TOKEN },
+      stdinIsTTY: true,
+      readSecret: async () => {
+        throw new Error(`terminal failed near ${TEST_TOKEN}`);
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).not.toContain(TEST_TOKEN);
   });
 });
 

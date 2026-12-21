@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A usage error and an `UNEXPECTED_ERROR` line never print a value given with
   `--token`, as typed or trimmed, or the token the command read.
+- Every token a command holds (the environment token, each `--token` value,
+  the stored token) is masked in what the command prints, whichever one it
+  used; `--json` output stays valid JSON when a value is masked;
+  `create-expense` stops with `KEY_NOT_SHOWN` when its key overlaps any of
+  them. The error a `buildProgram()` parse rejects with has those tokens
+  masked. A `--tracks` usage error shows the whole value received.
 - A download with `--force` reports its size without reading the destination
   back. On a filesystem without hardlinks, a download never removes a file
   that was already there and never writes through a path swapped in during

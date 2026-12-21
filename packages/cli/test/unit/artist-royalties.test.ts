@@ -443,6 +443,28 @@ describe('artist-royalties reads', () => {
     expect(r.stderr).not.toContain('xyz');
   });
 
+  it('two tokens that partly overlap in an argument are masked as one span', async () => {
+    const r = await run(ar('account', 'ACCTTOKENXabcdefghij', '--token', 'Xabcdefghij'), {
+      env: { LABELGRID_API_TOKEN: 'ACCTTOKENX' },
+    });
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('(received "[redacted]")');
+    expect(r.stderr).not.toContain('ACCTTOKEN');
+    expect(r.stderr).not.toContain('abcdefghij');
+  });
+
+  it('an error text that holds a token with a control character is masked as shown', async () => {
+    const token = 'tok\u0007bell-value-123456';
+    const r = await run(ar('expense', String(EXPENSE_ID)), {
+      env: { LABELGRID_API_TOKEN: token },
+      clientCfg: {
+        result: { error: { code: 'VALIDATION_FAILED', message: `bad ${token}`, status: 422 } },
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).not.toContain('bell-value-123456');
+  });
+
   it('--json prints a 15-digit balance digit for digit', async () => {
     for (const balance of ['1234567.12345678', '-9999999.99999999']) {
       const r = await runReal(['--json', ...ar('account', ACCOUNT)], {
@@ -846,6 +868,49 @@ describe('artist-royalties expense writes', () => {
     expect(r.fetches).toHaveLength(0);
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('KEY_NOT_SHOWN');
+  });
+
+  it('create-expense sends nothing when its key is a --token value the env token outranks', async () => {
+    const flag = 'flag-credential-02';
+    const r = await runReal(
+      ar(
+        ...CREATE,
+        '--amount',
+        '100',
+        '--account',
+        ACCOUNT,
+        '--token',
+        flag,
+        '--idempotency-key',
+        flag,
+      ),
+      { env: ENV, fetch: () => json(EXPENSE, 201) },
+    );
+    expect(r.fetches).toHaveLength(0);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('KEY_NOT_SHOWN');
+    expect(r.stderr).not.toContain(flag);
+  });
+
+  it('with two tokens held, the key shown is the key sent', async () => {
+    const key = 'expense-key-000001';
+    const r = await runReal(
+      ar(
+        ...CREATE,
+        '--amount',
+        '100',
+        '--account',
+        ACCOUNT,
+        '--token',
+        'flag-credential-02',
+        '--idempotency-key',
+        key,
+      ),
+      { env: ENV, fetch: () => json(EXPENSE, 201) },
+    );
+    expect(r.fetches).toHaveLength(1);
+    expect(header(r.fetches[0].init, 'Idempotency-Key')).toBe(key);
+    expect(r.stderr).toContain(`idempotency key: ${key}. `);
   });
 
   it('create-expense ties the retry window to the first request with the key', async () => {
@@ -1431,6 +1496,24 @@ describe('artist-royalties commit-expense', () => {
       expect(titleLine).not.toContain(term);
       expect(lines.some((l) => l.includes(term) && l !== titleLine)).toBe(true);
     }
+    expect(writes(r)).toBe(0);
+  });
+
+  it('a preview term that is an object holding a token with a quote is masked', async () => {
+    const token = 'tok"quote\\back-123456';
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      env: { LABELGRID_API_TOKEN: token },
+      answer: 'n',
+      stub: commitStub({
+        data: {
+          ...RELEASE_EXPENSE,
+          release: { id: 9, public_id: RELEASE, title: { en: `Live at ${token}` } },
+        },
+      }),
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('Type y to confirm');
+    expect(r.stderr).not.toContain('back-123456');
     expect(writes(r)).toBe(0);
   });
 
