@@ -15,8 +15,8 @@ server and CLI — there are no API-stability promises before 1.0.
 ### Added
 
 - `LabelGridClient.exchange()`: sends one request and returns its result with
-  the HTTP status (0 when no response arrived) and whether a success carried
-  `Idempotency-Replayed: true`. The verbs return the same results as before.
+  the HTTP status (0 when no response arrived) and whether the response,
+  success or error, carried `Idempotency-Replayed: true`. The verbs return the same results as before.
 - Artist royalties helpers: the expense categories and editable fields, checks
   for an account number, a statement period, an expense id, a release
   reference, an expense date and an idempotency key, the endpoint path
@@ -26,16 +26,17 @@ server and CLI — there are no API-stability promises before 1.0.
   `deleteArtistExpense`, each done only when its response shows the write, and
   otherwise `UNKNOWN_OUTCOME` saying what to read before acting again. A
   create is done only on a 201 whose uncommitted record shows every field sent
-  and no account that was not sent; an edit only when the record shows every
-  field sent, a cleared account or release included. The writes send only the
+  and no account that was not sent; an edit only on a 200 whose uncommitted
+  record shows every field sent, a cleared account or release included. The
+  writes send only the
   editable fields, refuse an empty edit, an expense id that is not a positive
   integer, or a create without a valid idempotency key, without a request, and
   report a request that throws as `UNKNOWN_OUTCOME`. A lost create, and a
-  create answered while the first request is still running, say to send it
-  again with the same idempotency key, fields and token within 24 hours of the
-  first request made with that key, and after that to look for it among
-  committed and uncommitted expenses. `hasAtMostTwoDecimals` checks an artist
-  split.
+  create answered while the first request is still running, say to look for it
+  among committed and uncommitted expenses first, and only when it is not
+  listed, within 24 hours of the first request made with that key, to send it
+  again with the same idempotency key, fields and token. `hasAtMostTwoDecimals`
+  checks an artist split.
 - `exchange()` sends an `idempotencyKey` given without `idempotency: true`.
 
 ### Changed
