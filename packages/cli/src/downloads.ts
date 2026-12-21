@@ -278,6 +278,11 @@ export async function streamDownload(
     const tmp = `${path}.partial-${process.pid}`;
     try {
       writeFileSync(tmp, Buffer.alloc(0), { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      // The temp was not created by this call (it may be another's): leave it.
+      return { error: writeFailedError(path, err) };
+    }
+    try {
       renameSync(tmp, path);
       return { bytes: 0 };
     } catch (err) {

@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `create-expense` stops with `KEY_NOT_SHOWN` when its key overlaps any of
   them. The error a `buildProgram()` parse rejects with has those tokens
   masked. A `--tracks` usage error shows the whole value received.
+- A `--force` download of an empty response never removes a `.partial-<pid>`
+  file it did not create.
 - A download with `--force` reports its size without reading the destination
   back. On a filesystem without hardlinks, a download never removes a file
   that was already there and never writes through a path swapped in during

@@ -139,4 +139,16 @@ describe('download finalizer', () => {
     expect('error' in result && result.error.code).toBe('WRITE_FAILED');
     expect(realFs.readdirSync(d)).toEqual([]);
   });
+
+  it('an empty forced download leaves a temp file it did not create', async () => {
+    const d = realFs.mkdtempSync(join(dir, 'empty-force-'));
+    const out = join(d, 'statement.pdf');
+    const tmp = `${out}.partial-${process.pid}`;
+    realFs.writeFileSync(out, 'old statement');
+    realFs.writeFileSync(tmp, 'mine');
+    const result = await streamDownload(out, null, true);
+    expect('error' in result && result.error.code).toBe('WRITE_FAILED');
+    expect(realFs.readFileSync(tmp, 'utf8')).toBe('mine');
+    expect(realFs.readFileSync(out, 'utf8')).toBe('old statement');
+  });
 });
