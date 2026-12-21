@@ -496,38 +496,57 @@ export function operationInputs(spec, found) {
 
 /**
  * How each parameter of an operation is sent: Map<`<in>:<name>`, { required,
- * style, explode }>, merged as {@link operationInputs} merges them.
+ * style, explode, and content (its media types) when it is given as one }>,
+ * merged as {@link operationInputs} merges them.
  */
 export function parameterMeta(spec, found) {
   const out = new Map();
   for (const p of [...(found.item.parameters ?? []), ...(found.operation.parameters ?? [])]) {
     const param = follow(spec, p);
     if (!param?.name || !param.in) throw new Error('a parameter has no name or in');
+    const content =
+      param.content && typeof param.content === 'object'
+        ? { content: Object.keys(param.content).sort() }
+        : {};
     out.set(`${param.in}:${param.name}`, {
       required: param.required === true,
       style: param.style ?? null,
       explode: param.explode ?? null,
+      ...content,
     });
   }
   return out;
 }
 
+/** The top-level property a body input names: `a` for `a`, `a.b` and `a[].b`. */
+const topProperty = (path) => path.split(/[.[]/, 1)[0];
+
 /**
  * Fixed payloads: a value a tool always sends as is, recorded in the manifest
  * (`FIXED_PAYLOADS`) with the operation, the input and the type the API must
- * accept for it.
+ * accept for it. A body entry is the whole body its tool sends: the body may
+ * require nothing the tool's entries leave out and carry no rule this check
+ * does not read. The tool must be one of `tools` (each `{ name }`).
  *
  * @returns {{ failures: string[] }}
  */
-export function compareFixedPayloads(spec, list) {
+export function compareFixedPayloads(spec, list, tools) {
   const failures = [];
   if (!Array.isArray(list)) {
     return { failures: ['fixed payloads: FIXED_PAYLOADS is not an array export'] };
   }
+  if (!Array.isArray(tools)) {
+    return { failures: ['fixed payloads: the tool list is not an array'] };
+  }
+  const bodiesChecked = new Set();
   for (const entry of list) {
     const label = `fixed payload ${entry?.op ?? '(no op)'} ${entry?.input ?? '(no input)'} (${entry?.tool ?? 'no tool'})`;
     if (typeof entry?.input !== 'string' || typeof entry?.type !== 'string') {
       failures.push(`${label}: the manifest entry needs a string input and type`);
+      continue;
+    }
+    if (!tools.some((t) => t?.name === entry.tool)) {
+      failures.push(`${label}: the tool is not registered`);
       continue;
     }
     const found = typeof entry?.op === 'string' ? findOperation(spec, entry.op) : undefined;
@@ -554,6 +573,47 @@ export function compareFixedPayloads(spec, list) {
       failures.push(
         `${label}: the API types it ${JSON.stringify(schema?.type ?? null)}, not ${entry.type}`,
       );
+    }
+    const body = /^body\(([^)]*)\):(.+)$/.exec(entry.input);
+    if (!body) continue;
+    const media = body[1];
+    const bodyKey = `${entry.op}\n${entry.tool}\n${media}`;
+    if (bodiesChecked.has(bodyKey)) continue;
+    bodiesChecked.add(bodyKey);
+    const where = `fixed payload ${entry.op} body(${media}) (${entry.tool})`;
+    // The resolved body root, its allOf branches already merged with their required lists.
+    const root = inputs.get(`body(${media}):$`);
+    const required = Array.isArray(root?.required) ? root.required : [];
+    const prefix = `body(${media}):`;
+    const sent = new Set(
+      list
+        .filter(
+          (e) =>
+            e?.op === entry.op &&
+            e?.tool === entry.tool &&
+            typeof e?.input === 'string' &&
+            e.input.startsWith(prefix),
+        )
+        .map((e) => topProperty(e.input.slice(prefix.length))),
+    );
+    const missing = required.filter((name) => !sent.has(name));
+    if (missing.length) {
+      failures.push(
+        `${where}: the API requires ${missing.join(', ')}, which the tool does not send`,
+      );
+    }
+    // A union resolveSchema could unwrap is no longer on the root; what is left
+    // has two or more branches, and fails closed like any form not compared.
+    if (root && typeof root === 'object') {
+      const unread = [
+        ...['anyOf', 'oneOf'].filter((k) => Array.isArray(root[k])),
+        ...unknownKeywords(root),
+      ];
+      if (unread.length) {
+        failures.push(
+          `${where}: the request body has ${unread.join(', ')}, which this check does not read, so it cannot tell that the API accepts the payload`,
+        );
+      }
     }
   }
   return { failures };
@@ -1169,6 +1229,11 @@ export function compareServedBy(spec, servedBy, coverage) {
         if (a.style !== b.style || a.explode !== b.explode) {
           fail(
             `${input} is sent differently: style ${a.style}, explode ${a.explode} here, style ${b.style}, explode ${b.explode} on ${op}`,
+          );
+        }
+        if (JSON.stringify(a.content ?? null) !== JSON.stringify(b.content ?? null)) {
+          fail(
+            `${input} is sent differently: content ${JSON.stringify(a.content ?? null)} here, ${JSON.stringify(b.content ?? null)} on ${op}`,
           );
         }
       }

@@ -185,7 +185,8 @@ export const EXCLUDED: Record<string, string> = {
  * be an input of `op` with the same constraints (a `selectors` input is taken
  * by `op` under the mapped name), their `200` JSON response schemas must be
  * equal, each parameter both take must be sent the same way (`required`,
- * `style`, `explode`), and `reviewed` pins a digest of both input lists with
+ * `style`, `explode`, and `content` when a parameter is given as one), and
+ * `reviewed` pins a digest of both input lists with
  * those, so any change to either, the same change to both included, reopens
  * the entry.
  */
@@ -204,7 +205,9 @@ export const SERVED_BY: Record<
 
 /**
  * Values a tool always sends as is. The drift check fails when the operation
- * no longer takes the input, or no longer types it as stated.
+ * no longer takes the input, or no longer types it as stated, or the request
+ * body requires a property the tool's entries do not send, or carries a rule
+ * the check does not read, or the tool is not registered.
  */
 export const FIXED_PAYLOADS: Array<{ op: string; tool: string; input: string; type: string }> = [
   {

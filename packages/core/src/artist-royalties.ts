@@ -48,6 +48,11 @@ export const RELEASE_REF_PATTERN = /^[A-Za-z0-9]{1,64}$/;
 /** An expense date: `YYYY-MM-DD`. */
 export const EXPENSE_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
+/** A time of day `HH:MM:SS`, as a returned date may carry after the day and one space. */
+const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
+
+const BAD_EXPENSE_DATE = 'date must be a day as YYYY-MM-DD.';
+
 const ACCOUNT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Whether a value is an artist account's `account_number` (a UUID, either case). */
@@ -154,6 +159,14 @@ function invalidSelector(message: string): ApiResult<never> {
   return { error: { code: 'INVALID_SELECTOR', message, status: 0 } };
 }
 
+/** Whether a body sends no date, or a date that is a day as `YYYY-MM-DD`. */
+function dateIsDay(body: ExpenseBody): boolean {
+  return (
+    body.date === undefined ||
+    (typeof body.date === 'string' && EXPENSE_DATE_PATTERN.test(body.date))
+  );
+}
+
 const BAD_EXPENSE_ID = 'expense_id must be a positive integer.';
 
 /** The exchange, with a rejection turned into an unanswered request. */
@@ -193,8 +206,9 @@ function unknownOutcome(message: string, status: number, cause?: string): ApiRes
 
 /**
  * Creates an expense under the caller's idempotency key. Done only on a 201
- * whose uncommitted record shows every sent field and no account that was not
- * sent; a replay of an earlier request is checked the same way and marked as one.
+ * whose uncommitted record shows every sent field and no account or release
+ * that was not sent; a replay of an earlier request is checked the same way and
+ * marked as one. A date is sent only as a day, `YYYY-MM-DD`.
  */
 export async function createArtistExpense(
   client: ExchangeClient,
@@ -206,6 +220,7 @@ export async function createArtistExpense(
     return invalidSelector('The idempotency key must be 8 to 128 letters, digits, _ or -.');
   }
   const body = pickExpenseFields(input);
+  if (!dateIsDay(body)) return invalidSelector(BAD_EXPENSE_DATE);
   const { result, status, replayed } = await safeExchange(
     client,
     'POST',
@@ -280,21 +295,27 @@ export async function createArtistExpense(
       },
     };
   }
-  // An expense with an account goes to that account: a create that sent none
-  // is done only when its record shows none.
-  if (body.account_id === undefined) {
-    const shown = (value: unknown) => value !== undefined && value !== null;
-    const accountProblem =
-      shown(expense.account_id) || shown(expense.account)
-        ? 'shows an account that was not sent'
-        : expense.account_id !== null || expense.account !== null
-          ? 'does not show that it has no account'
+  // An expense with an account goes to that account, and one with a release is
+  // tied to that release: a create that sent neither is done only when its
+  // record shows none of what it did not send.
+  const shown = (value: unknown) => value !== undefined && value !== null;
+  const unsent = [
+    { sent: body.account_id, idKey: 'account_id', key: 'account', a: 'an', what: 'account' },
+    { sent: body.release_id, idKey: 'release_id', key: 'release', a: 'a', what: 'release' },
+  ] as const;
+  for (const { sent, idKey, key, a, what } of unsent) {
+    if (sent !== undefined) continue;
+    const problem =
+      shown(expense[idKey]) || shown(expense[key])
+        ? `shows ${a} ${what} that was not sent`
+        : expense[idKey] !== null || expense[key] !== null
+          ? `does not show that it has no ${what}`
           : undefined;
-    if (accountProblem !== undefined) {
+    if (problem !== undefined) {
       return {
         error: {
           code: 'UNKNOWN_OUTCOME',
-          message: `The create returned expense ${id}, but its record ${accountProblem}. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
+          message: `The create returned expense ${id}, but its record ${problem}. Read it with ${readBack.one(id)} before acting on it; do not send the create again.`,
           status,
           details: { expense_id: id },
         },
@@ -355,7 +376,14 @@ function showsField(
   const got = expense[field];
   switch (field) {
     case 'date':
-      return typeof sent === 'string' && typeof got === 'string' && got.startsWith(sent);
+      // A day is shown by that day alone or followed by one space and a time of day.
+      return (
+        typeof sent === 'string' &&
+        EXPENSE_DATE_PATTERN.test(sent) &&
+        typeof got === 'string' &&
+        (got === sent ||
+          (got.startsWith(`${sent} `) && TIME_OF_DAY_PATTERN.test(got.slice(sent.length + 1))))
+      );
     case 'amount':
       // The API never stores an expense without an amount.
       return sameNumber(sent, got);
@@ -422,6 +450,7 @@ export async function updateArtistExpense(
       'An edit needs at least one editable field. Committing is a separate request.',
     );
   }
+  if (!dateIsDay(body)) return invalidSelector(BAD_EXPENSE_DATE);
   const { result, status } = await safeExchange(
     client,
     'PATCH',

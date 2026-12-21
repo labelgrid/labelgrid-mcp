@@ -20,8 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `description` on an edit. The query description names `page` and
   `per_page` for the four lists.
 - `download_statement` `format: 'artist_statement_pdf'` writes an artist
-  statement PDF. A download that does not end as a complete PDF, or whose
-  save directory changes during the download, writes nothing.
+  statement PDF. A download that does not start with the PDF signature or
+  has no PDF end marker in its last 1024 bytes, or whose save directory
+  changes during the download, writes nothing.
 - `LABELGRID_ENABLE_EXPENSE_COMMITS`: committing an artist expense needs full
   writes and this variable.
 
@@ -56,9 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `download_statement` on a filesystem without hardlinks never removes a file
   that was already at `save_to_path`, and never writes through a path swapped
   in during the copy.
-- The API coverage check compares `required`, `style` and `explode` of the
-  inputs a served-by route shares, fails when the served-by list is missing,
-  and checks the commit payload.
+- The API coverage check compares `required`, `style`, `explode` and a
+  `content` encoding of the inputs a served-by route shares, fails when the
+  served-by list is missing, and checks the commit payload: its type, that the
+  request body requires nothing else and carries no rule the check does not
+  read, and that its tool is registered.
 
 ## [0.10.1] - 2026-12-01
 
