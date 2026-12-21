@@ -1593,6 +1593,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
       input: 'body(application/json):commit',
       type: 'boolean',
     };
+    const TOOL_LIST = [...AR_TOOLS].map((name) => ({ name }));
     const updateBody = (doc: Doc) =>
       doc.components.schemas.UpdateArtistExpenseRequest as {
         properties: Record<string, Record<string, unknown>>;
@@ -1621,18 +1622,18 @@ describe('check-api-coverage exit status (built catalog)', () => {
 
     it('the commit payload is drift-checked', () => {
       expect(real.FIXED_PAYLOADS).toEqual([FIXED_ENTRY]);
-      expect(drift.compareFixedPayloads(arDoc(), [FIXED_ENTRY]).failures).toEqual([]);
+      expect(drift.compareFixedPayloads(arDoc(), [FIXED_ENTRY], TOOL_LIST).failures).toEqual([]);
 
       const removed = arDoc();
       const { commit: _commit, ...rest } = updateBody(removed).properties;
       updateBody(removed).properties = rest;
-      const r1 = drift.compareFixedPayloads(removed, [FIXED_ENTRY]).failures;
+      const r1 = drift.compareFixedPayloads(removed, [FIXED_ENTRY], TOOL_LIST).failures;
       expect(r1).toHaveLength(1);
       expect(r1[0]).toContain('commit');
 
       const retyped = arDoc();
       updateBody(retyped).properties.commit = { type: 'string' };
-      const r2 = drift.compareFixedPayloads(retyped, [FIXED_ENTRY]).failures;
+      const r2 = drift.compareFixedPayloads(retyped, [FIXED_ENTRY], TOOL_LIST).failures;
       expect(r2).toHaveLength(1);
       expect(r2[0]).toContain('string');
 
@@ -1645,14 +1646,88 @@ describe('check-api-coverage exit status (built catalog)', () => {
       const untyped = arDoc();
       updateBody(untyped).properties.commit = {};
       const noType = { op: FIXED_ENTRY.op, tool: FIXED_ENTRY.tool, input: FIXED_ENTRY.input };
-      const r1 = drift.compareFixedPayloads(untyped, [noType]).failures;
+      const r1 = drift.compareFixedPayloads(untyped, [noType], TOOL_LIST).failures;
       expect(r1).toHaveLength(1);
       expect(r1[0]).toContain('input and type');
 
       const noInput = { op: FIXED_ENTRY.op, tool: FIXED_ENTRY.tool, type: FIXED_ENTRY.type };
-      const r2 = drift.compareFixedPayloads(arDoc(), [noInput]).failures;
+      const r2 = drift.compareFixedPayloads(arDoc(), [noInput], TOOL_LIST).failures;
       expect(r2).toHaveLength(1);
       expect(r2[0]).toContain('input and type');
+    });
+
+    it('the commit payload fails when the body requires a field the tool does not send', () => {
+      const doc = arDoc();
+      (updateBody(doc) as { required?: string[] }).required = ['commit', 'date'];
+      const failures = drift.compareFixedPayloads(doc, [FIXED_ENTRY], TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain('the API requires date, which the tool does not send');
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('the API requires date, which the tool does not send');
+
+      const commitOnly = arDoc();
+      (updateBody(commitOnly) as { required?: string[] }).required = ['commit'];
+      expect(drift.compareFixedPayloads(commitOnly, [FIXED_ENTRY], TOOL_LIST).failures).toEqual([]);
+    });
+
+    it('a fixed payload entry must name a registered tool', () => {
+      const unknown = drift.compareFixedPayloads(
+        arDoc(),
+        [{ ...FIXED_ENTRY, tool: 'no_such_tool' }],
+        TOOL_LIST,
+      ).failures;
+      expect(unknown).toHaveLength(1);
+      expect(unknown[0]).toContain('the tool is not registered');
+
+      const noList = drift.compareFixedPayloads(arDoc(), [FIXED_ENTRY]).failures;
+      expect(noList).toHaveLength(1);
+      expect(noList[0]).toContain('the tool list is not an array');
+    });
+
+    it('a parameter of a served-by pair moved from schema to content fails and changes the digest', () => {
+      const before = drift.compareServedBy(arDoc(), real.SERVED_BY, real);
+      const toContent = (doc: Doc, route: string) => {
+        const p = param(doc, route, 'filter[start_date]') as Record<string, unknown>;
+        p.content = { 'application/json': { schema: p.schema } };
+        Reflect.deleteProperty(p, 'schema');
+      };
+
+      const one = arDoc();
+      toContent(one, '/artist-royalties/transactions');
+      const after = drift.compareServedBy(one, real.SERVED_BY, real);
+      expect(
+        after.failures.some((f: string) =>
+          f.startsWith(
+            `served-by ${FLAT}: query:filter[start_date] is sent differently: content ["application/json"] here, null on`,
+          ),
+        ),
+      ).toBe(true);
+      expect(after.digests[FLAT]).not.toBe(before.digests[FLAT]);
+
+      const both = arDoc();
+      toContent(both, '/artist-royalties/transactions');
+      toContent(both, '/artist-royalties/accounts/{account}/transactions');
+      const moved = drift.compareServedBy(both, real.SERVED_BY, real);
+      expect(moved.failures).toContainEqual(
+        `served-by ${FLAT}: the inputs changed since they were reviewed (now ${moved.digests[FLAT]})`,
+      );
+      expect(moved.digests[FLAT]).not.toBe(before.digests[FLAT]);
+      expect(moved.failures.some((f: string) => f.includes('is sent differently'))).toBe(false);
+    });
+
+    it('the commit payload fails when the body carries a rule the check does not read', () => {
+      const doc = arDoc();
+      (updateBody(doc) as { anyOf?: unknown[] }).anyOf = [
+        { required: ['amount'] },
+        { required: ['date'] },
+      ];
+      const failures = drift.compareFixedPayloads(doc, [FIXED_ENTRY], TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain('the request body has anyOf, which this check does not read');
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('the request body has anyOf, which this check does not read');
     });
 
     const check = (doc: Doc, m: Manifest = manifest) => cli(doc, fixtureTree(source(m)));

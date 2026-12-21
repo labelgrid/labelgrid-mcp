@@ -14,6 +14,10 @@
  * 3. Served-by drift: an excluded endpoint recorded in `SERVED_BY` as served by
  *    a covered one must keep the same inputs, constraints and response schema
  *    as that endpoint, and inputs matching the reviewed digest.
+ * 4. Fixed payloads: a value a tool always sends as is (`FIXED_PAYLOADS`) must
+ *    stay an input of its operation with the stated type, the request body
+ *    must require nothing the tool does not send and carry no rule the check
+ *    does not read, and the tool must be registered.
  *
  * The document is resolved at RUN TIME and is never vendored into this
  * repository:
@@ -178,7 +182,7 @@ async function main() {
     toolLocal: coverage.TOOL_LOCAL_FIELDS ?? {},
   });
   const servedBy = compareServedBy(spec, coverage.SERVED_BY, coverage);
-  const fixedPayloads = compareFixedPayloads(spec, coverage.FIXED_PAYLOADS);
+  const fixedPayloads = compareFixedPayloads(spec, coverage.FIXED_PAYLOADS, tools);
   if (process.argv.includes('--report-unaccounted')) {
     // Maintainer aid: one JSON line per constrained API input with no binding or
     // exemption, carrying the digest to review. Each entry is still added
