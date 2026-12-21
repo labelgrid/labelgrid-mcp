@@ -11,6 +11,9 @@
  *    API document carries on the inputs of covered operations with the built
  *    tool schemas, through the bindings in the same manifest
  *    (scripts/lib/constraint-drift.mjs).
+ * 3. Served-by drift: an excluded endpoint recorded in `SERVED_BY` as served by
+ *    a covered one must keep the same inputs, constraints and response schema
+ *    as that endpoint, and inputs matching the reviewed digest.
  *
  * The document is resolved at RUN TIME and is never vendored into this
  * repository:
@@ -107,7 +110,9 @@ function specEntries(spec) {
 async function main() {
   // Loaded here, not statically, so a library that cannot be loaded is an
   // internal error (exit 3) rather than Node's own exit 1, which reads as drift.
-  const { compareConstraints } = await import('./lib/constraint-drift.mjs');
+  const { compareConstraints, compareFixedPayloads, compareServedBy } = await import(
+    './lib/constraint-drift.mjs'
+  );
   const { loadToolSchemas } = await import('./lib/load-tools.mjs');
   const coverage = await loadCoverage();
   const { COVERAGE, EXCLUDED, PENDING_DOCS } = coverage;
@@ -172,6 +177,8 @@ async function main() {
     unpinned: coverage.CONSTRAINT_UNPINNED ?? {},
     toolLocal: coverage.TOOL_LOCAL_FIELDS ?? {},
   });
+  const servedBy = compareServedBy(spec, coverage.SERVED_BY, coverage);
+  const fixedPayloads = compareFixedPayloads(spec, coverage.FIXED_PAYLOADS);
   if (process.argv.includes('--report-unaccounted')) {
     // Maintainer aid: one JSON line per constrained API input with no binding or
     // exemption, carrying the digest to review. Each entry is still added
@@ -184,14 +191,18 @@ async function main() {
     for (const [key, d] of Object.entries(drift.exemptionDigests)) {
       console.log(JSON.stringify({ key, ...d }));
     }
+    for (const [key, reviewed] of Object.entries(servedBy.digests)) {
+      console.log(JSON.stringify({ key, servedBy: true, reviewed }));
+    }
   }
   for (const d of drift.declared) {
     console.error(`check-api-coverage: declared tool limit (not drift-checked): ${d}`);
   }
-  if (drift.failures.length > 0) {
+  const driftFailures = [...drift.failures, ...servedBy.failures, ...fixedPayloads.failures];
+  if (driftFailures.length > 0) {
     failed = true;
     console.error('check-api-coverage: FAILED — constraint drift (packages/mcp/src/coverage.ts):');
-    for (const f of drift.failures) console.error(`  ${f}`);
+    for (const f of driftFailures) console.error(`  ${f}`);
   }
 
   if (failed) process.exit(EXIT_DRIFT);

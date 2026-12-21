@@ -7,8 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-20
+
+### Added
+
+- Artist royalties tools in the `finance` toolset: `query_artist_royalties`
+  reads accounts, statements, transactions and expenses;
+  `manage_artist_expense` creates, edits and deletes uncommitted expenses;
+  `commit_artist_expense` commits an expense.
+  `manage_artist_expense` refuses an artist split with more than 2 decimals
+  before sending, and `null` clears `artist_split_percentage` or
+  `description` on an edit. The query description names `page` and
+  `per_page` for the four lists.
+- `download_statement` `format: 'artist_statement_pdf'` writes an artist
+  statement PDF. A download that does not end as a complete PDF, or whose
+  save directory changes during the download, writes nothing.
+- `LABELGRID_ENABLE_EXPENSE_COMMITS`: committing an artist expense needs full
+  writes and this variable.
+
 ### Changed
 
+- Depends on `@labelgrid/core` 0.5.0 (was 0.4.1).
+- The `finance` toolset now includes write tools. Set
+  `LABELGRID_READ_ONLY=true` to keep a read-only surface.
+- The dependency floors are `@modelcontextprotocol/sdk` ^1.29.0 and `zod`
+  ^3.25.76.
 - `distribute_release`, `upload_review_document`, `manage_track_license`,
   `add_review_issue_note` and `get_release_review` say which read each
   argument comes from and what each write needs: a proof refusal is answered
@@ -28,6 +51,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `requirements`.
 - `add_review_issue_note` accepts the review issue id as the decimal string
   the reads return.
+- A tool result, and the log line for a tool call or for a tool that throws,
+  never contain the configured API token; it is replaced with `[redacted]`.
+- `download_statement` on a filesystem without hardlinks never removes a file
+  that was already at `save_to_path`, and never writes through a path swapped
+  in during the copy.
+- The API coverage check compares `required`, `style` and `explode` of the
+  inputs a served-by route shares, fails when the served-by list is missing,
+  and checks the commit payload.
 
 ## [0.10.1] - 2026-12-01
 

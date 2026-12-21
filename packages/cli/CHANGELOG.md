@@ -7,13 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- `labelgrid artist-royalties`: artist accounts and balances, statements
+  (`statement`, and `download-statement` for the PDF), an account's
+  transactions, and artist expenses (`expenses`, `expense`). Expenses that are
+  not committed can be created, edited and deleted (`create-expense`,
+  `update-expense`, `delete-expense`); `commit-expense` applies one to the
+  artist's balance after showing its terms and recipient and asking to
+  confirm. A write is reported as done only when its response shows it;
+  otherwise the command fails with `UNKNOWN_OUTCOME` and says what to read
+  first. A refused token on these commands prints `UNAUTHORIZED` with advice.
+  Without `--yes`, `commit-expense` reads the expense again after the
+  confirmation and stops with `PREVIEW_STALE` if its terms or recipient
+  changed; this narrows the window before the commit but does not close it,
+  and a commit whose result differs from the preview exits 1 with
+  `COMMITTED_WITH_CHANGES`. Without `--yes`, an expense that either read shows
+  as already committed stops with `ALREADY_COMMITTED`. `create-expense` sends
+  nothing until stderr confirms its idempotency key is written; when stderr
+  reports a failure or has not confirmed within 5 seconds, or when the key
+  would be masked in the output, it stops with `KEY_NOT_SHOWN`.
+  `update-expense` takes `--clear-split` and `--clear-description`. Outside
+  `--json`, text from the API is printed with control characters escaped.
+  `download-statement` writes nothing unless the download ends as a complete
+  PDF.
+
 ### Changed
 
+- Depends on `@labelgrid/core` 0.5.0 (was 0.4.1).
 - With `--json`, a refused `release distribute` prints `sendback_at` and
   `requirements` when the API sends them.
 - `labelgrid review documents` points to `labelgrid review issues --json` for
   the tracks a request is about, and says to confirm the tracks when it lists
   none.
+
+### Fixed
+
+- A usage error and an `UNEXPECTED_ERROR` line never print a value given with
+  `--token`, as typed or trimmed, or the token the command read.
+- A download with `--force` reports its size without reading the destination
+  back. On a filesystem without hardlinks, a download never removes a file
+  that was already there and never writes through a path swapped in during
+  the copy.
 
 ## [0.5.0] - 2026-12-01
 

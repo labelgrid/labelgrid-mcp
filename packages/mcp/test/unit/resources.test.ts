@@ -32,6 +32,7 @@ function harness(overrides: Partial<Config> = {}) {
     setupMode: false,
     writes: true,
     fullWrites: false,
+    expenseCommits: false,
     toolsets: null,
     ...overrides,
   };
@@ -133,6 +134,7 @@ describe('registerReferenceResources', () => {
       setupMode: true,
       writes: false,
       fullWrites: false,
+      expenseCommits: false,
       toolsets: null,
     };
     registerReferenceResources(server, config, client);

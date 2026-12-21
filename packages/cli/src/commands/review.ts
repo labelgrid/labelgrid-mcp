@@ -41,6 +41,7 @@ import type { Command } from 'commander';
 import { confirmOrAbort } from '../confirm.js';
 import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
+import { displayText } from '../display.js';
 import { fileExistsError, validateOutPath } from '../downloads.js';
 import type { Output } from '../output.js';
 import { printData, printLine, renderTable, scrubSecrets } from '../output.js';
@@ -59,22 +60,6 @@ const REVIEW_DOCUMENT_EXTS = ['.pdf', '.jpg', '.jpeg', '.png'];
 const REVIEW_DOCUMENT_MAX_BYTES = 20 * 1024 * 1024;
 const MAX_TRACK_IDS = 200;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
-
-/**
- * A filename as shown to a person. Control characters (C0, DEL, C1), format
- * characters such as a bidirectional override, and the line and paragraph
- * separators become visible escapes (`\xNN`, or `\u{…}` above 0xFF), so a name
- * cannot add lines, move the cursor or reorder itself in a table or a prompt.
- * A literal backslash is doubled, so it never reads as one of those escapes.
- * The name sent to the API is never changed.
- */
-function displayName(name: string): string {
-  return name.replace(/[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => {
-    if (c === '\\') return '\\\\';
-    const cp = c.codePointAt(0) ?? 0;
-    return cp <= 0xff ? `\\x${cp.toString(16).padStart(2, '0')}` : `\\u{${cp.toString(16)}}`;
-  });
-}
 
 /**
  * Splits --tracks by hand, so a blank entry is refused rather than dropped.
@@ -146,7 +131,7 @@ function renderReviewDocuments(out: Output, payload: unknown, release: string): 
     review_issue_id: d.review_issue_id,
     file:
       typeof d.original_filename === 'string'
-        ? displayName(d.original_filename)
+        ? displayText(d.original_filename)
         : d.original_filename,
     size_bytes: d.size_bytes,
     scope:
@@ -226,7 +211,7 @@ function tempCopyFailed(reason: string): ApiError {
     code: 'TEMP_COPY_FAILED',
     // The directory and Node's reason (which names the path) are escaped like
     // every other filename shown to a person.
-    message: `Could not make a private copy in ${displayName(tmpdir())}: ${displayName(reason)}`,
+    message: `Could not make a private copy in ${displayText(tmpdir())}: ${displayText(reason)}`,
     status: 0,
   };
 }
@@ -282,7 +267,7 @@ const CLEANUP_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 function unreadable(path: string, reason: string): ApiError {
   return {
     code: 'FILE_NOT_FOUND',
-    message: `Could not read file at ${displayName(path)}: ${displayName(reason)}`,
+    message: `Could not read file at ${displayText(path)}: ${displayText(reason)}`,
     status: 0,
   };
 }
@@ -357,7 +342,7 @@ async function uploadReviewDocument(
     }
     await confirmOrAbort(
       ctx.out,
-      `upload ${displayName(name)} (${formatSize(snapshot.size)}) as a ${opts.type} review document to release ${release}, ` +
+      `upload ${displayText(name)} (${formatSize(snapshot.size)}) as a ${opts.type} review document to release ${release}, ` +
         `${issue !== undefined ? `answering review issue ${issue}` : 'as a general upload'}, ` +
         `${tracks !== undefined ? `for tracks ${tracks.join(', ')}` : 'for the whole release'}`,
       ctx.yes,

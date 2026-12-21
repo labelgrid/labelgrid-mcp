@@ -4,14 +4,16 @@
  * Only tools that pass {@link isToolEnabled} are registered. Each handler is
  * wrapped so it: (1) re-checks its gate at call time (defense in depth — the
  * registration filter is the first line), (2) runs the one-call handler, (3)
- * logs the tool name, redacted args and duration to stderr, and (4) shapes the
+ * logs the tool name, redacted args (or the subset a tool names) and duration to stderr, with the
+ * configured token masked in every logged key, value and error message, and (4) shapes the
  * result via {@link toToolResult} (API errors become isError results, never
  * protocol errors).
  */
 
-import { type ApiResult, type LabelGridClient, log } from '@labelgrid/core';
+import { type ApiResult, type LabelGridClient, log, redactSecrets } from '@labelgrid/core';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
 import { type Config, defaultExcludedToolsets } from './config.js';
 import { isToolEnabled } from './gating.js';
 import { DATA_HANDLING_NOTE, FULL_WRITES_NOTICE, LEGAL_SUMMARY } from './legal.js';
@@ -46,6 +48,40 @@ function buildInstructions(config: Config): string {
   return parts.join('\n\n');
 }
 
+/** Replaces every occurrence of the configured API token in a text. */
+function maskText(text: string, token: string | null): string {
+  return token ? text.split(token).join('[redacted]') : text;
+}
+
+/** A copy of a plain value with the configured API token masked in every key and string value. */
+function maskDeep(value: unknown, token: string | null): unknown {
+  if (!token) return value;
+  if (typeof value === 'string') return maskText(value, token);
+  if (Array.isArray(value)) return value.map((item) => maskDeep(item, token));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        maskText(k, token),
+        maskDeep(v, token),
+      ]),
+    );
+  }
+  return value;
+}
+
+/** Replaces every occurrence of the configured API token in a result's text items. */
+function maskToken(result: CallToolResult, token: string | null): CallToolResult {
+  if (!token) return result;
+  return {
+    ...result,
+    content: result.content.map((item) =>
+      item.type === 'text' && item.text.includes(token)
+        ? { ...item, text: maskText(item.text, token) }
+        : item,
+    ),
+  };
+}
+
 export function buildServer(config: Config, client: LabelGridClient, tools: ToolDef[]): McpServer {
   const server = new McpServer(
     { name: 'labelgrid-mcp', version: VERSION },
@@ -77,7 +113,8 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
       {
         title: tool.title,
         description: tool.description,
-        inputSchema: tool.inputShape,
+        // A strict tool refuses an unknown key instead of dropping it.
+        inputSchema: tool.strictInput ? z.object(tool.inputShape).strict() : tool.inputShape,
         annotations: { title: tool.title, ...tool.annotations },
       },
       async (args: Record<string, unknown>): Promise<CallToolResult> => {
@@ -108,14 +145,24 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         try {
           result = await tool.handler(args ?? {}, { client, config });
         } catch (err) {
-          const message = err instanceof Error ? err.message : 'An unexpected error occurred.';
+          const message = maskText(
+            err instanceof Error ? err.message : 'An unexpected error occurred.',
+            config.token,
+          );
           log('error', `tool ${tool.name} threw`, { message });
-          return toToolResult({
-            error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
-          }) as CallToolResult;
+          return maskToken(
+            toToolResult({
+              error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
+            }) as CallToolResult,
+            config.token,
+          );
         }
-        log('info', `tool ${tool.name}`, { args: args ?? {}, duration_ms: Date.now() - startedAt });
-        return toToolResult(result) as CallToolResult;
+        const logged = tool.logArgs ? tool.logArgs(args ?? {}) : (args ?? {});
+        log('info', `tool ${tool.name}`, {
+          args: maskDeep(redactSecrets(logged), config.token),
+          duration_ms: Date.now() - startedAt,
+        });
+        return maskToken(toToolResult(result) as CallToolResult, config.token);
       },
     );
   }

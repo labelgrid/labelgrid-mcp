@@ -10,6 +10,7 @@
 export * from './api/content-types.js';
 export * from './api/http.js';
 export * from './api/upload.js';
+export * from './artist-royalties.js';
 export * from './entities.js';
 export * from './log.js';
 export * from './timeouts.js';

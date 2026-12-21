@@ -8,16 +8,19 @@
 
 import { randomBytes } from 'node:crypto';
 import {
-  copyFileSync,
+  closeSync,
   createWriteStream,
-  constants as fsConstants,
+  fstatSync,
   linkSync,
+  lstatSync,
   openSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { Readable, type Writable } from 'node:stream';
@@ -97,6 +100,45 @@ export function writeDownload(
 /** Filesystem errors that mean "hardlinks are not supported here". */
 const HARDLINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS']);
 
+/** Whether `path` still names the file open on `fd` (same device and inode, not a symlink). */
+function sameFile(fd: number, path: string): boolean {
+  try {
+    const open = fstatSync(fd);
+    const named = lstatSync(path);
+    return named.isFile() && open.dev === named.dev && open.ino === named.ino;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Copies `tmp` into the destination open on `out`, then closes it. Returns
+ * the failure, or undefined. On a failure the destination is removed only
+ * while `path` still names the file this process created.
+ */
+function copyIntoOwned(tmp: string, out: number, path: string): unknown {
+  let failure: unknown;
+  let src: number | undefined;
+  try {
+    src = openSync(tmp, 'r');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const read = readSync(src, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      let written = 0;
+      while (written < read) written += writeSync(out, chunk, written, read - written);
+    }
+    if (!sameFile(out, path)) failure = new Error('the destination changed during the copy');
+  } catch (err) {
+    failure = err;
+    if (sameFile(out, path)) unlinkSafe(path);
+  } finally {
+    if (src !== undefined) closeSync(src);
+    closeSync(out);
+  }
+  return failure;
+}
+
 /** Best-effort removal of a temp file — a missing file is not an error. */
 function unlinkSafe(p: string): void {
   try {
@@ -113,6 +155,63 @@ function emptyDownloadError(): ApiError {
     message: 'The download returned no bytes, so nothing was written.',
     status: 0,
   };
+}
+
+/** The error for a download whose first bytes are not the expected file signature. */
+function signatureError(): ApiError {
+  return {
+    code: 'DOWNLOAD_FAILED',
+    message: 'The download is not the expected file type, so nothing was written.',
+    status: 0,
+  };
+}
+
+/** The error for a download whose last bytes do not carry the expected trailer. */
+function trailerError(): ApiError {
+  return {
+    code: 'DOWNLOAD_FAILED',
+    message: 'The download is not a complete file, so nothing was written.',
+    status: 0,
+  };
+}
+
+/** How far from the end of a file its trailer may sit. */
+const TRAILER_WINDOW = 1024;
+
+/**
+ * Whether `trailer` appears, after the first `skip` bytes, within the last
+ * 1024 bytes of a file (false when it cannot be read).
+ */
+function endsWithin(path: string, trailer: Buffer, skip: number): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const size = statSync(path).size;
+    const start = Math.max(skip, size - TRAILER_WINDOW);
+    if (size - start < trailer.length) return false;
+    const tail = Buffer.alloc(size - start);
+    const read = readSync(fd, tail, 0, tail.length, start);
+    return tail.subarray(0, read).includes(trailer);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Whether a file's first bytes equal `signature` (false when it cannot be read). */
+function startsWith(path: string, signature: Buffer): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const head = Buffer.alloc(signature.length);
+    const read = readSync(fd, head, 0, signature.length, 0);
+    return read === signature.length && head.equals(signature);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 export function fileExistsError(path: string): ApiError {
@@ -144,6 +243,10 @@ function writeFailedError(path: string, err: unknown): ApiError {
  * memory. `onProgress` (when given) is called with the running byte count.
  * With `requireBytes`, a null body or a zero-byte transfer is EMPTY_DOWNLOAD:
  * the temp sibling is removed and the destination is never touched.
+ * With `signature`, the finished temp file must start with those bytes, else
+ * it is removed and DOWNLOAD_FAILED is returned, again leaving the destination
+ * untouched. With `trailer`, those bytes must appear after the signature
+ * within the last 1024 bytes of the temp file, else likewise DOWNLOAD_FAILED.
  * With `sourceError`, a failure of the body stream itself (a dropped
  * connection, a timeout) returns that error instead of WRITE_FAILED, so the
  * stream's own message is never shown; a failure of the write stays
@@ -157,6 +260,8 @@ export async function streamDownload(
   onProgress?: (bytesSoFar: number) => void,
   opts: {
     requireBytes?: boolean;
+    signature?: Buffer;
+    trailer?: Buffer;
     sourceError?: ApiError;
     openSink?: (fd: number) => Writable;
   } = {},
@@ -207,6 +312,17 @@ export async function streamDownload(
       unlinkSafe(tmpResult.tmp);
       return { error: emptyDownloadError() };
     }
+  }
+  if (opts.signature !== undefined && !startsWith(tmpResult.tmp, opts.signature)) {
+    unlinkSafe(tmpResult.tmp);
+    return { error: signatureError() };
+  }
+  if (
+    opts.trailer !== undefined &&
+    !endsWithin(tmpResult.tmp, opts.trailer, opts.signature?.length ?? 0)
+  ) {
+    unlinkSafe(tmpResult.tmp);
+    return { error: trailerError() };
   }
   const moved = finalizeDownload(tmpResult.tmp, path, force);
   return 'error' in moved ? moved : { bytes: moved.bytes };
@@ -282,9 +398,11 @@ function finalizeDownload(
   force: boolean,
 ): { bytes: number } | { error: ApiError } {
   try {
+    // Counted from the temp before it moves: the destination is never read back.
+    const bytes = statSync(tmp).size;
     if (force) {
       renameSync(tmp, path);
-      return { bytes: statSync(path).size };
+      return { bytes };
     }
     try {
       linkSync(tmp, path);
@@ -297,17 +415,25 @@ function finalizeDownload(
       if (code !== undefined && HARDLINK_UNSUPPORTED.has(code)) {
         // Non-atomic fallback for filesystems without hardlinks: a reader can
         // see the destination mid-copy (accepted for these rare filesystems),
-        // but an interrupted copy must not LEAVE a partial destination —
-        // COPYFILE_EXCL proved it did not pre-exist, so removing it is safe.
+        // but an interrupted copy must not LEAVE a partial destination. The
+        // destination is created exclusively first and the bytes go through
+        // that one descriptor, so a path swapped after the create is never
+        // written through, and a failed copy removes only the file this
+        // process made, never one that was already there.
+        let out: number;
         try {
-          copyFileSync(tmp, path, fsConstants.COPYFILE_EXCL);
-        } catch (copyErr) {
+          out = openSync(path, 'wx', 0o600);
+        } catch (openErr) {
           unlinkSafe(tmp);
-          if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') {
+          if ((openErr as NodeJS.ErrnoException).code === 'EEXIST') {
             return { error: fileExistsError(path) };
           }
-          unlinkSafe(path);
-          return { error: writeFailedError(path, copyErr) };
+          return { error: writeFailedError(path, openErr) };
+        }
+        const failure = copyIntoOwned(tmp, out, path);
+        if (failure !== undefined) {
+          unlinkSafe(tmp);
+          return { error: writeFailedError(path, failure) };
         }
       } else {
         unlinkSafe(tmp);
@@ -315,7 +441,7 @@ function finalizeDownload(
       }
     }
     unlinkSafe(tmp);
-    return { bytes: statSync(path).size };
+    return { bytes };
   } catch (err) {
     unlinkSafe(tmp);
     return { error: writeFailedError(path, err) };

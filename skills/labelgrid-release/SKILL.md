@@ -11,7 +11,7 @@ API, and — just as importantly — tells you **which vehicle to reach for at e
 LabelGrid ships two tools over the same API surface (both thin wrappers — every rule
 and validation lives on the server, so the two behave identically):
 
-- **`@labelgrid/mcp`** — the Model Context Protocol server. 30 consolidated tools your
+- **`@labelgrid/mcp`** — the Model Context Protocol server. 38 consolidated tools your
   AI client calls directly. Best for reasoning steps: drafting metadata, reading
   validation output, inspecting review issues.
 - **`@labelgrid/cli`** — the `labelgrid` command-line tool. The same API from a shell,

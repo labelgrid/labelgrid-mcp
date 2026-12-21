@@ -29,7 +29,7 @@ export const DEFAULT_BASE_URL = 'https://api.labelgrid.com/api/public';
  */
 export type CliClient = Pick<
   LabelGridClient,
-  'get' | 'post' | 'patch' | 'put' | 'delete' | 'postMultipart' | 'raw' | 'getRaw'
+  'get' | 'post' | 'patch' | 'put' | 'delete' | 'postMultipart' | 'raw' | 'getRaw' | 'exchange'
 >;
 
 export type ClientOpts = {
@@ -45,6 +45,7 @@ export type CliDeps = {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   stdout?: Sink;
+  /** `create-expense` sends its request only after this sink calls back for the idempotency key line. */
   stderr?: Sink;
   tokenStore?: TokenStore;
   createClient?: (opts: ClientOpts) => CliClient;

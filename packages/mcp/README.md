@@ -2,7 +2,7 @@
 
 [![npm version](https://img.shields.io/npm/v/%40labelgrid%2Fmcp)](https://www.npmjs.com/package/@labelgrid/mcp) [![CI](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml) [![LabelGrid MCP server](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp/badges/score.svg)](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp)
 
-`@labelgrid/mcp` — the official [Model Context Protocol](https://modelcontextprotocol.io) server for [LabelGrid](https://labelgrid.com), the music distribution platform. Point Claude Desktop, Claude Code, Cursor, or any MCP client at your own LabelGrid account and manage your music catalog, releases, files, analytics, royalty accounting, webhooks, and distribution in natural language — 30 consolidated tools forming a thin, typed wrapper over the LabelGrid public API, so every rule and validation stays on the server.
+`@labelgrid/mcp` — the official [Model Context Protocol](https://modelcontextprotocol.io) server for [LabelGrid](https://labelgrid.com), the music distribution platform. Point Claude Desktop, Claude Code, Cursor, or any MCP client at your own LabelGrid account and manage your music catalog, releases, files, analytics, royalty accounting, artist royalties, webhooks, and distribution in natural language — 38 consolidated tools forming a thin, typed wrapper over the LabelGrid public API, so every rule and validation stays on the server.
 
 ## Quickstart
 
@@ -87,6 +87,7 @@ All configuration is via environment variables in your client config.
 | `LABELGRID_ENABLE_WRITES` | `true` | Safe writes (create/update drafts, labels, artists, …). Set `false` to turn off safe writes; for reads only, use `LABELGRID_READ_ONLY`. |
 | `LABELGRID_ENABLE_FULL_WRITES` | `false` | Arm full writes — see [Safety model](#safety-model). Also requires the acknowledgment below. |
 | `LABELGRID_FULL_WRITES_ACK` | — | Must equal the exact acknowledgment sentence to arm full writes. |
+| `LABELGRID_ENABLE_EXPENSE_COMMITS` | `false` | Allow committing artist expenses (`commit_artist_expense`). Needs full writes armed. |
 | `LABELGRID_READ_ONLY` | `false` | Force reads only; overrides both write flags. |
 | `LABELGRID_TOOLSETS` | all except `webhooks` | Comma-separated subset of toolsets to expose. |
 | `LABELGRID_TIMEOUT_MS` | `60000` | JSON request timeout in milliseconds. Must be a positive integer; a bad value is ignored with a warning. |
@@ -104,7 +105,7 @@ The nine reference datasets are also exposed as MCP **resources** at `labelgrid:
 
 <!-- TOOLS:BEGIN -->
 
-_35 tools across 8 toolsets. This table is generated from the
+_38 tools across 8 toolsets. This table is generated from the
 tool definitions by `npm run gen-docs` — do not edit it by hand._
 
 ### Account `account`
@@ -156,12 +157,15 @@ tool definitions by `npm run gen-docs` — do not edit it by hand._
 | `get_analytics_rankings` | read | Top-N rankings by summed streams for a window; `type` tracks with a `upc`/`release_id` filter ranks that release’s tracks. Pick ONE `view`: `leaderboards` — your top artists, tracks or albums (`type` required; `all` returns all three in one call). `placements` — playlists and radio containers driving streams, summed across storefronts. Same scope filters as get_analytics; `limit` 1-50 (default 10). Under a `platform` filter, `availability: not_available_for_platform` means no ranking there and `data` is empty. |
 | `query_artificial_streaming` | read | Artificial-streaming (streaming-integrity) reads. Pick ONE `view`: `flags` — Stream Radar early-warning flags, paginated (`filters`: status, severity, dsp, isrc, release_id, detected_from/detected_to). Stream Radar is an optional add-on; without it the API returns a 403, surfaced verbatim. `flag_detail` — one flag by `flag_id`. `records` — reported artificial-streaming records, cursor-paginated; the detail behind any artificial-streaming fee (`filters`: dsp, start_date/end_date, release_id, isrc). `fee_breakdown` — per-release fee breakdown for one `period` (YYYY-MM). response_format:'detailed' returns the verbatim API response. |
 
-### Finance (statements, transactions, royalties) `finance`
+### Finance (statements, transactions, royalties, artist royalties) `finance`
 
 | Tool | Gate | Description |
 | --- | --- | --- |
 | `query_financials` | read | Query your financial data. Pick ONE view with `view`: `statements` lists your royalty statements, paginated — `filters`: label_id, release_id, isrc, upc, start_date/end_date; group_by="release" rolls totals up per release. `statement_detail` retrieves one statement by `invoice_number` (required). `transactions` lists account transactions, paginated — same `filters` and `group_by`; sort with `sort`. `royalty_breakdown` returns a cursor-paginated royalty breakdown — `group_by` is REQUIRED for this view: a comma-separated, ordered subset of: track, dsp, release, territory, period (e.g. "release,dsp"); same `filters`; pass `cursor` to page. Use download_statement for statement line items (CSV) or the invoice PDF. response_format:'detailed' returns the verbatim API response. |
-| `download_statement` | read | Download statement files. `format: 'csv'` downloads statement line items — pass invoice_number for one statement, OR a start_date/end_date range to export across statements; with save_to_path the CSV is written there and the byte count returned; otherwise it is returned inline, truncated at 100KB (truncated: true) — use save_to_path for large exports. `format: 'invoice_pdf'` downloads the invoice PDF — invoice_number and save_to_path are both REQUIRED (the PDF is binary). An existing file is never overwritten (returns FILE_EXISTS). |
+| `download_statement` | read | Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'` downloads statement line items — pass invoice_number for one statement, OR a start_date/end_date range to export across statements; with save_to_path the CSV is written there and the byte count returned; otherwise it is returned inline, truncated at 100KB (truncated: true) — use save_to_path for large exports. `format: 'invoice_pdf'` downloads the invoice PDF — invoice_number and save_to_path are both REQUIRED (the PDF is binary). An existing file is never overwritten (returns FILE_EXISTS). |
+| `query_artist_royalties` | read | Read artist royalty data (needs a plan with Artist Royalties). Pick ONE `view`; each takes only the fields listed. `accounts`: your artist accounts and balances (`search`). `account`: one account (`account_id`). `statements`: accounts that have statements (`account_id`, `period`, `search`). `statement`: one period of one account with its transactions (`account_id`, `period`); late royalties or corrections can change it. `transactions`: one account's transactions (`account_id`, `start_date`/`end_date`). `expenses`: expenses (`account_id`, `search`, `start_date`/`end_date`, `committed_status`); `account_id` also lists expenses on releases that artist appears on. `expense`: one expense (`expense_id`). A statement as a PDF, or one too long to return: download_statement. The four lists also take `page` and `per_page` (default 50, max 1000). |
+| `manage_artist_expense` | write | Create, edit or delete an artist expense that is not committed. `create`: `idempotency_key` (your own; reuse it only to retry this same create), `date`, `category`, `amount`, and `account_id` or `release_id`. `update`: `expense_id` and only the fields to change; to move an expense from an account to a release, send `release_id` with `account_id: null`; `null` clears `artist_split_percentage` or `description`. `delete`: `expense_id` only. `amount`: not zero, at most 2 decimals, negative only for Adjustment. On UNKNOWN_OUTCOME, do what it says before any retry. A committed expense cannot be edited or deleted. Committing is commit_artist_expense. |
+| `commit_artist_expense` | full-write + opt-in | Commit an artist expense as it is stored now: applies it to the artist's balance. FINAL: a committed expense cannot be edited, committed again or deleted. Read it first (query_artist_royalties view expense): its `account` receives it; with no `account`, the artists on its `release` when it is committed do, whatever list it appeared in. If the outcome is unknown, read it again before retrying. |
 
 ### Webhooks (off by default — enable via LABELGRID_TOOLSETS) `webhooks`
 
@@ -279,7 +283,7 @@ Version 0.3.0 is a **breaking release**: the 83 per-endpoint tools were consolid
 The server has three gates. Each is fail-closed: a tool is only registered — and only callable — when its gate is armed.
 
 1. **Reads** — always on. Listing and fetching your catalog, analytics, statements, and so on.
-2. **Safe writes** (`LABELGRID_ENABLE_WRITES`, on by default) — reversible, draft-stage changes: creating and editing draft releases and tracks, labels, artists, writers, publishers, webhooks, landing pages, and notes. Set `LABELGRID_ENABLE_WRITES=false` to turn these off; for reads only, set `LABELGRID_READ_ONLY=true`, which also turns off full writes.
+2. **Safe writes** (`LABELGRID_ENABLE_WRITES`, on by default) — reversible, draft-stage changes: creating and editing draft releases and tracks, labels, artists, writers, publishers, webhooks, landing pages, notes, and uncommitted artist expenses. Set `LABELGRID_ENABLE_WRITES=false` to turn these off; for reads only, set `LABELGRID_READ_ONLY=true`, which also turns off full writes.
 3. **Full writes** (`LABELGRID_ENABLE_FULL_WRITES`, off by default) — consequential, hard-to-reverse actions. To arm them you must set **both**:
 
    ```bash
@@ -295,6 +299,8 @@ The server has three gates. Each is fail-closed: a tool is only registered — a
    - **take a release down from all stores**,
    - confirm a held release into review,
    - request Beatport onboarding for a label; declined or canceled requests can be submitted again.
+
+   Committing an artist expense applies it to the artist's balance and cannot be undone. It needs full writes plus `LABELGRID_ENABLE_EXPENSE_COMMITS=true`. Like every full write, it is not turned off by `LABELGRID_ENABLE_WRITES=false`; `LABELGRID_READ_ONLY=true` turns it off.
 
 Leaving `LABELGRID_ENABLE_FULL_WRITES` unset is the safe default: your AI assistant can prepare and validate everything, but the irreversible submission stays a deliberate, opt-in step.
 

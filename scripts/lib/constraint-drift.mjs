@@ -494,6 +494,71 @@ export function operationInputs(spec, found) {
   return out;
 }
 
+/**
+ * How each parameter of an operation is sent: Map<`<in>:<name>`, { required,
+ * style, explode }>, merged as {@link operationInputs} merges them.
+ */
+export function parameterMeta(spec, found) {
+  const out = new Map();
+  for (const p of [...(found.item.parameters ?? []), ...(found.operation.parameters ?? [])]) {
+    const param = follow(spec, p);
+    if (!param?.name || !param.in) throw new Error('a parameter has no name or in');
+    out.set(`${param.in}:${param.name}`, {
+      required: param.required === true,
+      style: param.style ?? null,
+      explode: param.explode ?? null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Fixed payloads: a value a tool always sends as is, recorded in the manifest
+ * (`FIXED_PAYLOADS`) with the operation, the input and the type the API must
+ * accept for it.
+ *
+ * @returns {{ failures: string[] }}
+ */
+export function compareFixedPayloads(spec, list) {
+  const failures = [];
+  if (!Array.isArray(list)) {
+    return { failures: ['fixed payloads: FIXED_PAYLOADS is not an array export'] };
+  }
+  for (const entry of list) {
+    const label = `fixed payload ${entry?.op ?? '(no op)'} ${entry?.input ?? '(no input)'} (${entry?.tool ?? 'no tool'})`;
+    if (typeof entry?.input !== 'string' || typeof entry?.type !== 'string') {
+      failures.push(`${label}: the manifest entry needs a string input and type`);
+      continue;
+    }
+    const found = typeof entry?.op === 'string' ? findOperation(spec, entry.op) : undefined;
+    if (!found) {
+      failures.push(`${label}: the operation is not in the API document`);
+      continue;
+    }
+    let inputs;
+    try {
+      inputs = operationInputs(spec, found);
+    } catch (err) {
+      failures.push(
+        `${label}: could not be read: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      continue;
+    }
+    const schema = inputs.get(entry.input);
+    if (schema === undefined) {
+      failures.push(`${label}: the operation no longer takes this input`);
+      continue;
+    }
+    const types = Array.isArray(schema?.type) ? schema.type : [schema?.type];
+    if (!types.includes(entry.type)) {
+      failures.push(
+        `${label}: the API types it ${JSON.stringify(schema?.type ?? null)}, not ${entry.type}`,
+      );
+    }
+  }
+  return { failures };
+}
+
 // ── tool side ───────────────────────────────────────────────────────────────
 
 /** Resolve a tool field path (`metrics`, `filters.status`, `files[].type`) in its input schema. */
@@ -1003,6 +1068,129 @@ export function compareConstraints(spec, tools, coverage, manifest) {
 
   if (compared === 0) failures.push('no binding was compared');
   return { compared, exempted, declared, unaccounted, exemptionDigests, failures };
+}
+
+/**
+ * A schema with its annotations removed at every depth (property names kept)
+ * and its keys sorted, for a digest that changes only with what it accepts.
+ */
+function bare(v, inMap = false) {
+  if (Array.isArray(v)) return v.map((x) => bare(x));
+  if (!v || typeof v !== 'object') return v;
+  const o = {};
+  for (const k of Object.keys(v).sort()) {
+    if (!inMap && ANNOTATIONS.has(k)) continue;
+    o[k] = bare(v[k], !inMap && (k === 'properties' || k === 'patternProperties'));
+  }
+  return o;
+}
+
+/** The `200` `application/json` response schema of an operation, its top-level `$ref` followed. */
+function okJsonSchema(spec, found) {
+  const response = follow(spec, found.operation.responses?.['200']);
+  const schema = response?.content?.['application/json']?.schema;
+  return schema === undefined ? undefined : deref(spec, schema);
+}
+
+/**
+ * Served-by comparison: an excluded operation recorded as served by a covered
+ * one (`SERVED_BY` in the manifest) must stay interchangeable with it.
+ *
+ * For each entry `{ op, selectors?, reviewed }` keyed by the excluded
+ * operation: the key is in `EXCLUDED` and `op` in `COVERAGE`; both are in the
+ * document; every input of the key operation is an input of `op` with an
+ * equal constraint set, except a `selectors` input, which `op` takes under the
+ * mapped name; the two `200` `application/json` response schemas are equal;
+ * and `reviewed` is the digest of both operations' inputs (each input's name
+ * and whole schema, annotations removed), so any change to either list, the
+ * same change to both included, reopens the entry.
+ *
+ * @returns {{ failures: string[], digests: Record<string, string> }}
+ */
+export function compareServedBy(spec, servedBy, coverage) {
+  const failures = [];
+  const digests = {};
+  if (servedBy === null || typeof servedBy !== 'object' || Array.isArray(servedBy)) {
+    return { failures: ['served-by: SERVED_BY is not an object export'], digests };
+  }
+  for (const [key, entry] of Object.entries(servedBy)) {
+    const fail = (msg) => failures.push(`served-by ${key}: ${msg}`);
+    if (!(key in (coverage.EXCLUDED ?? {}))) fail('is not in EXCLUDED');
+    const op = entry?.op;
+    if (typeof op !== 'string' || !(op in (coverage.COVERAGE ?? {}))) {
+      fail(`its target ${op ?? '(none)'} is not in COVERAGE`);
+      continue;
+    }
+    const from = findOperation(spec, key);
+    const to = findOperation(spec, op);
+    if (!from) fail('is not in the API document');
+    if (!to) fail(`its target ${op} is not in the API document`);
+    if (!from || !to) continue;
+    try {
+      const mine = operationInputs(spec, from);
+      const theirs = operationInputs(spec, to);
+      const selectors = entry.selectors ?? {};
+      for (const [input, schema] of mine) {
+        if (input in selectors) {
+          if (!theirs.has(selectors[input])) {
+            fail(`the selector ${input} maps to ${selectors[input]}, which ${op} does not take`);
+          }
+          continue;
+        }
+        if (!theirs.has(input)) {
+          fail(`${input} is an input of ${key} that ${op} does not take`);
+          continue;
+        }
+        const a = constraintsOf(spec, schema);
+        const b = constraintsOf(spec, theirs.get(input));
+        for (const p of [...a.problems, ...b.problems]) fail(`${input}: API document: ${p}`);
+        if (
+          constraintDigest(a.constraints, a.enumOn) !== constraintDigest(b.constraints, b.enumOn)
+        ) {
+          fail(
+            `${input} differs: ${summarise(a.constraints)} here, ${summarise(b.constraints)} on ${op}`,
+          );
+        }
+      }
+      const mineMeta = parameterMeta(spec, from);
+      const theirsMeta = parameterMeta(spec, to);
+      for (const [input, a] of mineMeta) {
+        // A selector maps to another parameter (a path one is always required).
+        if (input in selectors) continue;
+        const b = theirsMeta.get(input);
+        if (b === undefined) continue;
+        if (a.required !== b.required) {
+          fail(
+            a.required
+              ? `${input} is required here and optional on ${op}`
+              : `${input} is optional here and required on ${op}`,
+          );
+        }
+        if (a.style !== b.style || a.explode !== b.explode) {
+          fail(
+            `${input} is sent differently: style ${a.style}, explode ${a.explode} here, style ${b.style}, explode ${b.explode} on ${op}`,
+          );
+        }
+      }
+      const mineOk = okJsonSchema(spec, from);
+      const theirsOk = okJsonSchema(spec, to);
+      if (mineOk === undefined || theirsOk === undefined || !same(mineOk, theirsOk)) {
+        fail('the 200 application/json response schemas differ');
+      }
+      const list = (inputs, meta) =>
+        [...inputs.keys()]
+          .sort()
+          .map((name) => [name, bare(inputs.get(name)), meta.get(name) ?? null]);
+      const now = digestOf({ [key]: list(mine, mineMeta), [op]: list(theirs, theirsMeta) });
+      digests[key] = now;
+      if (entry.reviewed !== now) {
+        fail(`the inputs changed since they were reviewed (now ${now})`);
+      }
+    } catch (err) {
+      fail(`could not be read: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { failures, digests };
 }
 
 function digestOf(value) {

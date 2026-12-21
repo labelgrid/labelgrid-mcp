@@ -5,7 +5,8 @@
  * ({@link Config.setupMode}), which exposes only the `setup` helper tool. When a
  * token is present, write access is opt-out (safe writes on by default) and
  * full-write access is doubly opt-in (flag + an exact acknowledgment sentence).
- * A read-only override wins over everything.
+ * Committing an artist expense needs full writes plus its own flag. A read-only
+ * override wins over everything.
  */
 
 import { realpathSync, statSync } from 'node:fs';
@@ -21,6 +22,11 @@ export type Config = {
   setupMode: boolean;
   writes: boolean;
   fullWrites: boolean;
+  /**
+   * Committing an artist expense: on only when full writes are armed AND
+   * LABELGRID_ENABLE_EXPENSE_COMMITS is set. Off in setup mode and read-only.
+   */
+  expenseCommits: boolean;
   toolsets: Set<string> | null;
   /** JSON request timeout override (ms); undefined uses the client default. */
   timeoutMs?: number;
@@ -146,6 +152,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
       setupMode: true,
       writes: false,
       fullWrites: false,
+      expenseCommits: false,
       toolsets: null,
       timeoutMs,
       rawTimeoutMs,
@@ -173,6 +180,15 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     fullWrites = false;
   }
 
+  const expenseCommitsFlag = isTruthy(env.LABELGRID_ENABLE_EXPENSE_COMMITS);
+  const expenseCommits = expenseCommitsFlag && fullWrites;
+  if (expenseCommitsFlag && !fullWrites && !readOnly) {
+    log(
+      'warn',
+      'LABELGRID_ENABLE_EXPENSE_COMMITS is set but expense commits stay OFF: they also need full writes (LABELGRID_ENABLE_FULL_WRITES and LABELGRID_FULL_WRITES_ACK).',
+    );
+  }
+
   let toolsets: Set<string> | null = null;
   const rawToolsets = env.LABELGRID_TOOLSETS;
   if (rawToolsets !== undefined && rawToolsets.trim() !== '') {
@@ -189,6 +205,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
         let warning = `Legacy toolset name "${name}" in LABELGRID_TOOLSETS maps to "${alias}" — update your configuration to use "${alias}".`;
         if (name === 'review' || name === 'delivery') {
           warning += ` Note: the mapped "${alias}" toolset also contains write tools (run_release_checks, manage_release_links, add_review_issue_note, and the full-write upload_review_document) — set LABELGRID_READ_ONLY=true, or LABELGRID_ENABLE_WRITES=false with full writes left off, to keep a read-only surface.`;
+        } else if (name === 'accounting') {
+          warning += ` Note: the mapped "${alias}" toolset also contains write tools (manage_artist_expense, and commit_artist_expense behind full writes and LABELGRID_ENABLE_EXPENSE_COMMITS) — set LABELGRID_READ_ONLY=true to keep a read-only surface.`;
         }
         log('warn', warning);
         toolsets.add(alias);
@@ -207,6 +225,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     setupMode: false,
     writes,
     fullWrites,
+    expenseCommits,
     toolsets,
     timeoutMs,
     rawTimeoutMs,

@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.labelgrid/labelgrid-mcp",
   "description": "Official LabelGrid MCP server — manage your music catalog, releases, analytics and distribution.",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "websiteUrl": "https://labelgrid.com",
   "repository": {
     "url": "https://github.com/labelgrid/labelgrid-mcp",
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@labelgrid/mcp",
-      "version": "0.10.1",
+      "version": "0.11.0",
       "transport": {
         "type": "stdio"
       },
@@ -45,6 +45,12 @@
         {
           "name": "LABELGRID_FULL_WRITES_ACK",
           "description": "Must equal the exact acknowledgment sentence (see the README safety section) to arm full writes.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "LABELGRID_ENABLE_EXPENSE_COMMITS",
+          "description": "Allow committing artist expenses. Disabled by default; also requires full writes.",
           "isRequired": false,
           "format": "string"
         },

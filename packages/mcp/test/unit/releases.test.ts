@@ -32,6 +32,7 @@ function harness(payload: unknown = { ok: true }, status = 200) {
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: false,
     toolsets: null,
   };
   return { fetchFn, ctx: { client, config } as ToolContext };

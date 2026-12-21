@@ -34,6 +34,7 @@ function harness(responder?: Responder, downloadDir: string = realpathSync(tmpdi
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: false,
     toolsets: null,
     // Default the download allow-list root to the OS temp dir so the save-path
     // tests (which write under mkdtemp(tmpdir())) are inside it.
@@ -548,5 +549,271 @@ describe('download_statement format=invoice_pdf', () => {
     );
     expect(isErr(second)).toBe(true);
     if (isErr(second)) expect(second.error.code).toBe('FILE_EXISTS');
+  });
+});
+
+describe('download_statement format=artist_statement_pdf', () => {
+  const ACCOUNT = '3f2c1a9e-7b4d-4c1e-9a8b-2d6e5f4a3b21';
+  const MONTH = '2026-03';
+  const QUARTER = 'Q12026';
+  const PDF = Buffer.from('%PDF-1.7\n%test body\n%%EOF\n');
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'lgmcp-art-'));
+  });
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pdfResponse = (contentType = 'application/pdf') =>
+    new Response(PDF, { status: 200, headers: { 'Content-Type': contentType } });
+  const run = (args: Record<string, unknown>, ctx: ToolContext) =>
+    byName('download_statement').handler({ format: 'artist_statement_pdf', ...args }, ctx);
+
+  it('accepts the format in the schema', () => {
+    const schema = z.object(byName('download_statement').inputShape);
+    expect(
+      schema.safeParse({
+        format: 'artist_statement_pdf',
+        account_id: ACCOUNT,
+        period: MONTH,
+        save_to_path: '/tmp/x.pdf',
+      }).success,
+    ).toBe(true);
+  });
+
+  it('without account_id, period or save_to_path → INVALID_SELECTOR, no request', async () => {
+    const full = { account_id: ACCOUNT, period: MONTH, save_to_path: join(dir, 'missing.pdf') };
+    for (const drop of ['account_id', 'period', 'save_to_path'] as const) {
+      const { fetchFn, ctx } = harness(async () => pdfResponse());
+      const args: Record<string, unknown> = { ...full };
+      delete args[drop];
+      const r = await run(args, ctx);
+      expect(isErr(r)).toBe(true);
+      if (isErr(r)) {
+        expect(r.error.code).toBe('INVALID_SELECTOR');
+        expect(r.error.message).toContain(drop);
+      }
+      expect(fetchFn).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a numeric account_id or a malformed period is refused, no request', async () => {
+    const schema = z.object(byName('download_statement').inputShape);
+    const zodAccount = schema.safeParse({ format: 'artist_statement_pdf', account_id: '42' });
+    expect(zodAccount.success).toBe(false);
+    if (!zodAccount.success) {
+      expect(JSON.stringify(zodAccount.error.issues)).toContain('account_number');
+    }
+    expect(schema.safeParse({ format: 'artist_statement_pdf', period: '2026-13' }).success).toBe(
+      false,
+    );
+    for (const bad of [
+      { account_id: '42', period: MONTH },
+      { account_id: ACCOUNT, period: '2026-13' },
+      { account_id: ACCOUNT, period: 'q12026' },
+    ]) {
+      const { fetchFn, ctx } = harness(async () => pdfResponse());
+      const r = await run({ ...bad, save_to_path: join(dir, 'bad.pdf') }, ctx);
+      expect(isErr(r)).toBe(true);
+      if (isErr(r)) expect(r.error.code).toBe('INVALID_SELECTOR');
+      expect(fetchFn).not.toHaveBeenCalled();
+    }
+  });
+
+  it('writes the PDF to save_to_path, for a month and a quarter and each PDF media type', async () => {
+    const cases: [string, string][] = [
+      [MONTH, 'application/pdf'],
+      [QUARTER, 'application/pdf; charset=binary'],
+      [MONTH, 'Application/PDF'],
+    ];
+    let n = 0;
+    for (const [period, type] of cases) {
+      const { fetchFn, ctx } = harness(async () => pdfResponse(type));
+      const savePath = join(dir, `statement-${n++}.pdf`);
+      const r = await run({ account_id: ACCOUNT, period, save_to_path: savePath }, ctx);
+      const d = data(r) as { saved_to: string; bytes: number };
+      expect(d.bytes).toBe(PDF.length);
+      expect(readFileSync(savePath).equals(PDF)).toBe(true);
+      expect(new URL(String(fetchFn.mock.calls[0][0])).pathname).toBe(
+        `/api/public/artist-royalties/accounts/${ACCOUNT}/statements/${period}/pdf`,
+      );
+    }
+  });
+
+  it('refuses a save_to_path outside the download directory', async () => {
+    const allowed = mkdtempSync(join(dir, 'allowed-'));
+    const elsewhere = mkdtempSync(join(dir, 'elsewhere-'));
+    const { fetchFn, ctx } = harness(async () => pdfResponse(), realpathSync(allowed));
+    const r = await run(
+      { account_id: ACCOUNT, period: MONTH, save_to_path: join(elsewhere, 'x.pdf') },
+      ctx,
+    );
+    expect(isErr(r)).toBe(true);
+    if (isErr(r)) expect(r.error.code).toBe('DOWNLOAD_DIR_NOT_ALLOWED');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('never overwrites an existing file', async () => {
+    const { ctx } = harness(async () => pdfResponse());
+    const savePath = join(dir, 'once-artist.pdf');
+    const first = await run({ account_id: ACCOUNT, period: MONTH, save_to_path: savePath }, ctx);
+    expect(isErr(first)).toBe(false);
+    const second = await run({ account_id: ACCOUNT, period: MONTH, save_to_path: savePath }, ctx);
+    expect(isErr(second)).toBe(true);
+    if (isErr(second)) expect(second.error.code).toBe('FILE_EXISTS');
+    expect(readFileSync(savePath).equals(PDF)).toBe(true);
+  });
+
+  it('leaves no file and no partial sibling, and returns a structured error, for each non-PDF answer', async () => {
+    const failing = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(Buffer.from('%PDF-1.7\n')));
+          controller.error(new Error('connection reset mid-stream'));
+        },
+      });
+    const pdfHeaders = { 'Content-Type': 'application/pdf' };
+    const answers: [string, () => Response][] = [
+      ['a 204', () => new Response(null, { status: 204 })],
+      [
+        'a 200 with no bytes',
+        () => new Response(new Uint8Array(0), { status: 200, headers: pdfHeaders }),
+      ],
+      [
+        'a 200 with text/html',
+        () =>
+          new Response('<html></html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+      ],
+      [
+        'a 200 with application/pdfx',
+        () => new Response(PDF, { status: 200, headers: { 'Content-Type': 'application/pdfx' } }),
+      ],
+      [
+        'HTML labelled application/pdf',
+        () => new Response('<!doctype html><p>sign in</p>', { status: 200, headers: pdfHeaders }),
+      ],
+      [
+        'a body that fails midway',
+        () => new Response(failing(), { status: 200, headers: pdfHeaders }),
+      ],
+    ];
+    for (const [label, answer] of answers) {
+      const caseDir = mkdtempSync(join(dir, 'fail-'));
+      const { ctx } = harness(async () => answer());
+      const savePath = join(caseDir, 'statement.pdf');
+      const r = await run({ account_id: ACCOUNT, period: MONTH, save_to_path: savePath }, ctx);
+      expect(isErr(r), label).toBe(true);
+      if (isErr(r)) expect(typeof r.error.code, label).toBe('string');
+      expect(existsSync(savePath), label).toBe(false);
+      expect(readdirSync(caseDir), label).toEqual([]);
+    }
+  });
+
+  it('a PDF that ends right after its signature is DOWNLOAD_FAILED and writes nothing', async () => {
+    const caseDir = mkdtempSync(join(dir, 'short-'));
+    const { ctx } = harness(
+      async () =>
+        new Response(Buffer.from('%PDF-'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/pdf' },
+        }),
+    );
+    const savePath = join(caseDir, 'statement.pdf');
+    const r = await run({ account_id: ACCOUNT, period: MONTH, save_to_path: savePath }, ctx);
+    expect(isErr(r)).toBe(true);
+    if (isErr(r)) {
+      expect(r.error.code).toBe('DOWNLOAD_FAILED');
+      expect(r.error.message).toContain('not a complete file');
+    }
+    expect(existsSync(savePath)).toBe(false);
+    expect(readdirSync(caseDir)).toEqual([]);
+  });
+
+  it('a save directory swapped for a symlink during the download is INVALID_PATH and writes nothing outside', async () => {
+    const root = mkdtempSync(join(dir, 'swap-'));
+    const inside = join(root, 'inside');
+    const outside = mkdtempSync(join(tmpdir(), 'lgmcp-outside-'));
+    const { mkdirSync, renameSync } = await import('node:fs');
+    mkdirSync(inside);
+    const { ctx } = harness(async () => {
+      renameSync(inside, join(root, 'moved'));
+      symlinkSync(outside, inside);
+      return pdfResponse();
+    }, realpathSync(root));
+    const savePath = join(inside, 'statement.pdf');
+    const r = await run({ account_id: ACCOUNT, period: MONTH, save_to_path: savePath }, ctx);
+    expect(isErr(r)).toBe(true);
+    if (isErr(r)) {
+      expect(r.error.code).toBe('INVALID_PATH');
+      expect(r.error.message).toContain('changed during the download');
+    }
+    expect(readdirSync(outside)).toEqual([]);
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  it('a 404 passes through; a 401 is UNAUTHORIZED with the neutral advice', async () => {
+    const notFound = harness(
+      async () => new Response(JSON.stringify({ message: 'Not found.' }), { status: 404 }),
+    );
+    const r404 = await run(
+      { account_id: ACCOUNT, period: MONTH, save_to_path: join(dir, 'nf.pdf') },
+      notFound.ctx,
+    );
+    expect(isErr(r404)).toBe(true);
+    if (isErr(r404)) expect(r404.error.code).toBe('NOT_FOUND');
+    const denied = harness(
+      async () =>
+        new Response(
+          JSON.stringify({ message: 'Please upgrade your plan to access this feature.' }),
+          { status: 401 },
+        ),
+    );
+    const r401 = await run(
+      { account_id: ACCOUNT, period: MONTH, save_to_path: join(dir, 'denied.pdf') },
+      denied.ctx,
+    );
+    expect('error' in r401).toBe(true);
+    if ('error' in r401) {
+      expect(r401.error.code).toBe('UNAUTHORIZED');
+      expect(r401.error.message).toBe('Please upgrade your plan to access this feature.');
+      expect(r401.error.suggestion).toContain('Artist Royalties');
+    }
+    expect(existsSync(join(dir, 'denied.pdf'))).toBe(false);
+  });
+
+  it("the formats refuse each other's selectors", async () => {
+    const savePath = join(dir, 'cross.pdf');
+    const cases: Record<string, unknown>[] = [
+      {
+        format: 'invoice_pdf',
+        invoice_number: 'INV202601',
+        account_id: ACCOUNT,
+        save_to_path: savePath,
+      },
+      { format: 'invoice_pdf', invoice_number: 'INV202601', period: MONTH, save_to_path: savePath },
+      { format: 'csv', invoice_number: 'INV202601', account_id: ACCOUNT },
+      {
+        format: 'artist_statement_pdf',
+        account_id: ACCOUNT,
+        period: MONTH,
+        invoice_number: 'INV202601',
+        save_to_path: savePath,
+      },
+      {
+        format: 'artist_statement_pdf',
+        account_id: ACCOUNT,
+        period: MONTH,
+        start_date: '2026-01-01',
+        save_to_path: savePath,
+      },
+    ];
+    for (const args of cases) {
+      const { fetchFn, ctx } = harness(async () => pdfResponse());
+      const r = await byName('download_statement').handler(args, ctx);
+      expect(isErr(r), JSON.stringify(args)).toBe(true);
+      if (isErr(r)) expect(r.error.code).toBe('INVALID_SELECTOR');
+      expect(fetchFn).not.toHaveBeenCalled();
+    }
+    expect(existsSync(savePath)).toBe(false);
   });
 });

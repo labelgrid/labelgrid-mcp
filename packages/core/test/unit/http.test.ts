@@ -921,3 +921,69 @@ describe('request timeouts', () => {
     expect('error' in result && result.error.message).toContain('reading the response');
   });
 });
+
+describe('LabelGridClient exchange', () => {
+  it('exchange returns the result, the HTTP status and the replay marker', async () => {
+    const ok = makeClient(
+      vi.fn(async () => jsonResponse(200, { id: 1 })) as unknown as typeof fetch,
+    );
+    expect(await ok.exchange('GET', '/x')).toEqual({
+      result: { data: { id: 1 } },
+      status: 200,
+      replayed: false,
+    });
+
+    const replay = makeClient(
+      vi.fn(async () =>
+        jsonResponse(201, { id: 2 }, { 'Idempotency-Replayed': 'true' }),
+      ) as unknown as typeof fetch,
+    );
+    expect(await replay.exchange('POST', '/x', { body: {} })).toEqual({
+      result: { data: { id: 2 } },
+      status: 201,
+      replayed: true,
+    });
+
+    const empty = makeClient(vi.fn(async () => jsonResponse(204)) as unknown as typeof fetch);
+    expect(await empty.exchange('DELETE', '/x')).toEqual({
+      result: { data: null },
+      status: 204,
+      replayed: false,
+    });
+
+    const lost = makeClient(
+      vi.fn(async () => {
+        throw new TypeError('socket hang up');
+      }) as unknown as typeof fetch,
+    );
+    const out = await lost.exchange('POST', '/x', { body: {} });
+    expect(out.status).toBe(0);
+    expect(out.replayed).toBe(false);
+    expect('error' in out.result && out.result.error.code).toBe('NETWORK_ERROR');
+  });
+
+  it('exchange sends a key given without the idempotency flag', async () => {
+    const fetchFn = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse(201, { id: 4 }),
+    );
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+    await client.exchange('POST', '/x', { body: {}, idempotencyKey: 'abcd1234' });
+    const init = fetchFn.mock.calls[0][1] as RequestInit;
+    expect((init.headers as Record<string, string>)['Idempotency-Key']).toBe('abcd1234');
+  });
+
+  it('the verbs return exactly what they returned before', async () => {
+    const fetchFn = vi.fn(async () =>
+      jsonResponse(200, { id: 3 }, { 'Idempotency-Replayed': 'true' }),
+    );
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+    for (const result of [
+      await client.get('/x'),
+      await client.post('/x', {}),
+      await client.patch('/x', {}),
+      await client.delete('/x'),
+    ]) {
+      expect(result).toStrictEqual({ data: { id: 3 } });
+    }
+  });
+});
