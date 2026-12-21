@@ -47,6 +47,7 @@ const EXPENSE: Record<string, unknown> = {
   date: '2026-01-02 00:00:00',
   category: 'Expense',
   amount: 100,
+  ledger_amount: -100,
   artist_split_percentage: null,
   description: 'Mixing',
   committed: false,
@@ -1505,6 +1506,335 @@ describe('artist-royalties commit-expense', () => {
     expect(r.stderr).toContain(
       `COMMITTED_WITH_CHANGES: expense ${EXPENSE_ID} is committed; its terms differ from the preview.`,
     );
+  });
+
+  it('commit-expense reports a committed record whose account and account_id disagree', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        { data: RELEASE_EXPENSE },
+        {
+          data: {
+            ...RELEASE_EXPENSE,
+            committed: true,
+            account: { account_number: ACCOUNT, artist: { id: 5, name: 'Ada' } },
+          },
+        },
+      ),
+    });
+    expect(writes(r)).toBe(1);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(
+      `COMMITTED_UNVERIFIED: expense ${EXPENSE_ID} is committed; its record does not show an account_id that matches its account`,
+    );
+    expect(r.stderr).toContain(`labelgrid artist-royalties expense ${EXPENSE_ID}`);
+    expect(r.stderr).not.toContain('COMMITTED_WITH_CHANGES');
+    expect(r.stdout).toContain('committed: true');
+  });
+
+  it('commit-expense reports a committed record that omits the split', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        { data: EXPENSE },
+        { data: without({ ...EXPENSE, committed: true }, 'artist_split_percentage') },
+      ),
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('COMMITTED_UNVERIFIED');
+    expect(r.stderr).toContain('a split percentage or an explicit null');
+  });
+
+  it('commit-expense --json prints one error object when the committed record differs', async () => {
+    const r = await run(['--json', ...ar('commit-expense', String(EXPENSE_ID))], {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, { data: { ...EXPENSE, committed: true, amount: 500 } }),
+    });
+    expect(r.code).toBe(1);
+    const out = JSON.parse(r.stdout);
+    expect(Object.keys(out)).toEqual(['error']);
+    expect(out.error.code).toBe('COMMITTED_WITH_CHANGES');
+    expect(out.error.status).toBe(0);
+    expect(out.error.details.committed).toBe(true);
+    expect(out.error.details.changed).toEqual(['amount']);
+    expect(out.error.details).not.toHaveProperty('unverified');
+    expect(out.error.details.expense.id).toBe(EXPENSE_ID);
+    expect(out.error.details.expense.amount).toBe(500);
+    expect(r.stderr).toContain(
+      `COMMITTED_WITH_CHANGES: expense ${EXPENSE_ID} is committed; its terms differ from the preview.`,
+    );
+  });
+
+  it('commit-expense --json prints one error object when the committed record cannot be checked', async () => {
+    const r = await run(['--json', ...ar('commit-expense', String(EXPENSE_ID))], {
+      answer: 'y',
+      stub: commitStub(
+        { data: RELEASE_EXPENSE },
+        {
+          data: {
+            ...RELEASE_EXPENSE,
+            committed: true,
+            account: { account_number: ACCOUNT, artist: { id: 5, name: 'Ada' } },
+          },
+        },
+      ),
+    });
+    expect(r.code).toBe(1);
+    const out = JSON.parse(r.stdout);
+    expect(out.error.code).toBe('COMMITTED_UNVERIFIED');
+    expect(out.error.details.committed).toBe(true);
+    expect(out.error.details.unverified).toBe('an account_id that matches its account');
+    expect(out.error.details.expense.id).toBe(EXPENSE_ID);
+    expect(out.error.details).not.toHaveProperty('changed');
+  });
+
+  it('commit-expense --json prints the committed record when nothing differs', async () => {
+    const r = await run(['--json', ...ar('commit-expense', String(EXPENSE_ID))], {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, COMMITTED),
+    });
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual(COMMITTED.data);
+    expect(r.calls.map((c) => c.method)).toEqual(['get', 'get', 'exchange']);
+  });
+
+  it('commit-expense commits a release expense whose record matches the preview', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        { data: RELEASE_EXPENSE },
+        { data: { ...RELEASE_EXPENSE, committed: true } },
+      ),
+    });
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain('COMMITTED_UNVERIFIED');
+    expect(r.stderr).not.toContain('COMMITTED_WITH_CHANGES');
+  });
+
+  it('commit-expense prints the committed record before the first line about a change, outside --json', async () => {
+    let stdout: Buf | undefined;
+    let stdoutAtChange: string | undefined;
+    const stderr = new Buf();
+    const write = stderr.write.bind(stderr);
+    stderr.write = (chunk: string, done?: (err?: Error | null) => void): boolean => {
+      if (
+        stdoutAtChange === undefined &&
+        chunk.includes('changed between the preview and the commit')
+      ) {
+        stdoutAtChange = stdout?.text ?? '';
+      }
+      return write(chunk, done);
+    };
+    const r = await runReal(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      env: ENV,
+      stderr,
+      fetch: (_url, init, io) => {
+        stdout = io.stdout;
+        return init.method === 'PATCH'
+          ? json({ ...EXPENSE, committed: true, amount: 500 })
+          : json(EXPENSE);
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(stdoutAtChange).toContain('amount: 500');
+    expect(r.stderr).toContain(
+      `COMMITTED_WITH_CHANGES: expense ${EXPENSE_ID} is committed; its terms differ from the preview.`,
+    );
+  });
+
+  it('commit-expense commits nothing when only the sign of the ledger amount changed after the preview', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        [{ data: { ...EXPENSE, ledger_amount: 100 } }, { data: EXPENSE }],
+        COMMITTED,
+      ),
+    });
+    expect(writes(r)).toBe(0);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('PREVIEW_STALE');
+    expect(changedLine(r.stderr, 'ledger_amount', '100', '-100')).toBeDefined();
+  });
+
+  it('commit-expense reports a committed record whose ledger amount changed sign', async () => {
+    const r = await run(['--json', ...ar('commit-expense', String(EXPENSE_ID))], {
+      answer: 'y',
+      stub: commitStub({ data: { ...EXPENSE, ledger_amount: 100 } }, COMMITTED),
+    });
+    expect(writes(r)).toBe(1);
+    expect(r.code).toBe(1);
+    const out = JSON.parse(r.stdout);
+    expect(out.error.code).toBe('COMMITTED_WITH_CHANGES');
+    expect(out.error.details.changed).toEqual(['ledger_amount']);
+  });
+
+  it('commit-expense shows the ledger amount and needs it in the preview', async () => {
+    const shown = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: '',
+      stub: commitStub({ data: EXPENSE }),
+    });
+    expect(beforePrompt(shown.stderr).split('\n')).toContain('ledger amount: -100');
+    expect(writes(shown)).toBe(0);
+
+    const missing = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: without(EXPENSE, 'ledger_amount') }, COMMITTED),
+    });
+    expect(writes(missing)).toBe(0);
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain('PREVIEW_INCOMPLETE');
+    expect(missing.stderr).toContain('a numeric ledger_amount');
+  });
+
+  it('commit-expense stops or reports when the artist of the account changed', async () => {
+    const other = {
+      ...EXPENSE,
+      account: { account_number: ACCOUNT, artist: { id: 6, name: 'Bea' } },
+    };
+    const stale = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub([{ data: EXPENSE }, { data: other }], COMMITTED),
+    });
+    expect(writes(stale)).toBe(0);
+    expect(stale.code).toBe(1);
+    expect(stale.stderr).toContain('PREVIEW_STALE');
+    expect(stale.stderr).toContain('the recipient changed after the preview.');
+
+    const committed = await run(['--json', ...ar('commit-expense', String(EXPENSE_ID))], {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, { data: { ...other, committed: true } }),
+    });
+    expect(writes(committed)).toBe(1);
+    expect(committed.code).toBe(1);
+    const out = JSON.parse(committed.stdout);
+    expect(out.error.code).toBe('COMMITTED_WITH_CHANGES');
+    expect(out.error.details.changed).toEqual(['recipient']);
+    expect(committed.stderr).toContain('the recipient changed between the preview and the commit.');
+  });
+
+  it('commit-expense --yes sends one request and prints the record without comparing it', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
+      stub: commitStub(
+        { data: RELEASE_EXPENSE },
+        {
+          data: {
+            ...RELEASE_EXPENSE,
+            committed: true,
+            account: { account_number: ACCOUNT, artist: { id: 5, name: 'Ada' } },
+          },
+        },
+      ),
+    });
+    expect(r.code).toBe(0);
+    expect(r.calls.map((c) => c.method)).toEqual(['exchange']);
+    expect(r.stdout).toContain('committed: true');
+    expect(r.stderr).not.toContain('COMMITTED_UNVERIFIED');
+    expect(r.stderr).not.toContain('COMMITTED_WITH_CHANGES');
+  });
+
+  it('commit-expense names a changed term when the committed record also omits one', async () => {
+    const committed = {
+      data: without({ ...EXPENSE, committed: true, amount: 500 }, 'artist_split_percentage'),
+    };
+    const plain = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, committed),
+    });
+    expect(writes(plain)).toBe(1);
+    expect(plain.code).toBe(1);
+    expect(changedLine(plain.stderr, 'amount', '100', '500')).toBeDefined();
+    expect(plain.stderr).toContain('COMMITTED_WITH_CHANGES');
+    expect(plain.stderr).toContain('a split percentage or an explicit null');
+    expect(plain.stderr).not.toContain('COMMITTED_UNVERIFIED');
+
+    const asJson = await run(['--json', ...ar('commit-expense', String(EXPENSE_ID))], {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, committed),
+    });
+    const out = JSON.parse(asJson.stdout);
+    expect(out.error.details.changed).toEqual(['amount']);
+    expect(out.error.details.unverified).toBe('a split percentage or an explicit null');
+  });
+
+  it('commit-expense checks the release of an expense that has an account', async () => {
+    const shown = { id: 9, public_id: RELEASE, title: 'Night Drive' };
+    const preview = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: { ...EXPENSE, release: shown } }, COMMITTED),
+    });
+    expect(writes(preview)).toBe(0);
+    expect(preview.code).toBe(1);
+    expect(preview.stderr).toContain('PREVIEW_INCOMPLETE');
+    expect(preview.stderr).toContain('a release_id that matches its release');
+
+    const committed = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        { data: EXPENSE },
+        { data: { ...without(EXPENSE, 'release_id'), committed: true, release: shown } },
+      ),
+    });
+    expect(writes(committed)).toBe(1);
+    expect(committed.code).toBe(1);
+    expect(committed.stderr).toContain('COMMITTED_UNVERIFIED');
+    expect(committed.stderr).toContain('a release_id that matches its release');
+  });
+
+  it('commit-expense commits an expense that has an account and a release', async () => {
+    const both = {
+      ...EXPENSE,
+      release_id: RELEASE,
+      release: { id: 9, public_id: RELEASE, title: 'Night Drive' },
+    };
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: both }, { data: { ...both, committed: true } }),
+    });
+    expect(r.code).toBe(0);
+    expect(writes(r)).toBe(1);
+    const shown = beforePrompt(r.stderr);
+    expect(shown).toContain(`account: ${ACCOUNT}`);
+    expect(shown).not.toContain('split among the artists');
+  });
+
+  it('commit-expense --json still prints its error object when stderr fails after the commit', async () => {
+    const stderr = new Buf();
+    const write = stderr.write.bind(stderr);
+    stderr.write = (chunk: string, done?: (err?: Error | null) => void): boolean => {
+      if (chunk.includes('changed between the preview and the commit')) throw new Error('EIO');
+      return write(chunk, done);
+    };
+    const r = await runReal(['--json', ...ar('commit-expense', String(EXPENSE_ID))], {
+      answer: 'y',
+      env: ENV,
+      stderr,
+      fetch: (_url, init) =>
+        init.method === 'PATCH'
+          ? json({ ...EXPENSE, committed: true, amount: 500 })
+          : json(EXPENSE),
+    });
+    expect(r.code).toBe(1);
+    const out = JSON.parse(r.stdout);
+    expect(Object.keys(out)).toEqual(['error']);
+    expect(out.error.code).toBe('COMMITTED_WITH_CHANGES');
+    expect(out.error.details.changed).toEqual(['amount']);
+    expect(r.fetches.filter((f) => f.init.method === 'PATCH')).toHaveLength(1);
+  });
+
+  it('commit-expense reports a change between two amounts that a held token prints alike', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      env: { LABELGRID_API_TOKEN: '987654' },
+      stub: commitStub(
+        { data: { ...EXPENSE, amount: 987654, ledger_amount: -987654 } },
+        { data: { ...EXPENSE, committed: true, amount: 1987654, ledger_amount: -1987654 } },
+      ),
+    });
+    expect(writes(r)).toBe(1);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('COMMITTED_WITH_CHANGES');
+    expect(r.stderr).toContain('amount changed between the preview and the commit');
   });
 
   it('commit-expense --yes prints API text escaped', async () => {

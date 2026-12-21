@@ -62,6 +62,7 @@ const TERMS = [
   'date',
   'category',
   'amount',
+  'ledger_amount',
   'artist_split_percentage',
   'account_id',
   'release_id',
@@ -141,7 +142,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 /** Who receives a committed expense, as the preview proved it. */
 type Recipient =
-  | { kind: 'account'; number: string; artist: unknown }
+  | { kind: 'account'; number: string; artist: unknown; artistId: unknown }
   | { kind: 'release'; title: unknown; publicId: string };
 
 type Preview = { expense: Record<string, unknown>; recipient: Recipient };
@@ -151,9 +152,8 @@ type Proof = Preview | { alreadyCommitted: true } | { lacks: string };
 
 /**
  * Checks that a preview read proves what the prompt states: the same id, not
- * committed, a date, a known category, a numeric amount, a split that is a
- * number or an explicit null, and a recipient whose two forms agree. Returns
- * what it lacks otherwise.
+ * committed, and the terms {@link proveTerms} checks. Returns what it lacks
+ * otherwise.
  */
 function provePreview(data: unknown, expenseId: number): Proof {
   const expense = record(data);
@@ -161,6 +161,17 @@ function provePreview(data: unknown, expenseId: number): Proof {
   if (expense.id !== expenseId) return { lacks: `expense ${expenseId}` };
   if (expense.committed === true) return { alreadyCommitted: true };
   if (expense.committed !== false) return { lacks: 'whether it is committed' };
+  return proveTerms(expense);
+}
+
+/**
+ * Checks that a record shows the terms a preview states: a date, a known
+ * category, a numeric amount and a numeric ledger amount (the signed amount
+ * that reaches the balance), a split that is a number or an explicit null, a
+ * release_id that matches its release, and a recipient whose two forms agree.
+ * Returns what it lacks otherwise.
+ */
+function proveTerms(expense: Record<string, unknown>): Preview | { lacks: string } {
   if (typeof expense.date !== 'string' || expense.date === '') return { lacks: 'a date' };
   if (!(ARTIST_EXPENSE_CATEGORIES as readonly unknown[]).includes(expense.category)) {
     return { lacks: 'a known category' };
@@ -168,12 +179,26 @@ function provePreview(data: unknown, expenseId: number): Proof {
   if (typeof expense.amount !== 'number' || !Number.isFinite(expense.amount)) {
     return { lacks: 'a numeric amount' };
   }
+  if (typeof expense.ledger_amount !== 'number' || !Number.isFinite(expense.ledger_amount)) {
+    return { lacks: 'a numeric ledger_amount' };
+  }
   const split = expense.artist_split_percentage;
   if (
     !('artist_split_percentage' in expense) ||
     (split !== null && (typeof split !== 'number' || !Number.isFinite(split)))
   ) {
     return { lacks: 'a split percentage or an explicit null' };
+  }
+  // The release pair, whoever is paid: a release on an expense that has an
+  // account still has effects when the expense is committed.
+  const shownRelease = record(expense.release);
+  if (
+    !('release_id' in expense) ||
+    (shownRelease !== undefined
+      ? typeof shownRelease.public_id !== 'string' || shownRelease.public_id !== expense.release_id
+      : expense.release !== null || expense.release_id !== null)
+  ) {
+    return { lacks: 'a release_id that matches its release' };
   }
   const account = record(expense.account);
   if (account !== undefined) {
@@ -187,7 +212,12 @@ function provePreview(data: unknown, expenseId: number): Proof {
     }
     return {
       expense,
-      recipient: { kind: 'account', number, artist: record(account.artist)?.name },
+      recipient: {
+        kind: 'account',
+        number,
+        artist: record(account.artist)?.name,
+        artistId: record(account.artist)?.id,
+      },
     };
   }
   // A release expense only when the record says plainly that it has no account.
@@ -217,6 +247,7 @@ function printTerms(ctx: CommandContext, expenseId: number, preview: Preview): v
     `date: ${term(e.date)}`,
     `category: ${term(e.category)}`,
     `amount: ${term(e.amount)}`,
+    `ledger amount: ${term(e.ledger_amount)}`,
     `split: ${e.artist_split_percentage === null ? 'not set' : `${term(e.artist_split_percentage)}%`}`,
     r.kind === 'account'
       ? `account: ${term(r.number)} (${term(r.artist)})`
@@ -239,36 +270,63 @@ function sameTerm(field: (typeof TERMS)[number], before: unknown, after: unknown
   return JSON.stringify(before ?? null) === JSON.stringify(after ?? null);
 }
 
+/** The recipient as one comparable value: its kind and its identifier. */
+function recipientKey(r: Recipient): string {
+  return r.kind === 'account'
+    ? `account:${r.number.toLowerCase()}:${JSON.stringify(r.artistId ?? null)}`
+    : `release:${r.publicId}`;
+}
+
 /**
- * Names, on stderr, each term that differs between the preview and a later
- * record (`when` says which), and returns how many differ.
+ * The terms that differ between the preview and a later record, in the order
+ * of {@link TERMS}, then `recipient` when the later record's recipient is
+ * given, differs, and no account_id or release_id change already says so.
+ * Writes nothing.
  */
-function reportChangedTerms(
-  ctx: CommandContext,
-  before: Record<string, unknown>,
-  after: unknown,
-  when: string,
-): number {
-  const later = record(after);
-  if (later === undefined) return 0;
-  let changed = 0;
-  for (const field of TERMS) {
-    if (!sameTerm(field, before[field], later[field])) {
-      changed += 1;
-      ctx.out.stderr.write(
-        scrubSecrets(
-          `${field} changed ${when}: was ${term(before[field])}, now ${term(later[field])}.\n`,
-          ctx.out.secrets,
-        ),
-      );
-    }
+function changedTerms(
+  before: Preview,
+  after: Record<string, unknown>,
+  afterRecipient: Recipient | undefined,
+): string[] {
+  const changed: string[] = TERMS.filter(
+    (field) => !sameTerm(field, before.expense[field], after[field]),
+  );
+  if (
+    afterRecipient !== undefined &&
+    recipientKey(afterRecipient) !== recipientKey(before.recipient) &&
+    !changed.includes('account_id') &&
+    !changed.includes('release_id')
+  ) {
+    changed.push('recipient');
   }
   return changed;
 }
 
-/** The recipient as one comparable value: its kind and its identifier. */
-function recipientKey(r: Recipient): string {
-  return r.kind === 'account' ? `account:${r.number.toLowerCase()}` : `release:${r.publicId}`;
+/** Writes a line on stderr; a stderr that cannot be written does not stop the command. */
+function note(ctx: CommandContext, text: string): void {
+  try {
+    ctx.out.stderr.write(scrubSecrets(text, ctx.out.secrets));
+  } catch {
+    // The exit code and the --json error still report the outcome.
+  }
+}
+
+/** Names, on stderr, each changed term (`when` says between which records). */
+function noteChanges(
+  ctx: CommandContext,
+  changed: string[],
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  when: string,
+): void {
+  for (const field of changed) {
+    note(
+      ctx,
+      field === 'recipient'
+        ? `the recipient changed ${when}.\n`
+        : `${field} changed ${when}: was ${term(before[field])}, now ${term(after[field])}.\n`,
+    );
+  }
 }
 
 /** Reads the expense and proves it as a preview, or fails with what it lacks. */
@@ -694,17 +752,9 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
         // The commit itself carries no precondition, so this narrows the
         // window; it does not close it.
         const current = await readPreview(ctx, expenseId);
-        let changed = reportChangedTerms(
-          ctx,
-          preview.expense,
-          current.expense,
-          'after the preview',
-        );
-        if (changed === 0 && recipientKey(current.recipient) !== recipientKey(preview.recipient)) {
-          changed = 1;
-          ctx.out.stderr.write('the recipient changed after the preview.\n');
-        }
-        if (changed > 0) {
+        const stale = changedTerms(preview, current.expense, current.recipient);
+        noteChanges(ctx, stale, preview.expense, current.expense, 'after the preview');
+        if (stale.length > 0) {
           fail(ctx, {
             code: 'PREVIEW_STALE',
             message:
@@ -713,16 +763,52 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
           });
         }
       }
-      const committed = show(ctx, await commitArtistExpense(ctx.client, expenseId, READ_BACK));
-      if (
-        preview !== undefined &&
-        reportChangedTerms(ctx, preview.expense, committed, 'between the preview and the commit') >
-          0
-      ) {
-        ctx.out.stderr.write(
-          `COMMITTED_WITH_CHANGES: expense ${expenseId} is committed; its terms differ from the preview.\n`,
-        );
-        throw apiFailure();
+      const result = await commitArtistExpense(ctx.client, expenseId, READ_BACK);
+      // With --yes there is no approved preview to compare with.
+      if (preview === undefined || 'error' in result) {
+        show(ctx, result);
+        return;
       }
+      // Compare the committed record as returned, before anything is written.
+      const after = record(result.data) ?? {};
+      const proved = proveTerms(after);
+      const unverified = 'lacks' in proved ? proved.lacks : undefined;
+      const changed = changedTerms(
+        preview,
+        after,
+        'lacks' in proved ? undefined : proved.recipient,
+      );
+      if (changed.length === 0 && unverified === undefined) {
+        show(ctx, result);
+        return;
+      }
+      // Outside --json the committed record comes first; with --json the
+      // error object below is the one document on stdout and carries it.
+      if (!ctx.out.json) show(ctx, result);
+      noteChanges(ctx, changed, preview.expense, after, 'between the preview and the commit');
+      const readIt = `Read it with ${READ_BACK.one(expenseId)}.`;
+      if (changed.length > 0) {
+        fail(ctx, {
+          code: 'COMMITTED_WITH_CHANGES',
+          message: `expense ${expenseId} is committed; its terms differ from the preview.${
+            unverified !== undefined
+              ? ` Its record also does not show ${unverified}. ${readIt}`
+              : ''
+          }`,
+          status: 0,
+          details: {
+            committed: true,
+            changed,
+            ...(unverified !== undefined ? { unverified } : {}),
+            expense: result.data,
+          },
+        });
+      }
+      fail(ctx, {
+        code: 'COMMITTED_UNVERIFIED',
+        message: `expense ${expenseId} is committed; its record does not show ${unverified}, so it was not fully checked against the preview. ${readIt}`,
+        status: 0,
+        details: { committed: true, unverified, expense: result.data },
+      });
     });
 }

@@ -24,15 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmation and stops with `PREVIEW_STALE` if its terms or recipient
   changed; this narrows the window before the commit but does not close it,
   and a commit whose result differs from the preview exits 1 with
-  `COMMITTED_WITH_CHANGES`. Without `--yes`, an expense that either read shows
+  `COMMITTED_WITH_CHANGES`. The preview and both comparisons include
+  `ledger_amount`, the signed amount that reaches the balance. After a
+  prompted commit, a committed record that does not show its terms or
+  recipient exits 1 with `COMMITTED_UNVERIFIED`; with `--json`, each of these
+  two errors is one object on stdout with the committed record under
+  `error.details.expense`. Without `--yes`, an expense that either read shows
   as already committed stops with `ALREADY_COMMITTED`. `create-expense` sends
   nothing until stderr confirms its idempotency key is written; when stderr
   reports a failure or has not confirmed within 5 seconds, or when the key
   would be masked in the output, it stops with `KEY_NOT_SHOWN`.
   `update-expense` takes `--clear-split` and `--clear-description`. Outside
   `--json`, text from the API is printed with control characters escaped.
-  `download-statement` writes nothing unless the download ends as a complete
-  PDF.
+  `download-statement` writes nothing unless the download starts with the PDF
+  signature and has the PDF end marker in its last 1024 bytes.
 
 ### Changed
 
