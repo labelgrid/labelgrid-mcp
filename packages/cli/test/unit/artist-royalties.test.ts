@@ -750,7 +750,11 @@ describe('artist-royalties expense writes', () => {
     const outcome = lost.stderr.split('\n').find((l) => l.startsWith('UNKNOWN_OUTCOME'));
     expect(outcome).toBeDefined();
     expect(outcome).toContain('labelgrid artist-royalties expenses');
-    expect(outcome).toContain('same idempotency key');
+    const text = String(outcome);
+    expect(text.indexOf('same idempotency key')).toBeGreaterThan(
+      text.indexOf('labelgrid artist-royalties expenses'),
+    );
+    expect(text).not.toContain('creates it once');
   });
 
   it('create-expense tells a lost create to search every page, not only uncommitted', async () => {
@@ -856,8 +860,16 @@ describe('artist-royalties expense writes', () => {
     const lines = r.stderr.split('\n');
     const keyLine = lines.find((l) => l.startsWith('idempotency key:'));
     const outcome = lines.find((l) => l.startsWith('UNKNOWN_OUTCOME'));
-    expect(keyLine).toContain('of the first request made with this');
-    expect(outcome).toContain('of the first request made with this');
+    expect(keyLine).toContain(
+      'If the outcome is unclear, look for the expense with `labelgrid artist-royalties expenses` (every page; without --status) first; when it is not listed and the first request made with this key was under 24 hours ago, send the same create again with this --idempotency-key and the same flags and token.',
+    );
+    expect(outcome).toContain(
+      'the first request made with this idempotency key was under 24 hours ago, send the same create again',
+    );
+    expect(String(outcome).indexOf('same idempotency key')).toBeGreaterThan(
+      String(outcome).indexOf('labelgrid artist-royalties expenses'),
+    );
+    expect(outcome).not.toContain('creates it once');
     expect(keyLine).toContain('every page');
   });
 

@@ -65,7 +65,8 @@ type SendOpts = RequestOpts & { headers?: Record<string, string>; rawBody?: Body
 
 /**
  * One request's result with the HTTP status (0 when no response arrived) and
- * whether a success was marked as a replay (`Idempotency-Replayed: true`).
+ * whether the response, success or error, was marked as a replay
+ * (`Idempotency-Replayed: true`; false when no response arrived).
  */
 export type Exchange<T = unknown> = { result: ApiResult<T>; status: number; replayed: boolean };
 
@@ -420,8 +421,8 @@ export class LabelGridClient {
 
   /**
    * Sends one request and returns its result together with the HTTP status (0
-   * when no response arrived) and whether a success carried
-   * `Idempotency-Replayed: true`. For callers that must prove a write from its
+   * when no response arrived) and whether the response, success or error,
+   * carried `Idempotency-Replayed: true`. For callers that must prove a write from its
    * response; the verbs below return the result alone.
    */
   async exchange<T>(method: string, path: string, opts: SendOpts = {}): Promise<Exchange<T>> {
@@ -429,7 +430,7 @@ export class LabelGridClient {
     let replayed = false;
     const result = await this.dispatch<T>(method, path, opts, (res) => {
       status = res.status;
-      replayed = res.ok && res.headers.get('Idempotency-Replayed')?.trim().toLowerCase() === 'true';
+      replayed = res.headers.get('Idempotency-Replayed')?.trim().toLowerCase() === 'true';
     });
     return { result, status, replayed };
   }

@@ -962,6 +962,30 @@ describe('LabelGridClient exchange', () => {
     expect('error' in out.result && out.result.error.code).toBe('NETWORK_ERROR');
   });
 
+  it.each([
+    [500, { message: 'Server Error' }, 'SERVER_ERROR'],
+    [422, { message: 'The amount may not be zero.' }, 'VALIDATION_FAILED'],
+  ])('exchange marks a replayed %i error as a replay', async (status, body, code) => {
+    const client = makeClient(
+      vi.fn(async () =>
+        jsonResponse(status, body, { 'Idempotency-Replayed': 'true' }),
+      ) as unknown as typeof fetch,
+    );
+    const out = await client.exchange('POST', '/x', { body: {} });
+    expect(out.status).toBe(status);
+    expect(out.replayed).toBe(true);
+    expect('error' in out.result && out.result.error.code).toBe(code);
+  });
+
+  it('exchange does not mark an error without the replay header', async () => {
+    const client = makeClient(
+      vi.fn(async () => jsonResponse(500, { message: 'Server Error' })) as unknown as typeof fetch,
+    );
+    const out = await client.exchange('POST', '/x', { body: {} });
+    expect(out.status).toBe(500);
+    expect(out.replayed).toBe(false);
+  });
+
   it('exchange sends a key given without the idempotency flag', async () => {
     const fetchFn = vi.fn(async (_url: string, _init?: RequestInit) =>
       jsonResponse(201, { id: 4 }),
