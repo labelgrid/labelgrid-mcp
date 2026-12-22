@@ -10,12 +10,14 @@ import type { ToolContext } from '../../src/tools/types.js';
 const faults = vi.hoisted(() => ({
   link: undefined as string | undefined,
   copy: undefined as string | undefined,
+  write: undefined as string | undefined,
   swapAt: undefined as string | undefined,
   swapTo: undefined as string | undefined,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
+  const { Writable } = await import('node:stream');
   const fail = (code: string) => Object.assign(new Error(`${code}: injected`), { code });
   return {
     ...actual,
@@ -30,6 +32,19 @@ vi.mock('node:fs', async (importOriginal) => {
     writeSync: (...args: unknown[]) => {
       if (faults.copy !== undefined) throw fail(faults.copy);
       return (actual.writeSync as (...a: unknown[]) => number)(...args);
+    },
+    // A disk that takes the file but fails on its first write.
+    createWriteStream: (...args: Parameters<typeof actual.createWriteStream>) => {
+      const code = faults.write;
+      if (code === undefined) return actual.createWriteStream(...args);
+      const { fd } = args[1] as { fd: number };
+      return new Writable({
+        write: (_chunk, _encoding, done) => done(fail(code)),
+        destroy: (err, done) => {
+          actual.closeSync(fd);
+          done(err);
+        },
+      });
     },
     // Swaps the freshly created destination for a symlink, as a racing process could.
     openSync: (p: fs.PathLike, flags?: unknown, mode?: unknown) => {
@@ -46,15 +61,14 @@ vi.mock('node:fs', async (importOriginal) => {
 const ACCOUNT = '3f2c1a9e-7b4d-4c1e-9a8b-2d6e5f4a3b21';
 const PDF = Buffer.from('%PDF-1.7\n%test body\n%%EOF\n');
 
-function context(downloadDir: string): ToolContext {
+const pdfFetch = async (_url: string): Promise<Response> =>
+  new Response(PDF, { status: 200, headers: { 'Content-Type': 'application/pdf' } });
+
+function context(downloadDir: string, fetchFn = pdfFetch): ToolContext {
   const client = new LabelGridClient({
     baseUrl: 'https://api.example.test/api/public',
     token: 'tok',
-    fetchFn: (async () =>
-      new Response(PDF, {
-        status: 200,
-        headers: { 'Content-Type': 'application/pdf' },
-      })) as unknown as typeof fetch,
+    fetchFn: fetchFn as unknown as typeof fetch,
     version: 't',
   });
   const config: Config = {
@@ -77,6 +91,7 @@ describe('publishing a downloaded file without hardlinks', () => {
   afterEach(() => {
     faults.link = undefined;
     faults.copy = undefined;
+    faults.write = undefined;
     faults.swapAt = undefined;
     faults.swapTo = undefined;
   });
@@ -162,6 +177,36 @@ describe('publishing a downloaded file without hardlinks', () => {
     expect('data' in r && r.data).toEqual({ saved_to: savePath, bytes: PDF.length });
     expect(fs.readFileSync(savePath).equals(PDF)).toBe(true);
     expect(fs.readdirSync(dir)).toEqual(['statement.pdf']);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a csv write that fails on disk is WRITE_FAILED and leaves no file', async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'lgmcp-final-')));
+    const zip = Buffer.concat([
+      Buffer.from('PK\x03\x04', 'latin1'),
+      Buffer.from('test entry'),
+      Buffer.from('PK\x05\x06', 'latin1'),
+      Buffer.alloc(18),
+    ]);
+    const fetchFn = vi.fn(async (url: string) =>
+      new URL(url).host === 'files.example.test'
+        ? new Response(zip)
+        : new Response(
+            JSON.stringify({ uri: 'https://files.example.test/export.zip?signature=signed-value' }),
+          ),
+    );
+    faults.write = 'ENOSPC';
+    const r = await download.handler(
+      {
+        format: 'csv',
+        invoice_number: '00000000-0000-4000-8000-000000000001',
+        save_to_path: join(dir, 'statement.zip'),
+      },
+      context(dir, fetchFn),
+    );
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect('error' in r && r.error.code).toBe('WRITE_FAILED');
+    expect(fs.readdirSync(dir)).toEqual([]);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

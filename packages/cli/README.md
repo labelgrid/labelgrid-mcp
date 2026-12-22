@@ -128,10 +128,13 @@ labelgrid upload ./master.wav --track 789 --type stereo
 
 `--track <id> --type audio_16|audio_24|audio_32|preview_full|preview_clip`, or `--statement <invoice> --type csv|invoice`. Both write to `--out <absolute-path>`; add `--force` to overwrite an existing file. A track download that does not return the whole file (any status other than 200, a redirect included, or no bytes) is an error, and an existing file is left as it was.
 
-A statement download checks the answer before it writes. `--type invoice` saves only a status 200 `application/pdf` answer whose bytes start with `%PDF-` and hold `%%EOF` in their last 1024 bytes. `--type csv` saves only a non-empty status 200 `text/csv` answer; the API answers with an export status instead, so csv cannot deliver a file until the export can be collected. Anything else is an error, and an existing file is left as it was. A 404 or 409 is reported as the API's own error.
+A statement download checks the answer before it writes. `--type invoice` saves only a status 200 `application/pdf` answer whose bytes start with `%PDF-` and hold `%%EOF` in their last 1024 bytes. Anything else is an error, and an existing file is left as it was. A 404 is reported as the API's own error.
+
+`--type csv` saves the export of the statement's whole calendar month as a ZIP, which can hold several CSV files or a note that there is no data. `--out` must end in `.zip`, and an existing file is refused before any request unless `--force` is given. While the export is being built the command exits 1 with `EXPORT_PENDING` and writes nothing: run it again in a few minutes, and if it is still pending after three runs a few minutes apart, stop and contact support.
 
 ```bash
 labelgrid download --statement 00000000-0000-4000-8000-000000000001 --type invoice --out /tmp/invoice.pdf
+labelgrid download --statement 00000000-0000-4000-8000-000000000001 --type csv --out /tmp/statement.zip
 ```
 
 ### `asset` — delete a track or release asset file
