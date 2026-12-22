@@ -26,7 +26,9 @@
  * `post_approval_ask` is the only sign of an open request on an approved
  * release. The pick is scoped to release rows and to the listed fields: a
  * generic `state` key would also match a writer's address field, and copying
- * the whole subtree would pass fields nobody listed.
+ * the whole subtree would pass fields nobody listed. A concise `get_catalog_item`
+ * read of a release also keeps each of its own `dsp_configs` rows' switch,
+ * reason code and genre detail.
  *
  * Projection is presentation-only — it never transforms values. The 400K
  * toToolResult cap stays as the backstop for anything projection cannot tame.
@@ -72,6 +74,7 @@ export const CONCISE_ALLOWLISTS: Record<string, readonly string[]> = {
     'verdict',
     'awaiting_explanation',
     'customer_reason',
+    'allow_user_note',
   ],
   get_delivery_queue: [
     'state',
@@ -193,6 +196,13 @@ export const RELEASE_REVIEW_FIELDS = {
   post_approval_ask: ['issue_id', 'due_at', 'answered', 'message'],
 } as const;
 
+/** The documented fields of a release's `dsp_configs` rows, kept in a concise single-release read. */
+const RELEASE_STORE_FIELDS = {
+  dsp_configs: ['distro_outlet_id', 'enabled', 'last_ineligibility_reason_code'],
+  ineligibility_detail: ['genre_id', 'genre_name'],
+  suggested_genres: ['id', 'name'],
+} as const;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -229,11 +239,35 @@ function pickCustomerReview(value: Record<string, unknown>): Record<string, unkn
 }
 
 /**
+ * Reduces a release store row to its documented fields. A null
+ * `ineligibility_detail` stays null, an object is reduced to its listed fields
+ * and its `suggested_genres` list, anything else is dropped.
+ */
+function pickStoreRow(row: Record<string, unknown>): Record<string, unknown> {
+  const out = pickPrimitives(row, RELEASE_STORE_FIELDS.dsp_configs);
+  const detail = row.ineligibility_detail;
+  if (detail === null) {
+    out.ineligibility_detail = null;
+  } else if (isPlainObject(detail)) {
+    const picked = pickPrimitives(detail, RELEASE_STORE_FIELDS.ineligibility_detail);
+    if (Array.isArray(detail.suggested_genres)) {
+      picked.suggested_genres = detail.suggested_genres
+        .filter(isPlainObject)
+        .map((genre) => pickPrimitives(genre, RELEASE_STORE_FIELDS.suggested_genres));
+    }
+    out.ineligibility_detail = picked;
+  }
+  return out;
+}
+
+/**
  * {@link applyProjection} for the catalog reads, which also keeps the review
  * status of a release row: the top-level object (`get_catalog_item`) or each
  * element of the top-level `data` array (`search_catalog`). Only a row's OWN
  * plain-object `customer_review` is picked; nothing else in the payload, and
- * no other entity, is touched.
+ * no other entity, is touched. A single release read also keeps each store
+ * row's switch and reason; search rows do not, to keep a page within the
+ * result limit.
  */
 export function applyCatalogProjection(
   result: ApiResult<unknown>,
@@ -249,6 +283,7 @@ export function applyCatalogProjection(
   if (!isPlainObject(original) || !isPlainObject(out)) return projected;
   if (toolName === 'get_catalog_item') {
     keepReviewStatus(original, out);
+    keepStoreRows(original, out);
   } else if (toolName === 'search_catalog') {
     if (Array.isArray(original.data) && Array.isArray(out.data)) {
       for (let i = 0; i < original.data.length; i++) {
@@ -263,5 +298,17 @@ export function applyCatalogProjection(
 function keepReviewStatus(row: unknown, target: unknown): void {
   if (isPlainObject(row) && isPlainObject(target) && isPlainObject(row.customer_review)) {
     target.customer_review = pickCustomerReview(row.customer_review);
+  }
+}
+
+/** Sets each projected store row from the original release row's own `dsp_configs` objects. */
+function keepStoreRows(row: unknown, target: unknown): void {
+  if (!isPlainObject(row) || !isPlainObject(target)) return;
+  const rows = row.dsp_configs;
+  const out = target.dsp_configs;
+  if (!Array.isArray(rows) || !Array.isArray(out)) return;
+  for (let i = 0; i < rows.length; i++) {
+    const item = rows[i];
+    if (isPlainObject(item)) out[i] = pickStoreRow(item);
   }
 }

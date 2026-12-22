@@ -195,10 +195,50 @@ describe('get_release_review', () => {
     ]);
   });
 
-  it('get_release_review explains level', () => {
-    expect(byName('get_release_review').description).toMatch(
-      /`level`: blocking \(fix or answer it\), answered \(waiting on LabelGrid; do not answer again\), requires_feedback \(reply with a note\), informational/,
+  it('keeps allow_user_note on every issue in the concise issues and quality_report views', async () => {
+    const issues = () => [
+      {
+        id: '4',
+        code: 'metadata.ai-disclosure-understated',
+        level: 'blocking',
+        requires_feedback: false,
+        allow_user_note: true,
+      },
+      {
+        id: '5',
+        code: 'artwork.low-resolution',
+        level: 'blocking',
+        requires_feedback: true,
+        allow_user_note: false,
+      },
+    ];
+    const issuesView = await byName('get_release_review').handler(
+      { release_id: 77, view: 'issues' },
+      harness({ data: issues() }).ctx,
     );
+    const list = ('data' in issuesView ? issuesView.data : null) as {
+      data: Record<string, unknown>[];
+    };
+    expect(list.data[0]).toHaveProperty('allow_user_note', true);
+    expect(list.data[1]).toHaveProperty('allow_user_note', false);
+
+    const reportView = await byName('get_release_review').handler(
+      { release_id: 77, view: 'quality_report' },
+      harness({ data: { issues: issues() } }).ctx,
+    );
+    const report = ('data' in reportView ? reportView.data : null) as {
+      data: { issues: Record<string, unknown>[] };
+    };
+    expect(report.data.issues[0]).toHaveProperty('allow_user_note', true);
+    expect(report.data.issues[1]).toHaveProperty('allow_user_note', false);
+  });
+
+  it('get_release_review explains level', () => {
+    const desc = byName('get_release_review').description;
+    expect(desc).toMatch(
+      /`level`: blocking \(fix or answer it\), answered \(waiting on LabelGrid; do not answer again\), requires_feedback \(answer it; a note only when `allow_user_note` is true\), informational/,
+    );
+    expect(desc).not.toContain('reply with a note');
   });
 
   it("response_format='detailed' returns the verbatim response", async () => {
@@ -689,6 +729,35 @@ describe('upload_review_document', () => {
     expect(desc).toContain('After 30 min, check view documents first.');
   });
 
+  it('a changed file needs a new key', () => {
+    expect(tool().description).toContain(
+      'After 30 min, check view documents first. A changed file needs a new key.',
+    );
+  });
+
+  it('a document refusal reaches the result as error.code, whatever its message', async () => {
+    const { ctx } = harness(
+      { message: 'Something unrelated went wrong.', error_code: 'DOCUMENT_ISSUE_NOT_ACCEPTING' },
+      422,
+    );
+    const r = await tool().handler(
+      {
+        release_id: 55,
+        file_path: pdf,
+        type: 'rights_proof',
+        review_issue_id: '901',
+        idempotency_key: KEY,
+      },
+      ctx,
+    );
+    const out = toToolResult(r);
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.content[0].text);
+    expect(body.error.code).toBe('DOCUMENT_ISSUE_NOT_ACCEPTING');
+    expect(body.error.message).toBe('Something unrelated went wrong.');
+    expect(body.error).not.toHaveProperty('error_code');
+  });
+
   it('describes answering a request, a general upload, the retry rule and the limits', () => {
     const desc = tool().description;
     expect(desc).toContain('review_issue_id');
@@ -913,6 +982,31 @@ describe('add_review_issue_note', () => {
     const desc = byName('add_review_issue_note').description;
     expect(desc).toMatch(/code metadata\.ai-disclosure-understated takes a note, never a document/);
     expect(desc).not.toContain('DOCUMENT_ISSUE_NOT_ACCEPTING');
+  });
+
+  it('takes a note only for an issue whose allow_user_note is true, and names the id source during a hold', () => {
+    const desc = byName('add_review_issue_note').description;
+    expect(desc).toMatch(/Only if `allow_user_note` is true; else 422 ISSUE_NOTES_NOT_ALLOWED/);
+    expect(desc).toContain(
+      'comes from get_release_review view issues (view quality_report during a hold).',
+    );
+  });
+
+  it('a note refusal reaches the result as error.code, whatever its message', async () => {
+    const { ctx } = harness(
+      { message: 'Something unrelated went wrong.', error_code: 'ISSUE_NOTES_NOT_ALLOWED' },
+      422,
+    );
+    const r = await byName('add_review_issue_note').handler(
+      { review_issue_id: '5', note: 'explaining the fix here' },
+      ctx,
+    );
+    const out = toToolResult(r);
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.content[0].text);
+    expect(body.error.code).toBe('ISSUE_NOTES_NOT_ALLOWED');
+    expect(body.error.message).toBe('Something unrelated went wrong.');
+    expect(body.error).not.toHaveProperty('error_code');
   });
 
   it('accepts the decimal-string id the reads return, through validation and into the URL', async () => {

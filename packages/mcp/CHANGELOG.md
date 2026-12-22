@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `get_release_review` keeps `allow_user_note` in its concise view; its
+  description and `add_review_issue_note`'s say a note answers only an issue
+  whose `allow_user_note` is true.
+- `get_catalog_item` on a release keeps each `dsp_configs` row's `enabled`,
+  `last_ineligibility_reason_code` and `ineligibility_detail` in its concise
+  view.
+- `confirm_review` says how to find a blocker by id, when a note clears it,
+  and to refresh the quality report after a fix.
+
+### Fixed
+
+- `distribute_release` names `issue_code` and `insufficient_reasons` of a
+  `proof_documents_required` refusal, and `upload_review_document` says a
+  changed file needs a new key.
+
 ## [0.11.0] - 2026-12-20
 
 ### Added
