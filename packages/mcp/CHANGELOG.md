@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file is saved to `save_to_path`.
 - `download_statement` `format: 'csv'` takes `invoice_number`, or `start_date`
   with `end_date`, and refuses any other combination.
+- Concise `get_catalog_item` and `search_catalog` keep `revision` and `opened_at` of
+  a release's `post_approval_ask` when the API sends them.
 
 ### Fixed
 

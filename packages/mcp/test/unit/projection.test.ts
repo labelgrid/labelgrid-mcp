@@ -232,7 +232,7 @@ describe('per-tool allowlists', () => {
   it('declares the release review fields', () => {
     expect(RELEASE_REVIEW_FIELDS).toEqual({
       customer_review: ['state', 'attention_owner', 'post_approval_ask'],
-      post_approval_ask: ['issue_id', 'due_at', 'answered', 'message'],
+      post_approval_ask: ['issue_id', 'due_at', 'answered', 'message', 'revision', 'opened_at'],
     });
   });
 
@@ -379,6 +379,8 @@ describe('applyCatalogProjection', () => {
         due_at: '2026-12-28T00:00:00+00:00',
         answered: false,
         message: null,
+        revision: 1,
+        opened_at: '2026-12-21T00:00:00+00:00',
         internal_ref: 'x',
       },
     },
@@ -396,6 +398,8 @@ describe('applyCatalogProjection', () => {
         due_at: '2026-12-28T00:00:00+00:00',
         answered: false,
         message: null,
+        revision: 1,
+        opened_at: '2026-12-21T00:00:00+00:00',
       },
     },
   };
@@ -408,6 +412,31 @@ describe('applyCatalogProjection', () => {
       undefined,
     );
     expect('data' in r && r.data).toEqual({ ...unansweredProjected, _projection: 'concise' });
+  });
+
+  it('adds no keys to a request the API sends without revision and opened_at', () => {
+    const row = {
+      id: 7,
+      customer_review: {
+        state: 'approved',
+        attention_owner: 'none',
+        post_approval_ask: {
+          issue_id: '9012',
+          due_at: '2026-12-28T00:00:00+00:00',
+          answered: false,
+          message: null,
+          internal_ref: 'x',
+        },
+      },
+    };
+    const r = applyCatalogProjection({ data: row }, 'get_catalog_item', 'release', undefined);
+    const data = ('data' in r ? r.data : null) as typeof row;
+    expect(Object.keys(data.customer_review.post_approval_ask)).toEqual([
+      'issue_id',
+      'due_at',
+      'answered',
+      'message',
+    ]);
   });
 
   it('keeps an explicit null post_approval_ask', () => {
@@ -439,19 +468,34 @@ describe('applyCatalogProjection', () => {
         },
       },
     };
+    const answeredAtOpen = {
+      id: 11,
+      customer_review: {
+        state: 'approved',
+        attention_owner: 'none',
+        post_approval_ask: {
+          issue_id: '9014',
+          due_at: '2026-12-28T00:00:00+00:00',
+          answered: true,
+          message: 'Thank you. We are reviewing your answer.',
+          revision: 0,
+          opened_at: '2026-12-21T00:00:00+00:00',
+        },
+      },
+    };
     const none = {
       id: 10,
       customer_review: { state: 'approved', attention_owner: 'none', post_approval_ask: null },
     };
-    const meta = { current_page: 1, total: 3, per_page: 25 };
+    const meta = { current_page: 1, total: 4, per_page: 25 };
     const r = applyCatalogProjection(
-      { data: { data: [unanswered(), answered, none], meta } },
+      { data: { data: [unanswered(), answered, answeredAtOpen, none], meta } },
       'search_catalog',
       'release',
       undefined,
     );
     expect('data' in r && r.data).toEqual({
-      data: [unansweredProjected, answered, none],
+      data: [unansweredProjected, answered, answeredAtOpen, none],
       meta,
       _projection: 'concise',
     });
