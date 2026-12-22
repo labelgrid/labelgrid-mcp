@@ -485,6 +485,9 @@ describe('standalone distribution actions', () => {
     );
     expect(desc).not.toContain('answer with a review-issue note before retrying');
     expect(desc).toContain('Re-read before retrying; stop if still blocking.');
+    expect(desc).toContain(
+      'else fix it, then run refresh_quality_report. Re-read before retrying; stop if still blocking.',
+    );
   });
 
   it('a blocking_issues_open refusal reaches the result with each blocker as id and code only', async () => {

@@ -259,7 +259,7 @@ const confirmReview: ToolDef = {
   gate: 'full_write',
   title: 'Confirm a held release into review',
   description:
-    "Confirm a release Preflight QC placed on hold, moving it into distribution review, after reviewing the quality report and accepting the release as-is. blocking_issues_open lists each blocker's id and code: find it by id in get_release_review view quality_report; answer with a note only if its requires_feedback and allow_user_note are both true, else fix it. Re-read before retrying; stop if still blocking. Safe to repeat.",
+    "Confirm a release Preflight QC placed on hold, moving it into distribution review, after reviewing the quality report and accepting the release as-is. blocking_issues_open lists each blocker's id and code: find it by id in get_release_review view quality_report; answer with a note only if its requires_feedback and allow_user_note are both true, else fix it, then run refresh_quality_report. Re-read before retrying; stop if still blocking. Safe to repeat.",
   inputShape: { release_id: releaseId },
   annotations: { destructiveHint: true, idempotentHint: true },
   handler: (args, { client }) => client.post(`/releases/${args.release_id}/confirm-review`),

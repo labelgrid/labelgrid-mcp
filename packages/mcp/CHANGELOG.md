@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `get_catalog_item` on a release keeps each `dsp_configs` row's `enabled`,
   `last_ineligibility_reason_code` and `ineligibility_detail` in its concise
   view.
-- `confirm_review` says how to find a blocker by id and when a note clears it.
+- `confirm_review` says how to find a blocker by id, when a note clears it,
+  and to refresh the quality report after a fix.
 
 ### Fixed
 

@@ -794,6 +794,51 @@ describe('applyCatalogProjection', () => {
       });
     });
 
+    it('keeps only the object items of suggested_genres and drops a suggested_genres that is not a list', () => {
+      const row = (id: string, suggested: unknown) => ({
+        distro_outlet_id: id,
+        enabled: false,
+        last_ineligibility_reason_code: 'genre_not_allowed',
+        ineligibility_detail: { genre_id: 1, genre_name: 'Comedy', suggested_genres: suggested },
+      });
+      const r = applyCatalogProjection(
+        {
+          data: {
+            id: 7,
+            dsp_configs: [
+              row('store-a', [null, 'x', 7, { id: 2, name: 'Pop', extra: 1 }]),
+              row('store-b', 'x'),
+            ],
+          },
+        },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        id: 7,
+        dsp_configs: [
+          {
+            distro_outlet_id: 'store-a',
+            enabled: false,
+            last_ineligibility_reason_code: 'genre_not_allowed',
+            ineligibility_detail: {
+              genre_id: 1,
+              genre_name: 'Comedy',
+              suggested_genres: [{ id: 2, name: 'Pop' }],
+            },
+          },
+          {
+            distro_outlet_id: 'store-b',
+            enabled: false,
+            last_ineligibility_reason_code: 'genre_not_allowed',
+            ineligibility_detail: { genre_id: 1, genre_name: 'Comedy' },
+          },
+        ],
+        _projection: 'concise',
+      });
+    });
+
     it('detailed mode returns the store rows verbatim', () => {
       const data = { id: 7, title: 'R', dsp_configs: [offByGenre(), on()] };
       const r = applyCatalogProjection({ data }, 'get_catalog_item', 'release', 'detailed');

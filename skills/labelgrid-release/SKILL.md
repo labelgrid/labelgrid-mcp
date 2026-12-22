@@ -161,8 +161,15 @@ quality report before confirming the release.
   `checks_in_progress`; `view: 'issues'` is empty during a hold) and find each blocker by
   `id`; if one is not there, stop and report it. When its `requires_feedback` and
   `allow_user_note` are both true and its `status` is `confirmed`, answer it with a note;
-  otherwise fix it on the release. Read its `level` again before retrying confirmation;
-  if it is still `blocking`, stop and tell the user: never add another note to retry.
+  otherwise fix it on the release. After a fix, re-run the checks: until then the report
+  shows the findings from before the fix or none (`stale` is true) and confirmation is
+  refused. Call `run_release_checks` (`check: 'refresh_quality_report'`); if it is
+  refused, stop and report its `error.code`. Then read the report again with
+  `response_format: 'detailed'` until `checks_in_progress` and `stale` are both false.
+  The re-run can give an issue a new `id`, so find the blocker by its `code`; if no issue
+  with that `code` is listed, the fix cleared it. Read its `level` again before retrying
+  confirmation; if it is still `blocking`, stop and tell the user: never add another note
+  to retry.
 
 ### Step 7 — Distribute (final, consequential)
 
@@ -215,6 +222,14 @@ The server enforces the account's weekly submission limit.
   the reason. Uploading the same file again does not help: a copy keeps its verdict.
   Upload a corrected or replacement file under a new `idempotency_key`; reuse a key only
   to retry the same unchanged upload whose outcome you did not see.
+- `insufficient_reasons` also counts track licences, and no read shows a licence's
+  verdict. When it lists reasons and no document in `view: 'documents'` has `verdict`
+  `insufficient`, the file judged insufficient can be a licence on one of the request's
+  tracks or a copy of a file judged insufficient before. Do not tell the user that no
+  file was judged insufficient: give the reasons and ask for a corrected file. Replace
+  the licence when `missing` lists `track_license` (`list_track_licenses` for its id,
+  then `manage_track_license` with `action: 'update'` and the new file), or upload a
+  document of a type in `document_types`.
 - If the issue lists no affected tracks, do not pick a track. The refusal message may
   name the tracks; show it to the user and confirm before asking for or uploading a
   file. Never branch on the message text.
@@ -248,8 +263,9 @@ cannot change.
 
 - Read the release with `get_catalog_item` (`entity: 'release'`): each `dsp_configs` row
   has `enabled`, `last_ineligibility_reason_code` and `ineligibility_detail`. Concise
-  `search_catalog` rows do not carry them. `enabled` and the code are independent: a row
-  can be on and still give a code, so read both.
+  `search_catalog` rows carry neither `enabled` nor the code, and only part of the detail:
+  read the release itself. `enabled` and the code are independent: a row can be on and
+  still give a code, so read both.
 - A non-null `ineligibility_detail` means that store does not take the release's genre
   (`ineligibility_detail.genre_name`; the code is for example `genre_not_allowed`).
   `ineligibility_detail.suggested_genres` lists genres the store accepts and can be
@@ -292,6 +308,10 @@ cannot change.
   outcome you did not see, read the issue with `response_format: 'detailed'` and compare
   with the note ids and text you saw before the call. If you cannot tell whether your
   note is there (an older note with the same text, or other new notes), report it as
+  unresolved and do not resend. While the release is on hold no read lists notes
+  (`view: 'issues'` is empty and the quality report carries none), so an empty read does
+  not mean the note is missing: the note is in only if the issue's `level` was not
+  `answered` before the call and is `answered` after it; otherwise report it as
   unresolved and do not resend.
 - Proof of rights on an approved release: `customer_review.post_approval_ask` on the
   release (`issue_id`, `due_at`, `answered`). `attention_owner` stays `none`, so check

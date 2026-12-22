@@ -91,9 +91,27 @@ describe('release skill: answering review requests', () => {
     expect(skill).not.toMatch(/or add the requested customer note/);
   });
 
+  it('re-runs the checks after a fix on a held release and finds the blocker again by code', () => {
+    expect(skill).toMatch(
+      /After a fix, re-run the checks: until then the report shows the findings from before the fix or none \(`stale` is true\) and confirmation is refused/,
+    );
+    expect(skill).toMatch(
+      /Call `run_release_checks` \(`check: 'refresh_quality_report'`\); if it is refused, stop and report its `error\.code`\. Then read the report again with `response_format: 'detailed'` until `checks_in_progress` and `stale` are both false/,
+    );
+    expect(skill).toMatch(
+      /The re-run can give an issue a new `id`, so find the blocker by its `code`; if no issue with that `code` is listed, the fix cleared it/,
+    );
+  });
+
   it('reconciles an unobserved note from the detailed read and never resends when unsure', () => {
     expect(skill).toMatch(
       /After a call whose outcome you did not see, read the issue with `response_format: 'detailed'` and compare with the note ids and text you saw before the call\. If you cannot tell whether your note is there \([^)]*\), report it as unresolved and do not resend/,
+    );
+  });
+
+  it('reconciles an unobserved note on a held release from the issue level, never from an empty read', () => {
+    expect(skill).toMatch(
+      /While the release is on hold no read lists notes \(`view: 'issues'` is empty and the quality report carries none\), so an empty read does not mean the note is missing: the note is in only if the issue's `level` was not `answered` before the call and is `answered` after it; otherwise report it as unresolved and do not resend/,
     );
   });
 });
@@ -114,6 +132,18 @@ describe('release skill: a refused distribution', () => {
     );
     expect(skill).toMatch(/`proof_documents_required` \(the tool result's `error\.code`\)/);
   });
+
+  it('asks for a corrected licence or document when reasons are listed and no listed document is judged insufficient', () => {
+    expect(skill).toMatch(
+      /`insufficient_reasons` also counts track licences, and no read shows a licence's verdict/,
+    );
+    expect(skill).toMatch(
+      /When it lists reasons and no document in `view: 'documents'` has `verdict` `insufficient`, the file judged insufficient can be a licence on one of the request's tracks or a copy of a file judged insufficient before/,
+    );
+    expect(skill).toMatch(
+      /Replace the licence when `missing` lists `track_license` \(`list_track_licenses` for its id, then `manage_track_license` with `action: 'update'` and the new file\), or upload a document of a type in `document_types`/,
+    );
+  });
 });
 
 describe('release skill: store rows', () => {
@@ -133,5 +163,9 @@ describe('release skill: store rows', () => {
     expect(skill).toMatch(
       /Another `last_ineligibility_reason_code` with a null detail: tell the user the code and do not guess a fix\. A null code gives no reason/,
     );
+    expect(skill).toMatch(
+      /Concise `search_catalog` rows carry neither `enabled` nor the code, and only part of the detail: read the release itself/,
+    );
+    expect(skill).not.toMatch(/rows do not carry them/);
   });
 });
