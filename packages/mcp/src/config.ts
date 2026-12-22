@@ -13,6 +13,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { log, parseTimeoutMs } from '@labelgrid/core';
+import { maskText, tokenSpellings } from './mask.js';
 
 export type Config = {
   baseUrl: string;
@@ -71,10 +72,20 @@ function resolveDownloadDir(env: NodeJS.ProcessEnv): string {
  * Parses a timeout env var into a positive-integer ms, warning once (and
  * falling back to the client default) when the value is not a positive integer.
  */
-function timeoutFromEnv(raw: string | undefined, varName: string): number | undefined {
+function timeoutFromEnv(
+  raw: string | undefined,
+  varName: string,
+  secrets: readonly string[],
+): number | undefined {
   const parsed = parseTimeoutMs(raw);
   if (parsed.invalid) {
-    log('warn', `${varName} must be a positive integer of milliseconds; ignoring "${raw}".`);
+    log(
+      'warn',
+      maskText(
+        `${varName} must be a positive integer of milliseconds; ignoring "${raw}".`,
+        secrets,
+      ),
+    );
   }
   return parsed.value;
 }
@@ -133,15 +144,18 @@ function isTruthy(value: string | undefined): boolean {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
+  // The token is read first, so a warning built below can be masked with it.
+  const token = env.LABELGRID_API_TOKEN?.trim();
+  const secrets = tokenSpellings(env.LABELGRID_API_TOKEN);
   const baseUrl = env.LABELGRID_API_URL?.trim() || DEFAULT_BASE_URL;
-  const timeoutMs = timeoutFromEnv(env.LABELGRID_TIMEOUT_MS, 'LABELGRID_TIMEOUT_MS');
+  const timeoutMs = timeoutFromEnv(env.LABELGRID_TIMEOUT_MS, 'LABELGRID_TIMEOUT_MS', secrets);
   const rawTimeoutMs = timeoutFromEnv(
     env.LABELGRID_TRANSFER_TIMEOUT_MS,
     'LABELGRID_TRANSFER_TIMEOUT_MS',
+    secrets,
   );
   const downloadDir = resolveDownloadDir(env);
 
-  const token = env.LABELGRID_API_TOKEN?.trim();
   if (!token) {
     // No token: start in setup mode instead of failing. The server registers
     // only the `setup` tool, which guides the user through creating a token. No
@@ -193,6 +207,9 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const rawToolsets = env.LABELGRID_TOOLSETS;
   if (rawToolsets !== undefined && rawToolsets.trim() !== '') {
     toolsets = new Set();
+    // A token with a comma is split into names, so when the list holds the
+    // token an unknown name is reported without the name.
+    const listHoldsToken = maskText(rawToolsets, secrets) !== rawToolsets;
     for (const name of rawToolsets
       .split(',')
       .map((s) => s.trim())
@@ -213,7 +230,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
         continue;
       }
       if (!KNOWN_TOOLSETS.has(name)) {
-        log('warn', `Unknown toolset in LABELGRID_TOOLSETS: "${name}" (ignored).`);
+        log(
+          'warn',
+          listHoldsToken
+            ? 'Unknown toolset in LABELGRID_TOOLSETS (ignored).'
+            : `Unknown toolset in LABELGRID_TOOLSETS: "${name}" (ignored).`,
+        );
       }
       toolsets.add(name);
     }

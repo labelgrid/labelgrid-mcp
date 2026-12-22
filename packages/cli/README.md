@@ -47,7 +47,7 @@ export LABELGRID_API_TOKEN=...   # from your CI secret store
 labelgrid catalog search --type release --json
 ```
 
-The CLI never echoes a token: every byte written to stdout or stderr is scrubbed, so a token value cannot appear in output even if an API response echoes it back.
+The CLI does not print a token it holds: the environment token, each --token value, and the stored token when the command read it, are masked wherever an API response, an argument or an error message would show one.
 
 ## Environment variables
 

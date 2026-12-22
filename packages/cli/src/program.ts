@@ -4,8 +4,15 @@
  * dependencies and RETURNS the exit code (0 success, 1 API/structured error,
  * 2 usage) instead of exiting, so unit tests drive the real wiring against a
  * stubbed core client with no live network.
+ *
+ * A program holds one list of the tokens it has seen, which only grows: the
+ * env token (read once, when the program is built), every `--token` value in
+ * the argv given to `parse` / `parseAsync`, and every token the store returned
+ * or was given. Commander's usage errors, the usage error a parse rejects with
+ * and the last line of `runCli` are masked with that list.
  */
 
+import { maskValues } from '@labelgrid/core';
 import { Command, CommanderError, Option } from 'commander';
 import { registerAnalytics } from './commands/analytics.js';
 import { registerArtistRoyalties } from './commands/artist-royalties.js';
@@ -19,22 +26,26 @@ import { registerRelease } from './commands/release.js';
 import { registerBeatport, registerReview } from './commands/review.js';
 import { registerUpload } from './commands/upload.js';
 import { registerWebhook } from './commands/webhook.js';
-import type { CliDeps } from './context.js';
-import { resolveDeps, resolveToken } from './context.js';
+import type { CliDeps, Resolved } from './context.js';
+import { resolveDeps } from './context.js';
 import type { TokenStore } from './credentials.js';
-import { CliError, redactToken, scrubErrorMessage } from './errors.js';
+import { CliError, scrubErrorMessage } from './errors.js';
+import { tokenSpellings } from './output.js';
 import { VERSION } from './version.js';
 
-/** The values given, without empty strings or duplicates. */
+/** The mask in commander's usage errors and in the error a parse rejects with. */
+const USAGE_MASK = '[redacted]';
+
+/** The values given, without duplicates or values that are empty after trimming. */
 function distinct(values: string[]): string[] {
-  return [...new Set(values.filter((v) => v.length > 0))];
+  return [...new Set(values.filter((v) => v.trim().length > 0))];
 }
 
 /**
  * Every value given to `--token` in argv, as `--token <v>` or `--token=<v>`,
  * both as typed and trimmed (the value sent is trimmed).
  */
-function argvTokens(argv: string[]): string[] {
+function argvTokens(argv: readonly string[]): string[] {
   const values: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -80,26 +91,44 @@ function recordingStore(store: TokenStore, seen: string[]): TokenStore {
 }
 
 /**
- * The program. `argvSecrets` are values masked from commander's own error
- * output, besides the resolved token (a `--token` given on the command line).
+ * The program. `argvSecrets` are values masked besides the tokens the program
+ * collects itself (a `--token` given on the command line).
  */
 export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Command {
-  const resolved = resolveDeps(deps);
-  // The token to redact from commander's own error output. Resolved lazily on
-  // first error write (env + stored token) so the happy path stays store-read-free.
-  let cached: { value: string | undefined } | undefined;
-  const redactionToken = (): string | undefined => {
-    if (cached === undefined) {
-      let value: string | undefined;
+  return assembleProgram(deps, argvSecrets).program;
+}
+
+/**
+ * Builds the program together with `secrets`, the spellings of every token it
+ * holds. The list behind it only grows, so a second parse on the same program
+ * still masks the first parse's tokens.
+ */
+function assembleProgram(
+  deps: CliDeps,
+  argvSecrets: readonly string[],
+): { program: Command; secrets: () => string[] } {
+  const base = resolveDeps(deps);
+  const envToken = base.env.LABELGRID_API_TOKEN;
+  const held: string[] = [...(envToken === undefined ? [] : [envToken]), ...argvSecrets];
+  const secrets = (): string[] => tokenSpellings(held);
+  const resolved: Resolved = {
+    ...base,
+    tokenStore: recordingStore(base.tokenStore, held),
+    secrets,
+  };
+  // Commander's usage errors also mask the stored token. It is read on the
+  // first error write only, so the happy path stays store-read-free.
+  let storeRead = false;
+  const mask = (text: string): string => {
+    if (!storeRead) {
+      storeRead = true;
       try {
-        value = resolveToken(resolved.env, resolved.tokenStore, undefined)?.token;
+        resolved.tokenStore.load();
       } catch {
         // A store that cannot be read holds nothing to mask; the usage error stays one.
-        value = undefined;
       }
-      cached = { value };
     }
-    return cached.value;
+    return maskValues(text, secrets(), USAGE_MASK);
   };
   const program = new Command('labelgrid');
   program
@@ -117,17 +146,32 @@ export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Co
       '--transfer-timeout <ms>',
       'upload/download transfer timeout in milliseconds (overrides LABELGRID_TRANSFER_TIMEOUT_MS)',
     )
-    .exitOverride()
+    .exitOverride((err) => {
+      if (err.code === 'commander.executeSubCommandAsync') return;
+      // Help and version exit with 0 and a fixed message: nothing to mask, the store is not read.
+      if (err.exitCode === 0) throw err;
+      throw new CommanderError(err.exitCode, err.code, mask(err.message));
+    })
     .configureOutput({
       writeOut: (s) => resolved.stdout.write(s),
-      writeErr: (s) =>
-        resolved.stderr.write(
-          [redactionToken(), ...argvSecrets]
-            .filter((secret): secret is string => secret !== undefined && secret !== '')
-            .sort((a, b) => b.length - a.length)
-            .reduce((text, secret) => redactToken(text, secret), s),
-        ),
+      writeErr: (s) => resolved.stderr.write(mask(s)),
     });
+
+  // Every `--token` in the argv a parse is given (or process.argv) is held
+  // before commander sees it.
+  const parse = program.parse.bind(program);
+  const parseAsync = program.parseAsync.bind(program);
+  program.parse = ((argv?: readonly string[], options?: Parameters<Command['parse']>[1]) => {
+    held.push(...argvTokens(argv ?? process.argv));
+    return parse(argv, options);
+  }) as Command['parse'];
+  program.parseAsync = ((
+    argv?: readonly string[],
+    options?: Parameters<Command['parseAsync']>[1],
+  ) => {
+    held.push(...argvTokens(argv ?? process.argv));
+    return parseAsync(argv, options);
+  }) as Command['parseAsync'];
 
   registerAuth(program, resolved);
   registerCatalog(program, resolved);
@@ -152,7 +196,7 @@ export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Co
   // optsWithGlobals() then sees the flag wherever the user put it.
   addGlobalFlags(program);
 
-  return program;
+  return { program, secrets };
 }
 
 function addGlobalFlags(cmd: Command): void {
@@ -176,13 +220,14 @@ function addGlobalFlags(cmd: Command): void {
  * script prefix). Returns the process exit code.
  */
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
-  const env = deps.env ?? process.env;
-  const recorded: string[] = [];
+  // Read before anything runs, so a change to the environment while the
+  // command runs cannot drop a token from the mask.
+  const held = knownTokens(argv, deps.env ?? process.env);
+  let secrets = (): string[] => [];
   try {
-    const resolved = resolveDeps(deps);
-    const tokenStore = recordingStore(resolved.tokenStore, recorded);
-    const program = buildProgram({ ...deps, tokenStore }, argvTokens(argv));
-    await program.parseAsync(argv, { from: 'user' });
+    const assembled = assembleProgram(deps, argvTokens(argv));
+    secrets = assembled.secrets;
+    await assembled.program.parseAsync(argv, { from: 'user' });
     return 0;
   } catch (err) {
     if (err instanceof CliError) {
@@ -194,7 +239,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     }
     // Masks the tokens this invocation held; nothing is read again here.
     const message = err instanceof Error ? err.message : 'Unexpected error.';
-    const line = `UNEXPECTED_ERROR: ${scrubErrorMessage(message, knownTokens(argv, env, recorded))}\n`;
+    const line = `UNEXPECTED_ERROR: ${scrubErrorMessage(message, [...held, ...secrets()])}\n`;
     try {
       (deps.stderr ?? process.stderr).write(line);
     } catch {

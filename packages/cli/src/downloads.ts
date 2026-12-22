@@ -276,8 +276,15 @@ export async function streamDownload(
       return err ? { error: err } : { bytes: 0 };
     }
     const tmp = `${path}.partial-${process.pid}`;
+    let fd: number;
     try {
-      writeFileSync(tmp, Buffer.alloc(0), { flag: 'wx', mode: 0o600 });
+      fd = openSync(tmp, 'wx', 0o600);
+    } catch (err) {
+      // The temp was not created by this call (it may be another's): leave it.
+      return { error: writeFailedError(path, err) };
+    }
+    try {
+      closeSync(fd);
       renameSync(tmp, path);
       return { bytes: 0 };
     } catch (err) {

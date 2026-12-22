@@ -5,18 +5,21 @@
  * wrapped so it: (1) re-checks its gate at call time (defense in depth — the
  * registration filter is the first line), (2) runs the one-call handler, (3)
  * logs the tool name, redacted args (or the subset a tool names) and duration to stderr, with the
- * configured token masked in every logged key, value and error message, and (4) shapes the
- * result via {@link toToolResult} (API errors become isError results, never
- * protocol errors).
+ * configured token masked in every logged key, value and error message, and (4) masks the
+ * token in the result's data or error, then shapes it via {@link toToolResult} (API errors
+ * become isError results, never protocol errors). Text the SDK builds itself is masked as it
+ * is sent (see `maskOutgoing`).
  */
 
-import { type ApiResult, type LabelGridClient, log, redactSecrets } from '@labelgrid/core';
+import { type ApiResult, type LabelGridClient, log } from '@labelgrid/core';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { type Config, defaultExcludedToolsets } from './config.js';
 import { isToolEnabled } from './gating.js';
 import { DATA_HANDLING_NOTE, FULL_WRITES_NOTICE, LEGAL_SUMMARY } from './legal.js';
+import { logMeta, maskOutgoing, maskResult, maskText, tokenSpellings } from './mask.js';
 import { registerReferenceResources } from './resources.js';
 import { setupTools } from './tools/setup.js';
 import { type ToolDef, toToolResult } from './tools/types.js';
@@ -48,45 +51,29 @@ function buildInstructions(config: Config): string {
   return parts.join('\n\n');
 }
 
-/** Replaces every occurrence of the configured API token in a text. */
-function maskText(text: string, token: string | null): string {
-  return token ? text.split(token).join('[redacted]') : text;
-}
-
-/** A copy of a plain value with the configured API token masked in every key and string value. */
-function maskDeep(value: unknown, token: string | null): unknown {
-  if (!token) return value;
-  if (typeof value === 'string') return maskText(value, token);
-  if (Array.isArray(value)) return value.map((item) => maskDeep(item, token));
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
-        maskText(k, token),
-        maskDeep(v, token),
-      ]),
-    );
-  }
-  return value;
-}
-
-/** Replaces every occurrence of the configured API token in a result's text items. */
-function maskToken(result: CallToolResult, token: string | null): CallToolResult {
-  if (!token) return result;
-  return {
-    ...result,
-    content: result.content.map((item) =>
-      item.type === 'text' && item.text.includes(token)
-        ? { ...item, text: maskText(item.text, token) }
-        : item,
-    ),
-  };
-}
-
 export function buildServer(config: Config, client: LabelGridClient, tools: ToolDef[]): McpServer {
   const server = new McpServer(
     { name: 'labelgrid-mcp', version: VERSION },
     { instructions: buildInstructions(config) },
   );
+  const secrets = tokenSpellings(config.token);
+
+  // Every connect (through this server or its inner one) first patches the
+  // transport so text the SDK builds has the token masked as it is sent; a
+  // refused connect puts that transport's earlier send back.
+  if (secrets.length > 0) {
+    const inner = server.server;
+    const connect = inner.connect.bind(inner);
+    inner.connect = async (transport: Transport) => {
+      const restore = maskOutgoing(transport, secrets);
+      try {
+        return await connect(transport);
+      } catch (err) {
+        restore();
+        throw err;
+      }
+    };
+  }
 
   // In setup mode the setup helper leads, and the full catalog stays LISTED so
   // introspection shows what the server offers — but every catalog tool is
@@ -145,24 +132,19 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         try {
           result = await tool.handler(args ?? {}, { client, config });
         } catch (err) {
-          const message = maskText(
-            err instanceof Error ? err.message : 'An unexpected error occurred.',
-            config.token,
-          );
-          log('error', `tool ${tool.name} threw`, { message });
-          return maskToken(
-            toToolResult({
-              error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
-            }) as CallToolResult,
-            config.token,
-          );
+          const raw = err instanceof Error ? err.message : 'An unexpected error occurred.';
+          log('error', `tool ${tool.name} threw`, logMeta({ message: raw }, secrets));
+          return toToolResult({
+            error: { code: 'UNEXPECTED_ERROR', message: maskText(raw, secrets), status: 0 },
+          }) as CallToolResult;
         }
         const logged = tool.logArgs ? tool.logArgs(args ?? {}) : (args ?? {});
-        log('info', `tool ${tool.name}`, {
-          args: maskDeep(redactSecrets(logged), config.token),
-          duration_ms: Date.now() - startedAt,
-        });
-        return maskToken(toToolResult(result) as CallToolResult, config.token);
+        log(
+          'info',
+          `tool ${tool.name}`,
+          logMeta({ args: logged, duration_ms: Date.now() - startedAt }, secrets),
+        );
+        return toToolResult(maskResult(result, secrets)) as CallToolResult;
       },
     );
   }

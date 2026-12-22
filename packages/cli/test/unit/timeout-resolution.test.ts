@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { run } from '../helpers.js';
+import { TEST_TOKEN, run } from '../helpers.js';
 
 const TOK = { LABELGRID_API_TOKEN: 'tok' };
 
@@ -40,5 +40,31 @@ describe('timeout resolution (--timeout / --transfer-timeout and env vars)', () 
     });
     expect(r.clientOpts[0].rawTimeoutMs).toBeUndefined();
     expect(r.stderr).toContain('LABELGRID_TRANSFER_TIMEOUT_MS');
+  });
+
+  it('a timeout flag or variable set to a token warns without it', async () => {
+    const fromFlag = await run(['auth', 'whoami', '--timeout', TEST_TOKEN]);
+    expect(fromFlag.code).toBe(0);
+    expect(fromFlag.clientOpts[0].timeoutMs).toBeUndefined();
+    expect(fromFlag.stderr).toContain('--timeout');
+    expect(fromFlag.stderr).not.toContain(TEST_TOKEN);
+
+    const fromEnv = await run(['auth', 'whoami'], {
+      env: { LABELGRID_API_TOKEN: TEST_TOKEN, LABELGRID_TRANSFER_TIMEOUT_MS: TEST_TOKEN },
+    });
+    expect(fromEnv.code).toBe(0);
+    expect(fromEnv.clientOpts[0].rawTimeoutMs).toBeUndefined();
+    expect(fromEnv.stderr).toContain('LABELGRID_TRANSFER_TIMEOUT_MS');
+    expect(fromEnv.stderr).not.toContain(TEST_TOKEN);
+
+    const outranked = await run(
+      ['auth', 'whoami', '--token', 'flag-credential-02', '--timeout', 'flag-credential-02'],
+      { env: { LABELGRID_API_TOKEN: TEST_TOKEN } },
+    );
+    expect(outranked.code).toBe(0);
+    expect(outranked.clientOpts[0].timeoutMs).toBeUndefined();
+    expect(outranked.stderr).toContain('--timeout');
+    expect(outranked.stderr).not.toContain('flag-credential-02');
+    expect(outranked.stderr).not.toContain(TEST_TOKEN);
   });
 });

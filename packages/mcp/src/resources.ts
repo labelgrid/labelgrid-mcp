@@ -14,6 +14,7 @@ import type { LabelGridClient } from '@labelgrid/core';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ReadResourceResult } from '@modelcontextprotocol/sdk/types.js';
 import type { Config } from './config.js';
+import { maskResult, tokenSpellings } from './mask.js';
 
 /** The reference dataset types as a tuple, for the tool's zod enum. */
 export const REFERENCE_TYPES = [
@@ -103,6 +104,7 @@ export function registerReferenceResources(
   config: Config,
   client: LabelGridClient,
 ): void {
+  const secrets = tokenSpellings(config.token);
   for (const type of REFERENCE_TYPES) {
     const dataset = REFERENCE_DATASETS[type];
     const uri = referenceUri(type);
@@ -126,7 +128,8 @@ export function registerReferenceResources(
             },
           });
         }
-        const result = await client.get(dataset.path);
+        // The token is masked in the data or the error before the text is built.
+        const result = maskResult(await client.get(dataset.path), secrets);
         return asJsonText(uri, 'data' in result ? result.data : { error: result.error });
       },
     );

@@ -238,11 +238,83 @@ describe('uploadViaPresignedUrl', () => {
     }
     const logged = writes.join('');
     expect(logged).toContain('presigned upload PUT failed');
-    expect(logged).toContain('[url]');
     expect(logged).not.toContain('sig=topsecretquery');
     expect(logged).not.toContain(leakUrl);
     expect(logged).not.toContain('UPPERSECRETQUERY');
     expect(logged).not.toContain(upperLeak);
+  });
+
+  /** Runs an upload whose storage PUT throws `failure`, and returns what was logged. */
+  const logFor = async (failure: unknown): Promise<string> => {
+    const fetchFn = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.endsWith('/upload-url')) {
+        return new Response(
+          JSON.stringify({
+            upload_url: 'https://storage.example.test/upload/target',
+            key: 'abc/song.wav',
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.startsWith('https://storage.example.test')) throw failure;
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+    const writes: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    try {
+      const r = await uploadViaPresignedUrl(client(fetchFn), {
+        uploadUrlPath: '/tracks/42/files/stereo/upload-url',
+        commitPath: '/tracks/42/files/stereo',
+        filePath: wav,
+      });
+      expect('error' in r && r.error.code).toBe('UPLOAD_FAILED');
+    } finally {
+      spy.mockRestore();
+    }
+    return writes.join('');
+  };
+
+  it('the failure log holds a fixed reason, never text from the error', async () => {
+    const unknown = await logFor(
+      Object.assign(new Error('refused for secret-token at /tmp/secret-token.wav'), {
+        name: 'name_secret_part',
+        code: 'code_secret_part',
+        cause: { code: 'cause_secret_part' },
+      }),
+    );
+    expect(unknown).toContain('presigned upload PUT failed');
+    expect(unknown).toContain('network error');
+    for (const part of [
+      'secret-token',
+      'name_secret_part',
+      'code_secret_part',
+      'cause_secret_part',
+    ]) {
+      expect(unknown).not.toContain(part);
+    }
+  });
+
+  it('the failure log names a known network code', async () => {
+    const known = await logFor(
+      Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }),
+    );
+    expect(known).toContain('ECONNREFUSED');
+  });
+
+  it('the failure log names a timeout, an abort, and a known code on the error itself', async () => {
+    expect(await logFor(Object.assign(new Error('x'), { name: 'TimeoutError' }))).toContain(
+      '"reason":"timeout"',
+    );
+    expect(await logFor(Object.assign(new Error('x'), { name: 'AbortError' }))).toContain(
+      '"reason":"aborted"',
+    );
+    expect(await logFor(Object.assign(new Error('x'), { code: 'ECONNRESET' }))).toContain(
+      '"reason":"ECONNRESET"',
+    );
   });
 
   it('returns FILE_NOT_FOUND when the file vanishes between validation and read', async () => {

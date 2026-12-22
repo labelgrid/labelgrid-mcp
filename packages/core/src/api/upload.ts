@@ -132,6 +132,42 @@ export async function mintUpload(
   return { uploadUrl, key };
 }
 
+/** Network error codes a failed storage PUT may name in the log. */
+const KNOWN_NETWORK_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+function knownCode(v: unknown): string | undefined {
+  if (v === null || typeof v !== 'object') return undefined;
+  const code = (v as { code?: unknown }).code;
+  return typeof code === 'string' && KNOWN_NETWORK_CODES.has(code) ? code : undefined;
+}
+
+/**
+ * The log label for a failed storage PUT: the error's or its cause's code when
+ * it is a known network code, else `timeout` or `aborted` by the error's name,
+ * else `network error`. No text from the error is returned.
+ */
+function uploadFailureReason(err: unknown): string {
+  const code = knownCode(err) ?? knownCode((err as { cause?: unknown } | null)?.cause);
+  if (code !== undefined) return code;
+  const name = err !== null && typeof err === 'object' ? (err as { name?: unknown }).name : '';
+  if (name === 'TimeoutError') return 'timeout';
+  if (name === 'AbortError') return 'aborted';
+  return 'network error';
+}
+
 /**
  * Step 2: stream the file's bytes to the presigned URL — NO auth header (the URL
  * is signed). Re-stats the file so Content-Length is its size at upload time,
@@ -179,12 +215,9 @@ export async function putToPresignedUrl(
     } as unknown as RequestInit;
     putRes = await client.raw(uploadUrl, putInit);
   } catch (err) {
-    // Never surface err.message raw to the log — it can embed the signed URL,
-    // and `reason` is not a redacted key. Strip any URL before logging.
-    log('error', 'presigned upload PUT failed', {
-      reason:
-        err instanceof Error ? err.message.replace(/https?:\/\/\S+/gi, '[url]') : 'network error',
-    });
+    // The reason is one of a fixed list of labels, never text from the error:
+    // its message can hold the signed URL or a token this code does not know.
+    log('error', 'presigned upload PUT failed', { reason: uploadFailureReason(err) });
     return { code: 'UPLOAD_FAILED', message: 'Uploading the file to storage failed.', status: 0 };
   }
   if (!putRes.ok) {

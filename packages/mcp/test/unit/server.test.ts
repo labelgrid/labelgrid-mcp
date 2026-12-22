@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs';
-import { LabelGridClient } from '@labelgrid/core';
+import { PassThrough } from 'node:stream';
+import { type ApiResult, LabelGridClient } from '@labelgrid/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { type Config, FULL_WRITES_ACK, loadConfig } from '../../src/config.js';
@@ -10,6 +13,8 @@ import { accountTools } from '../../src/tools/account.js';
 import { allTools } from '../../src/tools/all.js';
 import type { ToolDef } from '../../src/tools/types.js';
 
+const TOKEN = 'tok-test-value-abc123';
+
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status });
 }
@@ -17,7 +22,7 @@ function jsonResponse(status: number, body: unknown): Response {
 function config(overrides: Partial<Config> = {}): Config {
   return {
     baseUrl: 'https://api.example.test/api/public',
-    token: 'tok',
+    token: TOKEN,
     setupMode: false,
     writes: true,
     fullWrites: false,
@@ -118,7 +123,7 @@ describe('buildServer default connected surface', () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {})) as unknown as typeof fetch;
     const env = (extra: Record<string, string> = {}) =>
       loadConfig({
-        LABELGRID_API_TOKEN: 'tok',
+        LABELGRID_API_TOKEN: TOKEN,
         LABELGRID_API_URL: 'https://api.example.test/api/public',
         ...extra,
       });
@@ -392,6 +397,96 @@ describe('buildServer tool invocation', () => {
     expect(written).not.toContain('987654');
   });
 
+  const noteBeforeUrl: ToolDef = {
+    ...accountTools[0],
+    name: 'note_before_url',
+    inputShape: { note: z.string() },
+    handler: async () => ({ data: { ok: true } }),
+  };
+
+  it('the log line does not hold a token glued in front of a URL', async () => {
+    const secret = 'tok_secret_value_9f3a';
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(
+      config({ token: secret }),
+      fetchFn as unknown as typeof fetch,
+      [noteBeforeUrl],
+    );
+    await client.callTool({
+      name: 'note_before_url',
+      arguments: { note: `${secret}https://api.example.test/x` },
+    });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool note_before_url');
+    expect(written).toContain('[redacted]');
+    expect(written).not.toContain('tok_secret_value_');
+    expect(written).not.toContain('api.example.test');
+  });
+
+  it('the log line does not hold a numeric argument equal to the token', async () => {
+    const tool: ToolDef = {
+      ...accountTools[0],
+      name: 'takes_number',
+      inputShape: { expense_id: z.number() },
+      handler: async () => ({ data: { ok: true } }),
+    };
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(
+      config({ token: '987654' }),
+      fetchFn as unknown as typeof fetch,
+      [tool],
+    );
+    await client.callTool({ name: 'takes_number', arguments: { expense_id: 987654 } });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool takes_number');
+    expect(written).not.toContain('987654');
+  });
+
+  it('the log line holds neither a token that ends in a URL scheme nor the URL after it', async () => {
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(
+      config({ token: 'xyz_value_https' }),
+      fetchFn as unknown as typeof fetch,
+      [noteBeforeUrl],
+    );
+    await client.callTool({
+      name: 'note_before_url',
+      arguments: { note: 'see xyz_value_https://files.example.test/a?sig=signed-part-123' },
+    });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool note_before_url');
+    expect(written).not.toContain('xyz_value_');
+    expect(written).not.toContain('files.example.test');
+    expect(written).not.toContain('signed-part-123');
+  });
+
+  it('the log line for a tool that throws holds neither a token that ends in a URL scheme nor the URL after it', async () => {
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const tool: ToolDef = {
+      ...accountTools[0],
+      name: 'throw_before_url',
+      inputShape: {},
+      handler: async () => {
+        throw new Error('see xyz_value_https://files.example.test/a?sig=signed-part-123');
+      },
+    };
+    const client = await connectWithTools(
+      config({ token: 'xyz_value_https' }),
+      fetchFn as unknown as typeof fetch,
+      [tool],
+    );
+    await client.callTool({ name: 'throw_before_url', arguments: {} });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool throw_before_url threw');
+    expect(written).not.toContain('xyz_value_');
+    expect(written).not.toContain('files.example.test');
+    expect(written).not.toContain('signed-part-123');
+  });
+
   it('errors when calling a gated-off tool and never invokes its handler', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connect(config({ writes: false }), fetchFn as unknown as typeof fetch);
@@ -402,6 +497,265 @@ describe('buildServer tool invocation', () => {
     const content = result.content as Array<{ type: string; text: string }>;
     expect(content[0].text).toContain('not found');
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+describe('what the server sends has the token masked', () => {
+  const secret = 'tok_secret_value_9f3a';
+
+  const texts = (result: { content?: unknown }) =>
+    (result.content as Array<{ text: string }>).map((c) => c.text).join('\n');
+
+  const returning = (name: string, value: ApiResult<unknown>, calls?: { n: number }): ToolDef => ({
+    ...accountTools[0],
+    name,
+    inputShape: {},
+    handler: async () => {
+      if (calls) calls.n++;
+      return value;
+    },
+  });
+
+  /** A fetch that answers each call with the next response in the list. */
+  const answering = (...responses: Array<[number, unknown]>) => {
+    let i = 0;
+    return vi.fn(async () => {
+      const [status, body] = responses[Math.min(i++, responses.length - 1)];
+      return jsonResponse(status, body);
+    }) as unknown as typeof fetch;
+  };
+
+  const resourceText = (read: { contents: unknown[] }) =>
+    (read.contents[0] as { text: string }).text;
+
+  it('a resource read does not hold the token: data, an API error, an unknown URI', async () => {
+    const client = await connectWithTools(
+      config({ token: secret }),
+      answering([200, [{ id: 1, name: `House ${secret}` }]], [422, { message: `bad ${secret}` }]),
+      accountTools,
+    );
+    for (const label of ['data', 'error']) {
+      const text = resourceText(await client.readResource({ uri: 'labelgrid://reference/genres' }));
+      expect(() => JSON.parse(text), label).not.toThrow();
+      expect(text, label).toContain('[redacted]');
+      expect(text, label).not.toContain(secret);
+    }
+    const caught = await client.readResource({ uri: `labelgrid://reference/${secret}` }).then(
+      () => undefined,
+      (error: unknown) => error as { code: unknown; message: string },
+    );
+    expect(caught).toBeDefined();
+    expect(caught?.code).toBe(-32602);
+    expect(caught?.message).toContain('[redacted]');
+    expect(caught?.message).not.toContain(secret);
+  });
+
+  it('an unknown URI that holds a token with a space and a quote is masked in its encoded form', async () => {
+    const token = 'tok secret "value" 9f3a';
+    const client = await connectWithTools(config({ token }), answering([200, []]), accountTools);
+    const caught = await client.readResource({ uri: `labelgrid://reference/${token}` }).then(
+      () => undefined,
+      (error: unknown) => error as { message: string },
+    );
+    expect(caught).toBeDefined();
+    expect(caught?.message).toContain('[redacted]');
+    expect(caught?.message).not.toContain('tok%20secret');
+    expect(caught?.message).not.toContain(token);
+  });
+
+  it('a call refused before its handler runs does not hold the token', async () => {
+    const client = await connectWithTools(
+      config({ token: secret }),
+      answering([200, {}]),
+      allTools(),
+    );
+    const calls: Array<{ name: string; arguments?: Record<string, unknown> }> = [
+      { name: 'manage_artist_expense', arguments: { action: 'create', [`k${secret}`]: 1 } },
+      { name: 'get_account', arguments: { view: secret } },
+      { name: secret },
+    ];
+    for (const call of calls) {
+      const result = await client.callTool(call);
+      expect(result.isError, call.name).toBe(true);
+      expect(texts(result), call.name).not.toContain(secret);
+    }
+  });
+
+  it('a token with a quote and a backslash is absent from the decoded value', async () => {
+    const odd = 'tok"q\\b_value_9f3a';
+    const escaped = JSON.stringify(odd).slice(1, -1);
+    const client = await connectWithTools(
+      config({ token: odd }),
+      answering([200, [{ name: `see ${odd}` }]]),
+      [returning('echo_note', { data: { note: `see ${odd}` } })],
+    );
+    const tool = texts(await client.callTool({ name: 'echo_note', arguments: {} }));
+    expect(JSON.parse(tool).note).toBe('see [redacted]');
+    expect(tool).not.toContain(escaped);
+    const resource = resourceText(
+      await client.readResource({ uri: 'labelgrid://reference/genres' }),
+    );
+    expect(JSON.parse(resource)[0].name).toBe('see [redacted]');
+    expect(resource).not.toContain(escaped);
+  });
+
+  it('a token across the 8,000-character cut of an oversized error leaves no part of it', async () => {
+    const message = `${'x'.repeat(7_990)}${secret}${'y'.repeat(400_000)}`;
+    const client = await connectWithTools(config({ token: secret }), answering([200, {}]), [
+      returning('long_error', { error: { code: 'VALIDATION_FAILED', message, status: 422 } }),
+    ]);
+    const result = await client.callTool({ name: 'long_error', arguments: {} });
+    expect(result.isError).toBe(true);
+    const text = texts(result);
+    expect(text.length).toBeLessThanOrEqual(400_000);
+    const parsed = JSON.parse(text) as { error: { code: string; status: number; message: string } };
+    expect(parsed.error.code).toBe('VALIDATION_FAILED');
+    expect(parsed.error.status).toBe(422);
+    expect(parsed.error.message.startsWith(`${'x'.repeat(7_990)}[redacted]`)).toBe(true);
+    expect(parsed.error.message.endsWith('[truncated]')).toBe(true);
+    expect(text).not.toContain('tok_secret');
+  });
+
+  it('a numeric token leaves data and resource text valid JSON', async () => {
+    const client = await connectWithTools(
+      config({ token: '987654' }),
+      answering([200, [{ id: 987654, name: 'x' }]]),
+      [returning('numbers', { data: { id: 987654, total: 1987654, n: 5 } })],
+    );
+    const result = await client.callTool({ name: 'numbers', arguments: {} });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(texts(result))).toEqual({ id: '[redacted]', total: '[redacted]', n: 5 });
+    const resource = resourceText(
+      await client.readResource({ uri: 'labelgrid://reference/genres' }),
+    );
+    expect(JSON.parse(resource)[0].id).toBe('[redacted]');
+  });
+
+  it('two keys that mask to the same name are both kept', async () => {
+    const client = await connectWithTools(config({ token: secret }), answering([200, {}]), [
+      returning('two_keys', { data: { [secret]: 1, '[redacted]': 2 } }),
+    ]);
+    const result = await client.callTool({ name: 'two_keys', arguments: {} });
+    const parsed = JSON.parse(texts(result)) as Record<string, number>;
+    expect(Object.keys(parsed)).toHaveLength(2);
+    expect(Object.values(parsed).sort()).toEqual([1, 2]);
+  });
+
+  it('an error result whose text holds percent escapes stays valid JSON', async () => {
+    const message = `bad ${secret.replace('_', '%5F')} near %22x%22`;
+    const client = await connectWithTools(config({ token: secret }), answering([200, {}]), [
+      returning('encoded_error', { error: { code: 'VALIDATION_FAILED', message, status: 422 } }),
+    ]);
+    const result = await client.callTool({ name: 'encoded_error', arguments: {} });
+    expect(result.isError).toBe(true);
+    let parsed: { error: { code: string; message: string } } | undefined;
+    expect(() => {
+      parsed = JSON.parse(texts(result)) as { error: { code: string; message: string } };
+    }).not.toThrow();
+    expect(parsed?.error.code).toBe('VALIDATION_FAILED');
+    expect(parsed?.error.message).toContain('%22x%22');
+  });
+
+  it('the reply on a stdio transport does not hold the token', async () => {
+    const apiClient = new LabelGridClient({
+      baseUrl: 'https://api.example.test/api/public',
+      token: secret,
+      fetchFn: answering([200, {}]),
+      version: '0.0.0-test',
+    });
+    const server = buildServer(config({ token: secret }), apiClient, allTools());
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let written = '';
+    output.on('data', (chunk) => {
+      written += String(chunk);
+    });
+    await server.connect(new StdioServerTransport(input, output));
+    openHarnesses.push(async () => await server.close());
+    const frames = [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: LATEST_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'test-client', version: '1.0.0' },
+        },
+      },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: secret, arguments: {} } },
+    ];
+    for (const frame of frames) input.write(`${JSON.stringify(frame)}\n`);
+    const replies = () =>
+      written
+        .split('\n')
+        .filter((line) => line.trim() !== '')
+        .map((line) => JSON.parse(line) as { id?: unknown; result?: { isError?: boolean } });
+    for (let i = 0; i < 200 && !replies().some((m) => m.id === 2); i++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    }
+    expect(written).not.toContain(secret);
+    const reply = replies().find((m) => m.id === 2);
+    expect(reply).toBeDefined();
+    expect(reply?.result?.isError).toBe(true);
+  });
+
+  it('a call through the inner server is masked too', async () => {
+    const apiClient = new LabelGridClient({
+      baseUrl: 'https://api.example.test/api/public',
+      token: secret,
+      fetchFn: answering([200, {}]),
+      version: '0.0.0-test',
+    });
+    const server = buildServer(config({ token: secret }), apiClient, accountTools);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    await Promise.all([server.server.connect(serverTransport), client.connect(clientTransport)]);
+    openHarnesses.push(async () => await client.close());
+    const result = await client.callTool({ name: secret });
+    expect(texts(result)).not.toContain(secret);
+  });
+
+  it('a token that is a word of a tool name leaves the listing as it is', async () => {
+    const client = await connectWithTools(
+      config({ token: 'token' }),
+      answering([200, {}]),
+      accountTools,
+    );
+    const { tools } = await client.listTools();
+    const revoke = tools.find((t) => t.name === 'revoke_api_token');
+    expect(revoke).toBeDefined();
+    expect(Object.keys(revoke?.inputSchema.properties ?? {})).toContain('token_id');
+  });
+
+  it('a token that is the word data does not turn a success into an error', async () => {
+    const calls = { n: 0 };
+    const client = await connectWithTools(config({ token: 'data' }), answering([200, {}]), [
+      returning('plain_ok', { data: { id: 7, ok: true } }, calls),
+    ]);
+    const result = await client.callTool({ name: 'plain_ok', arguments: {} });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(texts(result))).toEqual({ id: 7, ok: true });
+    expect(calls.n).toBe(1);
+  });
+
+  it('a refused second connect leaves that transport as it was', async () => {
+    const apiClient = new LabelGridClient({
+      baseUrl: 'https://api.example.test/api/public',
+      token: secret,
+      fetchFn: answering([200, {}]),
+      version: '0.0.0-test',
+    });
+    const server = buildServer(config({ token: secret }), apiClient, accountTools);
+    const [clientA, serverA] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    await Promise.all([server.connect(serverA), client.connect(clientA)]);
+    openHarnesses.push(async () => await client.close());
+    const [, transportB] = InMemoryTransport.createLinkedPair();
+    const before = transportB.send;
+    await expect(server.connect(transportB)).rejects.toThrow();
+    expect(transportB.send).toBe(before);
   });
 });
 
@@ -623,7 +977,7 @@ describe('artist royalty tools on the configured surface', () => {
   const commits = { ...armed, LABELGRID_ENABLE_EXPENSE_COMMITS: 'true' };
   const env = (extra: Record<string, string> = {}) =>
     loadConfig({
-      LABELGRID_API_TOKEN: 'tok',
+      LABELGRID_API_TOKEN: TOKEN,
       LABELGRID_API_URL: 'https://api.example.test/api/public',
       ...extra,
     });

@@ -12,7 +12,7 @@ import { confirmOrAbort } from '../confirm.js';
 import type { GlobalOpts, Resolved } from '../context.js';
 import { buildContext, buildOutput } from '../context.js';
 import { CliError, scrubErrorMessage } from '../errors.js';
-import { printApiError, printLine } from '../output.js';
+import { printApiError, printLine, tokenSpellings } from '../output.js';
 import { runApi } from '../run.js';
 
 async function readTokenInput(resolved: Resolved): Promise<string> {
@@ -46,7 +46,9 @@ export function registerAuth(program: Command, resolved: Resolved): void {
       } catch (err) {
         // Hidden-input read failed/aborted — surface a scrubbed one-liner.
         const message = err instanceof Error ? err.message : 'Token entry failed.';
-        resolved.stderr.write(`UNEXPECTED_ERROR: ${scrubErrorMessage(message, globals.token)}\n`);
+        resolved.stderr.write(
+          `UNEXPECTED_ERROR: ${scrubErrorMessage(message, tokenSpellings([globals.token, ...resolved.secrets()]))}\n`,
+        );
         throw new CliError(1);
       }
       const out = buildOutput(resolved, globals, [token]);
@@ -64,7 +66,9 @@ export function registerAuth(program: Command, resolved: Resolved): void {
       } catch (err) {
         // Never let a storage error echo the token; scrub with it in context.
         const message = err instanceof Error ? err.message : 'Token storage failed.';
-        resolved.stderr.write(`UNEXPECTED_ERROR: ${scrubErrorMessage(message, token)}\n`);
+        resolved.stderr.write(
+          `UNEXPECTED_ERROR: ${scrubErrorMessage(message, tokenSpellings([token, ...resolved.secrets()]))}\n`,
+        );
         throw new CliError(1);
       }
       printLine(out, `Token stored in ${where}. Run \`labelgrid auth whoami\` to verify.`);

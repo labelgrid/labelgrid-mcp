@@ -3,12 +3,15 @@
  * API response under `--json`. Errors print as one line `code: message` on
  * stderr (plus the error JSON on stdout under `--json`).
  *
- * EVERY byte that reaches stdout/stderr passes through {@link scrubSecrets},
- * so a resolved token value can never appear in output — even when an API
- * response or error message happens to echo it back.
+ * API data and API errors are masked as data, before they are serialised or
+ * escaped, so `--json` output stays valid JSON when a token is masked; other
+ * text is masked with {@link scrubSecrets} where it is built. There is no
+ * masking wrapper around the sinks: a site that writes text built from data
+ * or input must mask it with the command's secrets itself.
  */
 
-import type { ApiError } from '@labelgrid/core';
+import { type ApiError, maskDeep, maskFields, maskValues } from '@labelgrid/core';
+import { displayText } from './display.js';
 
 /**
  * A minimal writable sink (process.stdout/stderr or a test buffer). When
@@ -103,20 +106,43 @@ export type Output = {
   json: boolean;
   stdout: Sink;
   stderr: Sink;
-  /** Secret values (the resolved token) masked out of every write. */
-  secrets: string[];
+  /** The spellings of every token the command holds, masked out of what it prints. */
+  readonly secrets: string[];
 };
 
 const MASK = '***REDACTED***';
 
-/** Replaces every occurrence of every secret value with a fixed mask. */
-export function scrubSecrets(text: string, secrets: string[]): string {
-  let out = text;
-  for (const secret of secrets) {
-    if (secret.length === 0) continue;
-    out = out.split(secret).join(MASK);
+/**
+ * The spellings of each token that printed text can hold: the value, its
+ * trimmed form, and the JSON-escaped and display-escaped forms of both. A
+ * value that is empty after trimming is not a token and is dropped.
+ */
+export function tokenSpellings(values: ReadonlyArray<string | undefined>): string[] {
+  const out = new Set<string>();
+  for (const value of values) {
+    if (value === undefined || value.trim() === '') continue;
+    for (const form of [value, value.trim()]) {
+      out.add(form);
+      out.add(JSON.stringify(form).slice(1, -1));
+      out.add(displayText(form));
+    }
   }
-  return out;
+  return [...out];
+}
+
+/** Replaces every occurrence of every secret value with a fixed mask. */
+export function scrubSecrets(text: string, secrets: readonly string[]): string {
+  return maskValues(text, secrets, MASK);
+}
+
+/** A copy of API data with every secret value masked, before it is serialised or escaped. */
+export function maskData(value: unknown, secrets: readonly string[]): unknown {
+  return maskDeep(value, secrets, MASK);
+}
+
+/** A copy of an API error with its field names kept and every secret value masked. */
+export function maskError(error: ApiError, secrets: readonly string[]): ApiError {
+  return maskFields(error, secrets, MASK);
 }
 
 function isScalar(v: unknown): v is string | number | boolean | null {
@@ -185,10 +211,16 @@ export function humanize(payload: unknown): string {
   return cell(payload);
 }
 
-/** Prints a successful payload (raw JSON under --json, human text otherwise). */
+/**
+ * Prints a successful payload (raw JSON under --json, human text otherwise).
+ * The payload is masked before it is serialised, so --json output stays valid
+ * JSON; the rendered table text is masked once more.
+ */
 export function printData(out: Output, payload: unknown): void {
-  const text = out.json ? JSON.stringify(payload, null, 2) : humanize(payload);
-  out.stdout.write(`${scrubSecrets(text, out.secrets)}\n`);
+  const secrets = out.secrets;
+  const masked = maskData(payload, secrets);
+  const text = out.json ? JSON.stringify(masked, null, 2) : scrubSecrets(humanize(masked), secrets);
+  out.stdout.write(`${text}\n`);
 }
 
 /** Prints a plain informational line (never used for API payloads). */
@@ -198,8 +230,10 @@ export function printLine(out: Output, text: string): void {
 
 /** Prints a structured error: one line to stderr, JSON to stdout under --json. */
 export function printApiError(out: Output, error: ApiError): void {
-  out.stderr.write(`${scrubSecrets(`${error.code}: ${error.message}`, out.secrets)}\n`);
+  const secrets = out.secrets;
+  const masked = maskError(error, secrets);
+  out.stderr.write(`${scrubSecrets(`${masked.code}: ${masked.message}`, secrets)}\n`);
   if (out.json) {
-    out.stdout.write(`${scrubSecrets(JSON.stringify({ error }, null, 2), out.secrets)}\n`);
+    out.stdout.write(`${JSON.stringify({ error: masked }, null, 2)}\n`);
   }
 }

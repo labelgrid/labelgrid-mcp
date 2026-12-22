@@ -39,11 +39,14 @@ server and CLI — there are no API-stability promises before 1.0.
   again with the same idempotency key, fields and token. `hasAtMostTwoDecimals`
   checks an artist split.
 - `exchange()` sends an `idempotencyKey` given without `idempotency: true`.
+- `maskValues`, `maskDeep` and `maskFields`.
 
 ### Changed
 
 - A refused request keeps `sendback_at` and `requirements` on the error when
   the API sends them, passed through verbatim.
+- A failed upload to storage logs a fixed reason (a known network code,
+  `timeout`, `aborted` or `network error`), never text from the error.
 
 ## [0.4.1] - 2026-12-01
 

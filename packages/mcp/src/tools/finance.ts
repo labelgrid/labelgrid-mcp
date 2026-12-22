@@ -38,6 +38,7 @@ import {
   statementPeriodType,
 } from '@labelgrid/core';
 import { z } from 'zod';
+import { maskText, tokenSpellings } from '../mask.js';
 import { applyProjection } from '../projection.js';
 import type { ToolContext, ToolDef } from './types.js';
 
@@ -740,8 +741,10 @@ const downloadStatement: ToolDef = {
     const text = await readBoundedText(result.res, MAX_INLINE_DOWNLOAD_BYTES);
     if (typeof text !== 'string') return { error: text };
     const totalBytes = Buffer.byteLength(text);
-    const truncated = text.length > INLINE_CSV_LIMIT;
-    const content = truncated ? text.slice(0, INLINE_CSV_LIMIT) : text;
+    // Mask the token before the cut, so no part of one is left at the cut.
+    const masked = maskText(text, tokenSpellings(config.token));
+    const truncated = masked.length > INLINE_CSV_LIMIT;
+    const content = truncated ? masked.slice(0, INLINE_CSV_LIMIT) : masked;
     return { data: { content, truncated, bytes: totalBytes } };
   },
 };

@@ -16,7 +16,7 @@ import type { TokenStore } from './credentials.js';
 import { defaultTokenStore } from './credentials.js';
 import { CliError } from './errors.js';
 import type { Output, Sink } from './output.js';
-import { printApiError } from './output.js';
+import { printApiError, scrubSecrets, tokenSpellings } from './output.js';
 import { defaultReadSecret } from './secret-input.js';
 import { VERSION } from './version.js';
 
@@ -82,6 +82,8 @@ export type Resolved = {
   stdinIsTTY: boolean;
   readSecret: () => Promise<string>;
   resendSignal: (signal: NodeJS.Signals) => void;
+  /** The spellings of every token the program holds (env, each `--token`, the store). */
+  secrets: () => string[];
 };
 
 function defaultReadLine(): Promise<string> {
@@ -162,6 +164,7 @@ export function resolveDeps(deps: CliDeps): Resolved {
     stdinIsTTY: deps.stdinIsTTY ?? process.stdin.isTTY === true,
     readSecret: deps.readSecret ?? defaultReadSecret,
     resendSignal: deps.resendSignal ?? ((signal: NodeJS.Signals) => defaultResendSignal(signal)),
+    secrets: () => [],
   };
 }
 
@@ -194,11 +197,15 @@ function resolveOneTimeout(
   envValue: string | undefined,
   envName: string,
   stderr: Sink,
+  secrets: readonly string[],
 ): number | undefined {
   const fromFlag = parseTimeoutMs(flagValue);
   if (fromFlag.invalid) {
     stderr.write(
-      `${flagName} must be a positive integer of milliseconds; ignoring "${flagValue}".\n`,
+      scrubSecrets(
+        `${flagName} must be a positive integer of milliseconds; ignoring "${flagValue}".\n`,
+        secrets,
+      ),
     );
   } else if (fromFlag.value !== undefined) {
     return fromFlag.value;
@@ -206,17 +213,24 @@ function resolveOneTimeout(
   const fromEnv = parseTimeoutMs(envValue);
   if (fromEnv.invalid) {
     stderr.write(
-      `${envName} must be a positive integer of milliseconds; ignoring "${envValue}".\n`,
+      scrubSecrets(
+        `${envName} must be a positive integer of milliseconds; ignoring "${envValue}".\n`,
+        secrets,
+      ),
     );
   }
   return fromEnv.value;
 }
 
-/** Resolves both timeouts from the global flags and their env vars. */
+/**
+ * Resolves both timeouts from the global flags and their env vars. A warning
+ * has `secrets` masked out of the value it repeats.
+ */
 export function resolveTimeouts(
   env: NodeJS.ProcessEnv,
   globals: GlobalOpts,
   stderr: Sink,
+  secrets: readonly string[] = [],
 ): { timeoutMs: number | undefined; rawTimeoutMs: number | undefined } {
   return {
     timeoutMs: resolveOneTimeout(
@@ -225,6 +239,7 @@ export function resolveTimeouts(
       env.LABELGRID_TIMEOUT_MS,
       'LABELGRID_TIMEOUT_MS',
       stderr,
+      secrets,
     ),
     rawTimeoutMs: resolveOneTimeout(
       globals.transferTimeout,
@@ -232,6 +247,7 @@ export function resolveTimeouts(
       env.LABELGRID_TRANSFER_TIMEOUT_MS,
       'LABELGRID_TRANSFER_TIMEOUT_MS',
       stderr,
+      secrets,
     ),
   };
 }
@@ -254,13 +270,19 @@ export type CommandContext = {
   resendSignal: (signal: NodeJS.Signals) => void;
 };
 
-/** Builds the output sink for commands that never need a client (auth login…). */
+/**
+ * Builds the output sink for commands that never need a client (auth login…).
+ * Its `secrets` are read when used: the spellings of `secrets`, the `--token`
+ * value and every token the program holds.
+ */
 export function buildOutput(resolved: Resolved, globals: GlobalOpts, secrets: string[]): Output {
   return {
     json: globals.json === true,
     stdout: resolved.stdout,
     stderr: resolved.stderr,
-    secrets,
+    get secrets(): string[] {
+      return tokenSpellings([...secrets, globals.token, ...resolved.secrets()]);
+    },
   };
 }
 
@@ -282,7 +304,12 @@ export function buildContext(resolved: Resolved, globals: GlobalOpts): CommandCo
     throw new CliError(1);
   }
   const baseUrl = resolveBaseUrl(resolved.env, globals.apiUrl);
-  const { timeoutMs, rawTimeoutMs } = resolveTimeouts(resolved.env, globals, resolved.stderr);
+  const { timeoutMs, rawTimeoutMs } = resolveTimeouts(
+    resolved.env,
+    globals,
+    resolved.stderr,
+    out.secrets,
+  );
   return {
     client: resolved.createClient({ baseUrl, token: resolution.token, timeoutMs, rawTimeoutMs }),
     out,

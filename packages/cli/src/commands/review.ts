@@ -70,7 +70,9 @@ function parseTrackIds(cmd: Command, value: string): string[] {
   const parts = value.split(',').map((p) => p.trim());
   for (const part of parts) {
     if (part === '') cmd.error('--tracks has an empty entry; pass track ids between commas.');
-    if (!DECIMAL_ID.test(part)) cmd.error(`--tracks entry "${part}" is not a track id.`);
+    if (!DECIMAL_ID.test(part)) {
+      cmd.error(`--tracks must be track ids between commas (received "${value}").`);
+    }
   }
   const unique = [...new Set(parts)];
   if (unique.length > MAX_TRACK_IDS) {

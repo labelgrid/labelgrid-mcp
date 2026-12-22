@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { Writable } from 'node:stream';
+import { CommanderError } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WRITE_ACK_TIMEOUT_MS, writeAndWait } from '../../src/output.js';
-import { knownTokens, runCli } from '../../src/program.js';
+import { buildProgram, knownTokens, runCli } from '../../src/program.js';
 import { VERSION } from '../../src/version.js';
 import { Buf, TEST_TOKEN, makeStubClient, memoryStore, run } from '../helpers.js';
 
@@ -300,6 +301,23 @@ describe('exit codes', () => {
     expect(r.code).toBe(0);
     expect(r.stdout).toContain('labelgrid');
   });
+
+  it('help and version do not read the token store, and a usage error reads it once', async () => {
+    let loads = 0;
+    const store = {
+      ...memoryStore(),
+      load(): string | null {
+        loads += 1;
+        return null;
+      },
+    };
+    expect((await run(['--version'], { store })).code).toBe(0);
+    expect((await run(['--help'], { store })).code).toBe(0);
+    expect((await run(['auth', '--help'], { store })).code).toBe(0);
+    expect(loads).toBe(0);
+    expect((await run(['frobnicate'], { store })).code).toBe(2);
+    expect(loads).toBe(1);
+  });
 });
 
 describe('output modes', () => {
@@ -391,6 +409,157 @@ describe('token redaction', () => {
     expect(human.stdout).not.toContain(TEST_TOKEN);
     expect(human.stdout).toContain('***REDACTED***');
   });
+
+  it('a --token value the env token outranks is masked in the output', async () => {
+    const flag = 'flag-credential-02';
+    const argv = ['auth', 'whoami', '--json', '--token', flag];
+    const env = { LABELGRID_API_TOKEN: TEST_TOKEN };
+    const data = await run(argv, { env, clientCfg: { result: { data: { echoed: flag } } } });
+    expect(data.stdout).not.toContain(flag);
+    expect(data.stderr).not.toContain(flag);
+    const error = await run(argv, {
+      env,
+      clientCfg: {
+        result: { error: { code: 'VALIDATION_FAILED', message: `bad ${flag}`, status: 422 } },
+      },
+    });
+    expect(error.code).toBe(1);
+    expect(error.stdout).not.toContain(flag);
+    expect(error.stderr).not.toContain(flag);
+  });
+
+  it('a token with a quote is absent from the parsed --json output and from a nested value in the table view', async () => {
+    const token = 'tok"quote\\back-123456';
+    const env = { LABELGRID_API_TOKEN: token };
+    const clientCfg = { result: { data: { echoed: token, nested: { inner: token } } } };
+    const json = await run(['auth', 'whoami', '--json'], { env, clientCfg });
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toEqual({
+      echoed: '***REDACTED***',
+      nested: { inner: '***REDACTED***' },
+    });
+    const human = await run(['auth', 'whoami'], { env, clientCfg });
+    expect(human.code).toBe(0);
+    expect(human.stdout).not.toContain('back-123456');
+  });
+
+  it('a numeric token leaves --json output valid JSON', async () => {
+    const r = await run(['auth', 'whoami', '--json'], {
+      env: { LABELGRID_API_TOKEN: '987654' },
+      clientCfg: { result: { data: { id: 987654, name: 'n' } } },
+    });
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ id: '***REDACTED***', name: 'n' });
+  });
+
+  it('a whitespace-only env token masks nothing', async () => {
+    const payload = {
+      data: [
+        { id: 1, name: 'A', status: 'live' },
+        { id: 2, name: 'Alphabetical', status: 'draft' },
+      ],
+      meta: { total: 2 },
+    };
+    const clientCfg = { result: { data: payload } };
+    const blank = await run(['webhook', 'list'], {
+      env: { LABELGRID_API_TOKEN: '   ' },
+      store: memoryStore(TEST_TOKEN),
+      clientCfg,
+    });
+    const plain = await run(['webhook', 'list'], {
+      env: {},
+      store: memoryStore(TEST_TOKEN),
+      clientCfg,
+    });
+    expect(blank.code).toBe(0);
+    expect(blank.stdout).toContain('A    ');
+    expect(blank.stdout).toBe(plain.stdout);
+    expect(blank.stdout).not.toContain('REDACTED');
+  });
+});
+
+describe('a program built directly', () => {
+  const secret = 'flag-credential-02';
+
+  function program() {
+    const stdout = new Buf();
+    const stderr = new Buf();
+    const built = buildProgram({
+      env: { LABELGRID_API_TOKEN: TEST_TOKEN },
+      stdout,
+      stderr,
+      tokenStore: memoryStore(),
+    });
+    return { built, stderr };
+  }
+
+  async function rejection(p: Promise<unknown>): Promise<CommanderError> {
+    const outcome = await p.then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    expect(outcome).toBeInstanceOf(CommanderError);
+    return outcome as CommanderError;
+  }
+
+  it('a parse masks a --token value in the usage error it prints and in the error it rejects with', async () => {
+    const { built, stderr } = program();
+    const err = await rejection(
+      built.parseAsync(['artist-royalties', 'account', secret, '--token', secret], {
+        from: 'user',
+      }),
+    );
+    expect(err.exitCode).toBe(1);
+    expect(err.message).not.toContain(secret);
+    expect(stderr.text).not.toContain(secret);
+  });
+
+  it('a parse of a node argv masks a --token value the same way', async () => {
+    const { built, stderr } = program();
+    const err = await rejection(
+      built.parseAsync([
+        'node',
+        'labelgrid',
+        'artist-royalties',
+        'account',
+        secret,
+        '--token',
+        secret,
+      ]),
+    );
+    expect(err.exitCode).toBe(1);
+    expect(err.message).not.toContain(secret);
+    expect(stderr.text).not.toContain(secret);
+  });
+
+  it('a parse with no argument reads process.argv', async () => {
+    const saved = process.argv;
+    process.argv = ['node', 'labelgrid', 'artist-royalties', 'account', secret, '--token', secret];
+    try {
+      const { built, stderr } = program();
+      const err = await rejection(built.parseAsync());
+      expect(err.exitCode).toBe(1);
+      expect(err.message).not.toContain(secret);
+      expect(stderr.text).not.toContain(secret);
+    } finally {
+      process.argv = saved;
+    }
+  });
+
+  it("a second parse still masks the first parse's token", async () => {
+    const first = 'first-credential-01';
+    const { built, stderr } = program();
+    await built.parseAsync(['auth', 'logout', '--token', first], { from: 'user' });
+    const err = await rejection(
+      built.parseAsync(['artist-royalties', 'account', first, '--token', secret], {
+        from: 'user',
+      }),
+    );
+    expect(err.message).not.toContain(first);
+    expect(err.message).not.toContain(secret);
+    expect(stderr.text).not.toContain(first);
+    expect(stderr.text).not.toContain(secret);
+  });
 });
 
 describe('unexpected-error output is scrubbed', () => {
@@ -421,6 +590,38 @@ describe('unexpected-error output is scrubbed', () => {
     // The argv (with the token) and trailing stderr are dropped.
     expect(r.stderr).not.toContain('add-generic-password');
     expect(r.stderr).not.toContain('extra stderr line');
+    expect(r.stderr).not.toContain(TEST_TOKEN);
+  });
+
+  it('a token with a line break leaves no part of itself in the error line', async () => {
+    const token = 'tok-first-part\nsecond-part-123456';
+    const r = await run(['auth', 'whoami'], {
+      env: { LABELGRID_API_TOKEN: token },
+      createClient: () => {
+        throw new Error(`refused for ${token}`);
+      },
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNEXPECTED_ERROR:');
+    expect(r.stderr).not.toContain('tok-first-part');
+  });
+
+  it('the env token is still masked when the environment changed while the command ran', async () => {
+    const env: NodeJS.ProcessEnv = { LABELGRID_API_TOKEN: TEST_TOKEN };
+    const { client } = makeStubClient();
+    const r = await run(['auth', 'whoami'], {
+      env,
+      createClient: () =>
+        ({
+          ...client,
+          get: async () => {
+            Reflect.deleteProperty(env, 'LABELGRID_API_TOKEN');
+            throw new Error(`refused for ${TEST_TOKEN}`);
+          },
+        }) as typeof client,
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('UNEXPECTED_ERROR:');
     expect(r.stderr).not.toContain(TEST_TOKEN);
   });
 
