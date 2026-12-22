@@ -290,6 +290,10 @@ describe('get_analytics_availability', () => {
     expect(desc).toContain('platform_cadence');
     expect(desc).toContain('availability');
   });
+
+  it('points get_analytics callers to it first', () => {
+    expect(byName('get_analytics_availability').description).toContain('before get_analytics');
+  });
 });
 
 describe('get_analytics_rankings', () => {

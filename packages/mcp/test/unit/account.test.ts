@@ -58,6 +58,13 @@ describe('account toolset shape', () => {
     expect(revoke.annotations.destructiveHint).toBe(true);
     expect(revoke.annotations.idempotentHint).toBe(true);
   });
+
+  it('get_account keeps the confirm-the-account instruction and the profile contents', () => {
+    const desc = byName('get_account').description;
+    expect(desc).toContain('confirm which account your API token belongs to');
+    expect(desc).toContain('submission limit/quota');
+    expect(desc).toContain('terms-acceptance');
+  });
 });
 
 describe('get_account view routing', () => {

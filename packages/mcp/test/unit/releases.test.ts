@@ -250,6 +250,44 @@ describe('get_release_review', () => {
     );
     expect('data' in r && r.data).toEqual(payload);
   });
+
+  it('the detailed quality report keeps checks_in_progress, stale and hold; the concise one does not', async () => {
+    const body = () => ({
+      data: {
+        issues: [{ id: '4', code: 'artwork.low-resolution', level: 'blocking' }],
+        report: { checks_in_progress: false, stale: false, hold: true },
+      },
+    });
+    const detailed = await byName('get_release_review').handler(
+      { release_id: 77, view: 'quality_report', response_format: 'detailed' },
+      harness(body()).ctx,
+    );
+    const full = ('data' in detailed ? detailed.data : null) as {
+      data: { issues: Record<string, unknown>[]; report: Record<string, unknown> };
+    };
+    expect(full.data.report).toEqual(body().data.report);
+    expect(full.data.issues[0]).toMatchObject({
+      id: '4',
+      code: 'artwork.low-resolution',
+      level: 'blocking',
+    });
+
+    const concise = await byName('get_release_review').handler(
+      { release_id: 77, view: 'quality_report' },
+      harness(body()).ctx,
+    );
+    const short = ('data' in concise ? concise.data : null) as {
+      data: { issues: Record<string, unknown>[]; report?: Record<string, unknown> };
+    };
+    expect(short.data.issues[0]).toMatchObject({
+      id: '4',
+      code: 'artwork.low-resolution',
+      level: 'blocking',
+    });
+    for (const key of ['checks_in_progress', 'stale', 'hold']) {
+      expect(short.data.report ?? {}).not.toHaveProperty(key);
+    }
+  });
 });
 
 describe('get_release_review view documents', () => {
@@ -311,6 +349,27 @@ describe('get_release_review view documents', () => {
     );
     const data = ('data' in r ? r.data : null) as Record<string, unknown>;
     expect(data.data).toEqual([row]);
+  });
+
+  it('the documents view keeps verdict, verdict_reason and track_ids of each document', async () => {
+    const { tracks: _tracks, ...rest } = doc(9, 0);
+    const row = {
+      ...rest,
+      track_ids: [1000],
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
+    };
+    const { ctx } = harness({ data: [row], upload });
+    const r = await byName('get_release_review').handler(
+      { release_id: 55, view: 'documents' },
+      ctx,
+    );
+    const data = ('data' in r ? r.data : null) as { data: Record<string, unknown>[] };
+    expect(data.data[0]).toMatchObject({
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
+      track_ids: [1000],
+    });
   });
 
   it('keeps 20 summary documents of 200 track ids each under the result limit', async () => {
@@ -1034,5 +1093,13 @@ describe('add_review_issue_note', () => {
       /Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues \(response_format detailed\) with the notes seen before it, and do not resend if unsure/,
     );
     expect(tool.inputShape.note.description).toBe('The note text, 10 to 2,000 characters.');
+  });
+
+  it('during a hold counts an unobserved note as in only when the issue level changed to answered', () => {
+    const desc = byName('add_review_issue_note').description;
+    expect(desc).toContain(
+      'During a hold no read lists notes: the note is in only if the issue level changed to answered after the call.',
+    );
+    expect(desc).toMatch(/do not resend if unsure\. During a hold no read lists notes/);
   });
 });

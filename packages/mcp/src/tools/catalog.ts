@@ -154,7 +154,7 @@ const updateCatalogItem: ToolDef = {
   title: 'Update a catalog item',
   description:
     'Update a catalog entity: supply only the fields to change in `fields` (same field sets as create_catalog_item). ' +
-    'Once a release is submitted or distributed, some release and track fields are locked — changing one returns a 403 with code RELEASE_LOCKED_FIELDS naming exactly which fields cannot change.',
+    'Once a release is submitted or distributed, some release and track fields are locked — changing one returns a 403 with code RELEASE_LOCKED_FIELDS naming them.',
   inputShape: {
     entity: entityArg,
     id: idArg,
@@ -179,7 +179,7 @@ const deleteCatalogItem: ToolDef = {
     `Delete a catalog entity. The API refuses deletes that would orphan data — ${entityDoc(
       (s) => s.deleteNote,
     )}` +
-    ` \`replace_with\` — ${REPLACEMENT_ENTITY_LIST} only — is the id inheriting those credits; a 422 REPLACEMENT_UNAVAILABLE means nothing was deleted.`,
+    ` \`replace_with\` is ${REPLACEMENT_ENTITY_LIST} only; a 422 REPLACEMENT_UNAVAILABLE means nothing was deleted.`,
   inputShape: {
     entity: entityArg,
     id: idArg,

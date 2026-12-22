@@ -499,6 +499,15 @@ describe('delete_catalog_item', () => {
     expect(desc).toContain('writer and publisher only');
     expect(desc).toContain('REPLACEMENT_UNAVAILABLE');
   });
+
+  it('keeps what replace_with does and the locked-fields refusal', () => {
+    expect(byName('delete_catalog_item').inputShape.replace_with.description).toContain(
+      'takes over every credit',
+    );
+    expect(byName('update_catalog_item').description).toContain(
+      'returns a 403 with code RELEASE_LOCKED_FIELDS',
+    );
+  });
 });
 
 describe('upload_image', () => {

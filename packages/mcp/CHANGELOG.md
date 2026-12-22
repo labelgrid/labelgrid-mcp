@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   view.
 - `confirm_review` says how to find a blocker by id, when a note clears it,
   and to refresh the quality report after a fix.
+- `distribute_release` says `insufficient_reasons` also count track licenses,
+  whose verdict no read shows, and copies of an insufficient file, to ask for
+  a corrected file when no listed document explains them, and to replace a
+  license with `manage_track_license` `update` only when `missing` lists
+  `track_license`; `add_review_issue_note` says how an unobserved note is
+  checked during a hold; `confirm_review` says to stop when the refresh is
+  refused or the hold has ended, to wait for the refreshed report and to match
+  the blocker by `code`.
+- Shorter descriptions for `get_account`, `list_reference_data`,
+  `list_webhooks`, `manage_webhook`, `query_artificial_streaming`,
+  `manage_release_links`, `query_financials`, `delete_catalog_item`,
+  `update_catalog_item`, `manage_track_license`, `get_analytics`,
+  `upload_asset`, `delete_asset` and `download_statement`; no rule changes.
 
 ### Fixed
 
