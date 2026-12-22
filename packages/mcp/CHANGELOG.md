@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `download_statement` `format: 'csv'` requires `save_to_path`, ending in
+  `.zip`. It no longer returns the export's status or download link inline; the
+  file is saved to `save_to_path`.
+- `download_statement` `format: 'csv'` takes `invoice_number`, or `start_date`
+  with `end_date`, and refuses any other combination.
+
 ### Fixed
 
+- `download_statement` `format: 'csv'` saves the export as a ZIP instead of
+  writing the API's export-status answer as the file. The export covers whole
+  calendar months, and the ZIP can hold several CSV files or a no-data note.
+  While the export is being built the tool returns `export_status: 'pending'`
+  and writes nothing.
+- `download_statement` `format: 'invoice_pdf'` writes a file only from a status
+  200 `application/pdf` answer that starts with the PDF signature and has the
+  PDF end marker in its last 1024 bytes, and writes nothing when the save
+  directory changes during the download.
 - The error for an unknown resource masks the configured API token also when
   the URI held it with a tab or line break, with a literal percent escape, or
   lower-cased as its scheme or host.

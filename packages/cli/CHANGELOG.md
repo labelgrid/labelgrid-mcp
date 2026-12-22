@@ -20,11 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be a status 200 application/pdf answer whose bytes start with %PDF- and hold
   %%EOF in their last 1024 bytes; anything else fails and an existing file is
   kept.
-- download --statement --type csv no longer writes the API's export-status
-  answer into the output file. The API answers that route with an export status
-  and a link, not a CSV file, so the command fails with DOWNLOAD_FAILED and an
-  existing file is kept; it cannot deliver a statement CSV until the export can
-  be collected.
+- download --statement --type csv saves the export of the statement's whole
+  calendar month as a ZIP, which can hold several CSV files or a no-data note.
+  --out must end in .zip. While the export is being built the command exits 1
+  with EXPORT_PENDING and writes nothing; run it again in a few minutes. The
+  file must start and end as a ZIP does; anything else fails and an existing
+  file is kept.
 - review upload-document sends nothing unless its idempotency key line was shown
   unmasked and stderr confirmed it (KEY_NOT_SHOWN); under --json the error
   reaches stdout even when stderr cannot be written.
@@ -35,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an account expense's preview names its release.
 - review upload-document says when the answer comes from an earlier upload with
   the same idempotency key and this one stored nothing new: `replayed: true` and
-  a note come with the record, which stays under `data`, or with the receipt
-  when the record is not returned.
+  a note come with the record, which stays under `data`; when the record is not
+  returned they come with the `--json` receipt, and the plain-text receipt line
+  carries the note.
 
 ## [0.6.0] - 2026-12-20
 

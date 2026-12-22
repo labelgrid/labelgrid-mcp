@@ -1,28 +1,30 @@
 /**
- * `labelgrid download` — two modes:
+ * `labelgrid download` — three modes:
  *   --track <id> --type audio_16|audio_24|audio_32|preview_full|preview_clip:
  *     asks the API for a signed download URL, then fetches the bytes from it
  *     directly (the signed URL is the credential — no auth header is sent).
  *     Redirects are not followed, and only a 200 with a non-empty body is
  *     saved.
- *   --statement <invoice> --type invoice|csv: an authenticated raw GET of the
- *     invoice PDF or the statement line items (CSV). An invoice is saved only
- *     from an application/pdf answer that starts with %PDF- and holds %%EOF in
- *     its last 1024 bytes. A csv is saved only from a text/csv answer; the API
- *     answers with an export status instead, so csv cannot deliver a file until
- *     that export can be collected.
- * Both write to --out with the wx-exclusive/absolute-path discipline
+ *   --statement <invoice> --type invoice: an authenticated raw GET of the
+ *     invoice PDF, saved only from an application/pdf answer that starts with
+ *     %PDF- and holds %%EOF in its last 1024 bytes.
+ *   --statement <invoice> --type csv: asks the API for the export once. While
+ *     it is being built the command ends with EXPORT_PENDING; once it is
+ *     finished the ZIP is fetched from its signed link, as for a track, and
+ *     saved as delivered.
+ * All write to --out with the wx-exclusive/absolute-path discipline
  * (overwrite requires --force).
  */
 
+import { lstat } from 'node:fs/promises';
 import type { ApiError } from '@labelgrid/core';
 import type { Command } from 'commander';
 import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
-import { streamDownload, validateOutPath } from '../downloads.js';
+import { fileExistsError, streamDownload, validateOutPath } from '../downloads.js';
 import { printData } from '../output.js';
 import { makeProgress } from '../progress.js';
-import { failWith, requireRecordRef, runApi } from '../run.js';
+import { fail, failWith, requireRecordRef, runApi } from '../run.js';
 
 /** Reads a numeric Content-Length off a response, or undefined when absent. */
 function contentLength(res: Response): number | undefined {
@@ -46,6 +48,11 @@ export const PDF_SIGNATURE = Buffer.from('%PDF-', 'latin1');
 /** The end marker of a PDF. */
 export const PDF_TRAILER = Buffer.from('%%EOF', 'latin1');
 
+/** The bytes a ZIP with at least one entry starts with. */
+const ZIP_SIGNATURE = Buffer.from('PK\x03\x04', 'latin1');
+/** The start of the end record of a ZIP. */
+const ZIP_TRAILER = Buffer.from('PK\x05\x06', 'latin1');
+
 /**
  * The `download_url` of a mint response when it is an http(s) URL, else
  * undefined. A 204 (no body), a missing or non-string field, or another scheme
@@ -64,11 +71,27 @@ export function usableDownloadUrl(data: unknown): string | undefined {
   return protocol === 'https:' || protocol === 'http:' ? url : undefined;
 }
 
-/** The error for a mint response without a usable link (never echoes the URL). */
-export function downloadUrlInvalid(): ApiError {
+/**
+ * The `uri` of a finished export when it is an https URL without a user name or
+ * password, else undefined.
+ */
+function exportLink(data: unknown): string | undefined {
+  if (data === null || typeof data !== 'object') return undefined;
+  const uri = (data as { uri?: unknown }).uri;
+  if (typeof uri !== 'string') return undefined;
+  try {
+    const { protocol, username, password } = new URL(uri);
+    return protocol === 'https:' && username === '' && password === '' ? uri : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The error for a response without a usable link in `field` (never echoes the URL). */
+export function downloadUrlInvalid(field = 'download_url'): ApiError {
   return {
     code: 'DOWNLOAD_URL_INVALID',
-    message: 'The download response did not contain a usable download_url.',
+    message: `The download response did not contain a usable ${field}.`,
     status: 0,
   };
 }
@@ -102,7 +125,8 @@ async function downloadTrackAsset(
 /**
  * Fetches a signed storage URL (the URL is the credential, so no auth header is
  * sent) and streams it to `outPath`. A redirect is not followed, so a 3xx is a
- * non-200 like any other. Only a 200 with at least one byte is a download;
+ * non-200 like any other. Only a 200 with at least one byte is a download, and
+ * with `checks` the file must also hold the given signature and trailer;
  * anything else is an error and nothing is written. No message printed here
  * contains the URL or a stream's own error text. Prints `{ saved_to, bytes }`
  * on success.
@@ -112,6 +136,7 @@ export async function saveSignedDownload(
   url: string,
   outPath: string,
   force: boolean,
+  checks: { signature?: Buffer; trailer?: Buffer } = {},
 ): Promise<void> {
   let res: Response;
   try {
@@ -142,6 +167,8 @@ export async function saveSignedDownload(
   const progress = makeProgress(ctx.out, contentLength(res));
   const written = await streamDownload(outPath, res.body, force, progress.onProgress, {
     requireBytes: true,
+    signature: checks.signature,
+    trailer: checks.trailer,
     sourceError: TRANSFER_STOPPED,
   });
   progress.done();
@@ -213,6 +240,56 @@ export async function saveAuthenticatedDownload(
   printData(ctx.out, { saved_to: outPath, bytes: written.bytes });
 }
 
+/**
+ * Asks once for the csv export at `apiPath` and saves the finished ZIP. An
+ * export that is still being built is EXPORT_PENDING; a wrong --out name and,
+ * without `force`, an existing file are refused before the request.
+ */
+async function downloadStatementExport(
+  ctx: CommandContext,
+  apiPath: string,
+  outPath: string,
+  force: boolean,
+): Promise<void> {
+  if (!outPath.toLowerCase().endsWith('.zip')) {
+    failWith(ctx, {
+      code: 'INVALID_PATH',
+      message: `The statement export is a ZIP, so --out must end in .zip (received: ${outPath}).`,
+      status: 0,
+    });
+  }
+  if (!force) {
+    const found = await lstat(outPath).catch(() => undefined);
+    if (found !== undefined) failWith(ctx, fileExistsError(outPath));
+  }
+  const { result, status } = await ctx.client.exchange<unknown>('GET', apiPath);
+  // A 202 or 409 whose body could not be read keeps its own error.
+  const pending =
+    'error' in result ? status === 409 && result.error.code === 'CONFLICT' : status === 202;
+  if (pending) {
+    fail(ctx, {
+      code: 'EXPORT_PENDING',
+      message: 'The statement export is not ready yet; nothing was written.',
+      status,
+      suggestion: 'Run the same command again in a few minutes.',
+    });
+  }
+  if ('error' in result) failWith(ctx, result.error);
+  if (status !== 200) {
+    failWith(ctx, {
+      code: 'DOWNLOAD_FAILED',
+      message: `The export request answered status ${status}, not 200, so nothing was written.`,
+      status,
+    });
+  }
+  const link = exportLink(result.data);
+  if (link === undefined) failWith(ctx, downloadUrlInvalid('uri'));
+  await saveSignedDownload(ctx, link, outPath, force, {
+    signature: ZIP_SIGNATURE,
+    trailer: ZIP_TRAILER,
+  });
+}
+
 async function downloadStatementFile(
   ctx: CommandContext,
   invoice: string,
@@ -222,9 +299,7 @@ async function downloadStatementFile(
 ): Promise<void> {
   const statement = `/statements/${encodeURIComponent(invoice)}`;
   if (type === 'csv') {
-    await saveAuthenticatedDownload(ctx, `${statement}/csv`, outPath, force, {
-      mediaType: 'text/csv',
-    });
+    await downloadStatementExport(ctx, `${statement}/csv`, outPath, force);
     return;
   }
   await saveAuthenticatedDownload(ctx, `${statement}/invoice`, outPath, force, {
@@ -239,10 +314,7 @@ export function registerDownload(program: Command, resolved: Resolved): void {
     .command('download')
     .description('Download a track audio asset or a statement file to a local path')
     .option('--track <id>', `track download (types: ${Object.keys(TRACK_ASSETS).join('|')})`)
-    .option(
-      '--statement <invoice>',
-      'statement download (types: invoice|csv; csv cannot deliver a file yet)',
-    )
+    .option('--statement <invoice>', 'statement download (types: invoice|csv; csv saves a ZIP)')
     .requiredOption('--type <type>', 'what to download (depends on --track vs --statement)')
     .requiredOption('--out <path>', 'absolute path to write the file to')
     .option('--force', 'overwrite an existing file at --out')

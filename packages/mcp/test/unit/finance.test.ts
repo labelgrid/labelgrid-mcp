@@ -1,18 +1,25 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { type ApiResult, LabelGridClient } from '@labelgrid/core';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../../src/config.js';
+import { buildServer } from '../../src/server.js';
 import { financeTools } from '../../src/tools/finance.js';
 import type { ToolContext, ToolDef } from '../../src/tools/types.js';
 
@@ -186,6 +193,129 @@ describe('query_financials', () => {
   });
 });
 
+const INVOICE = '00000000-0000-4000-8000-000000000001';
+/** The envelope of a ZIP: its signature, a few bytes and an end record. */
+const ZIP = Buffer.concat([
+  Buffer.from('PK\x03\x04', 'latin1'),
+  Buffer.from('test entry'),
+  Buffer.from('PK\x05\x06', 'latin1'),
+  Buffer.alloc(18),
+]);
+const ZIP_END = ZIP.subarray(ZIP.length - 22);
+const LINK = 'https://files.example.test/export.zip?signature=signed-value';
+
+function typed(body: BodyInit | null, contentType: string, status = 200): Response {
+  return new Response(body, { status, headers: { 'Content-Type': contentType } });
+}
+
+/** The API's answer once an export is finished. */
+function ready(uri: string = LINK): Response {
+  return typed(JSON.stringify({ filename: 'a.zip', uri, context: 'cached' }), 'application/json');
+}
+
+/** Sends storage requests to `storage` and every other request to `api`. */
+function route(
+  api: () => Response,
+  storage: () => Response | Promise<Response> = () => new Response(ZIP),
+): Responder {
+  return async (url) => (new URL(url).host === 'files.example.test' ? storage() : api());
+}
+
+/** A new empty directory under `parent`, as its real path. */
+function emptyDir(parent: string): string {
+  return realpathSync(mkdtempSync(join(parent, 'case-')));
+}
+
+/** Calls download_statement through a server and an in-memory client. */
+async function callDownload(
+  args: Record<string, unknown>,
+  responder: Responder,
+  downloadDir: string,
+) {
+  const fetchFn = vi.fn(responder);
+  const config: Config = {
+    baseUrl: 'https://api.example.test/api/public',
+    token: 'tok-test-value-abc123',
+    setupMode: false,
+    writes: true,
+    fullWrites: true,
+    expenseCommits: false,
+    toolsets: null,
+    downloadDir,
+  };
+  const apiClient = new LabelGridClient({
+    baseUrl: config.baseUrl,
+    token: config.token,
+    fetchFn: fetchFn as unknown as typeof fetch,
+    version: 't',
+  });
+  const server = buildServer(config, apiClient, financeTools);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const result = await client.callTool({ name: 'download_statement', arguments: args });
+    const text = (result.content as { text: string }[])[0].text;
+    const body = JSON.parse(text) as Record<string, unknown> & {
+      error?: { code: string; message: string; status: number };
+    };
+    return { isError: result.isError === true, body, text, fetchFn };
+  } finally {
+    await client.close();
+  }
+}
+
+/** A body that hands over `file` on its first read and records reads and a cancel. */
+function recordingBody(file: Uint8Array) {
+  const seen = { pulls: 0, cancelled: false };
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        seen.pulls += 1;
+        controller.enqueue(new Uint8Array(file));
+        controller.close();
+      },
+      cancel() {
+        seen.cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { seen, body };
+}
+
+/** A save directory that `swap` replaces with a symlink to a directory outside `root`. */
+function swappableDir(parent: string) {
+  const root = emptyDir(parent);
+  const outside = emptyDir(parent);
+  const inside = join(root, 'inside');
+  mkdirSync(inside);
+  const swap = () => {
+    renameSync(inside, join(root, 'moved'));
+    symlinkSync(outside, inside);
+  };
+  return { root, inside, outside, swap };
+}
+
+/** A body that fails before it delivers a byte. */
+function failingBody(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error('connection reset'));
+    },
+  });
+}
+
+/** Whether a partial download in `saveDir` holds bytes, waiting up to two seconds for it. */
+async function partialHasBytes(saveDir: string): Promise<boolean> {
+  for (let i = 0; i < 200; i++) {
+    const partial = readdirSync(saveDir).find((f) => f.includes('.partial-'));
+    if (partial !== undefined && statSync(join(saveDir, partial)).size > 0) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return false;
+}
+
 describe('download_statement format=csv', () => {
   let dir: string;
   beforeAll(() => {
@@ -195,55 +325,339 @@ describe('download_statement format=csv', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const csvResponder: Responder = async () => new Response('a,b\n1,2\n', { status: 200 });
+  const csvResponder: Responder = route(() => ready());
+  const byInvoice = { invoice_number: INVOICE };
+  const byRange = { start_date: '2026-01-01', end_date: '2026-01-31' };
 
-  it('selects the per-invoice CSV path when invoice_number is given', async () => {
-    const { fetchFn, ctx } = harness(csvResponder);
-    await byName('download_statement').handler({ format: 'csv', invoice_number: 'INV-9' }, ctx);
-    expect(lastUrl(fetchFn)).toContain('/statements/INV-9/csv');
-  });
-
-  it('selects the export CSV path with date range when no invoice_number', async () => {
-    const { fetchFn, ctx } = harness(csvResponder);
-    await byName('download_statement').handler(
-      { format: 'csv', start_date: '2026-01-01', end_date: '2026-01-31' },
-      ctx,
+  /** Asks for the csv of one statement, saved to `statement.zip` in an empty directory. */
+  async function csvCall(
+    responder: Responder,
+    selectors: Record<string, unknown> = byInvoice,
+    saveDir: string = emptyDir(dir),
+  ) {
+    const savePath = join(saveDir, 'statement.zip');
+    const r = await callDownload(
+      { format: 'csv', ...selectors, save_to_path: savePath },
+      responder,
+      saveDir,
     );
-    const url = lastUrl(fetchFn);
-    expect(url).toContain('/statements/export/csv');
-    expect(url).toContain('start_date=2026-01-01');
-    expect(url).toContain('end_date=2026-01-31');
-  });
-
-  /** The canonical (realpath-resolved parent) form of a save path. */
-  function canonical(p: string): string {
-    return join(realpathSync(dirname(p)), basename(p));
+    return { ...r, saveDir, savePath };
   }
 
-  it('writes the CSV to an absolute save_to_path and reports the canonical bytes', async () => {
-    const { ctx } = harness(csvResponder);
-    const savePath = join(dir, 'out.csv');
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9', save_to_path: savePath },
-      ctx,
+  it.each<[string, Record<string, unknown>, string, Record<string, string>]>([
+    ['one statement', byInvoice, `/statements/${INVOICE}/csv`, {}],
+    ['a date range', byRange, '/statements/export/csv', byRange],
+  ])('a finished export is saved as the ZIP: %s', async (_what, selectors, path, query) => {
+    const { isError, body, text, fetchFn, saveDir, savePath } = await csvCall(
+      csvResponder,
+      selectors,
     );
-    expect(existsSync(savePath)).toBe(true);
-    expect(readFileSync(savePath, 'utf8')).toBe('a,b\n1,2\n');
-    const d = data(r) as { saved_to: string; bytes: number };
-    // saved_to is the realpath-resolved canonical path (F3).
-    expect(d.saved_to).toBe(canonical(savePath));
-    expect(d.bytes).toBe(8);
-    // No temp sibling is left behind.
-    expect(readdirSync(dir).some((f) => f.includes('.partial-'))).toBe(false);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(isError).toBe(false);
+    expect(body).toEqual({ export_status: 'ready', saved_to: savePath, bytes: ZIP.length });
+    expect(readFileSync(savePath).equals(ZIP)).toBe(true);
+    expect(readdirSync(saveDir)).toEqual(['statement.zip']);
+    const [api, storage] = fetchFn.mock.calls;
+    const url = new URL(api[0]);
+    expect(url.pathname.endsWith(path)).toBe(true);
+    expect(Object.fromEntries(url.searchParams)).toEqual(query);
+    expect(storage[0]).toBe(LINK);
+    expect(storage[1].headers).toBeUndefined();
+    expect(storage[1].redirect).toBe('manual');
+    expect(text).not.toContain('signed-value');
   });
 
-  it('reports the canonical write path when the parent is a symlink (F3)', async () => {
+  const queued = () =>
+    typed('{"message":"server text","lockname":"lock-value"}', 'application/json', 202);
+  const running = () => typed('{"message":"server text"}', 'application/json', 409);
+
+  it.each<[string, () => Response, Record<string, unknown>]>([
+    ['queued, one statement', queued, byInvoice],
+    ['queued, a date range', queued, byRange],
+    ['already running, one statement', running, byInvoice],
+    ['already running, a date range', running, byRange],
+  ])(
+    'an export that is not ready is a pending result, not an error, and writes nothing: %s',
+    async (_what, answer, selectors) => {
+      const { isError, body, text, fetchFn, saveDir } = await csvCall(route(answer), selectors);
+      expect(isError).toBe(false);
+      expect(body).toEqual({
+        export_status: 'pending',
+        message:
+          'The export is not ready yet; nothing was written. Make the same call again in a few minutes. If it is still pending after three calls a few minutes apart, stop and tell the user.',
+      });
+      expect(text).not.toContain('server text');
+      expect(text).not.toContain('lock-value');
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(readdirSync(saveDir)).toEqual([]);
+    },
+  );
+
+  it('csv without save_to_path is INVALID_SELECTOR and sends nothing', async () => {
+    const { isError, body, fetchFn } = await callDownload(
+      { format: 'csv', ...byInvoice },
+      csvResponder,
+      emptyDir(dir),
+    );
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('INVALID_SELECTOR');
+    expect(body.error?.message).toContain('save_to_path');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('a csv save_to_path that does not end in .zip is INVALID_PATH and sends nothing', async () => {
+    const saveDir = emptyDir(dir);
+    const { isError, body, fetchFn } = await callDownload(
+      { format: 'csv', ...byInvoice, save_to_path: join(saveDir, 'out.csv') },
+      csvResponder,
+      saveDir,
+    );
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('INVALID_PATH');
+    expect(body.error?.message).toContain('.zip');
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it.each<[string, () => Response]>([
+    ['no fields', () => typed('{}', 'application/json')],
+    ['a uri that is not text', () => typed('{"uri":5}', 'application/json')],
+    ['an ftp uri', () => ready('ftp://files.example.test/signed-value')],
+    ['an http uri', () => ready(LINK.replace('https:', 'http:'))],
+    ['a uri with a user name', () => ready('https://user:signed-value@files.example.test/a.zip')],
+    [
+      'the link in another field',
+      () => typed(JSON.stringify({ download_url: LINK }), 'application/json'),
+    ],
+    ['an empty body', () => typed('', 'application/json')],
+    ['a text/csv body', () => typed('a,b', 'text/csv')],
+    [
+      'JSON cut inside the link',
+      () => typed(`{"filename":"a.zip","uri":"${LINK}`, 'application/json'),
+    ],
+  ])('a csv answer without a usable link is DOWNLOAD_URL_INVALID: %s', async (_what, answer) => {
+    const { isError, body, text, fetchFn, saveDir } = await csvCall(route(answer));
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('DOWNLOAD_URL_INVALID');
+    expect(text).not.toContain('signed-value');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it.each<[string, string, () => Response]>([
+    ['an expired link', 'DOWNLOAD_FAILED', () => new Response('expired', { status: 403 })],
+    [
+      'a redirect',
+      'DOWNLOAD_FAILED',
+      () => new Response(null, { status: 302, headers: { Location: `${LINK}&next=1` } }),
+    ],
+    ['part of the file', 'DOWNLOAD_FAILED', () => new Response(ZIP, { status: 206 })],
+    ['no bytes', 'EMPTY_DOWNLOAD', () => new Response('')],
+    [
+      'the wrong start',
+      'DOWNLOAD_FAILED',
+      () => new Response(Buffer.concat([Buffer.from('<html>'), ZIP_END])),
+    ],
+    [
+      'no end record',
+      'DOWNLOAD_FAILED',
+      () => new Response(ZIP.subarray(0, ZIP.length - ZIP_END.length)),
+    ],
+    [
+      'a request that fails',
+      'NETWORK_ERROR',
+      () => {
+        throw new TypeError(`fetch failed for ${LINK}`);
+      },
+    ],
+    [
+      'a request that times out',
+      'TIMEOUT',
+      () => {
+        throw new DOMException(`timed out: ${LINK}`, 'TimeoutError');
+      },
+    ],
+  ])('a storage answer that is not a whole ZIP writes nothing: %s', async (_what, code, answer) => {
+    const { isError, body, text, fetchFn, saveDir } = await csvCall(route(() => ready(), answer));
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe(code);
+    expect(text).not.toContain('signed-value');
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it('a save directory swapped while storage answers is INVALID_PATH and the body is not read', async () => {
+    const { root, inside, outside, swap } = swappableDir(dir);
+    const { seen, body: zip } = recordingBody(ZIP);
+    const { isError, body, fetchFn } = await callDownload(
+      { format: 'csv', ...byInvoice, save_to_path: join(inside, 'statement.zip') },
+      route(
+        () => ready(),
+        () => {
+          swap();
+          return new Response(zip);
+        },
+      ),
+      root,
+    );
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('INVALID_PATH');
+    expect(readdirSync(outside)).toEqual([]);
+    expect(seen).toEqual({ pulls: 0, cancelled: true });
+  });
+
+  it('an existing file is refused before any csv request', async () => {
+    const saveDir = emptyDir(dir);
+    writeFileSync(join(saveDir, 'statement.zip'), 'old statement');
+    const { isError, body, fetchFn, savePath } = await csvCall(csvResponder, byInvoice, saveDir);
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('FILE_EXISTS');
+    expect(readFileSync(savePath, 'utf8')).toBe('old statement');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('a csv save_to_path outside the download directory is refused before any request', async () => {
+    const { isError, body, fetchFn } = await callDownload(
+      { format: 'csv', ...byInvoice, save_to_path: join(emptyDir(dir), 'statement.zip') },
+      csvResponder,
+      emptyDir(dir),
+    );
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('DOWNLOAD_DIR_NOT_ALLOWED');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, string, () => Response]>([
+    [
+      'the body fails after a 202',
+      'NETWORK_ERROR',
+      () => new Response(failingBody(), { status: 202 }),
+    ],
+    [
+      'the body fails after a 409',
+      'NETWORK_ERROR',
+      () => new Response(failingBody(), { status: 409 }),
+    ],
+    [
+      'an oversized 409',
+      'RESPONSE_TOO_LARGE',
+      () =>
+        new Response('{"message":"server text"}', {
+          status: 409,
+          headers: { 'Content-Length': '10000001' },
+        }),
+    ],
+  ])('a csv answer that could not be read keeps its own error: %s', async (_what, code, answer) => {
+    const { isError, body, fetchFn, saveDir } = await csvCall(route(answer));
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe(code);
+    expect(body).not.toHaveProperty('export_status');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it('a 409 with its own error code is that error, not pending', async () => {
+    const { isError, body, fetchFn, saveDir } = await csvCall(
+      route(() =>
+        typed(
+          '{"error_code":"EXPORT_UNAVAILABLE","message":"server text"}',
+          'application/json',
+          409,
+        ),
+      ),
+    );
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('EXPORT_UNAVAILABLE');
+    expect(body).not.toHaveProperty('export_status');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it('a transfer that stops after bytes were written leaves no file', async () => {
+    const saveDir = emptyDir(dir);
+    let sawBytes = false;
+    let pulls = 0;
+    const stopping = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            pulls += 1;
+            if (pulls === 1) {
+              controller.enqueue(new Uint8Array(ZIP.subarray(0, 8)));
+              return;
+            }
+            sawBytes = await partialHasBytes(saveDir);
+            controller.error(new Error(`connection reset for ${LINK}`));
+          },
+        }),
+      );
+    const { isError, body, text } = await csvCall(
+      route(() => ready(), stopping),
+      byInvoice,
+      saveDir,
+    );
+    expect(sawBytes).toBe(true);
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('DOWNLOAD_FAILED');
+    expect(text).not.toContain('signed-value');
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it('a second csv save to the same path is refused without a request', async () => {
+    const saveDir = emptyDir(dir);
+    const first = await csvCall(csvResponder, byInvoice, saveDir);
+    expect(first.body.export_status).toBe('ready');
+    const second = await csvCall(csvResponder, byInvoice, saveDir);
+    expect(second.isError).toBe(true);
+    expect(second.body.error?.code).toBe('FILE_EXISTS');
+    expect(second.fetchFn).not.toHaveBeenCalled();
+    expect(readFileSync(second.savePath).equals(ZIP)).toBe(true);
+  });
+
+  it('a csv path taken during the transfer is FILE_EXISTS and is kept', async () => {
+    const saveDir = emptyDir(dir);
+    const taken = join(saveDir, 'statement.zip');
+    const { isError, body, fetchFn } = await csvCall(
+      route(
+        () => ready(),
+        () => {
+          writeFileSync(taken, 'written meanwhile');
+          return new Response(ZIP);
+        },
+      ),
+      byInvoice,
+      saveDir,
+    );
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('FILE_EXISTS');
+    expect(readFileSync(taken, 'utf8')).toBe('written meanwhile');
+    expect(readdirSync(saveDir)).toEqual(['statement.zip']);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['none', {}],
+    ['an invoice with both dates', { ...byInvoice, ...byRange }],
+    ['a start date only', { start_date: byRange.start_date }],
+    ['an end date only', { end_date: byRange.end_date }],
+    ['a blank invoice', { invoice_number: '' }],
+    ['a blank invoice with both dates', { invoice_number: '', ...byRange }],
+  ])('csv takes exactly one complete selector: %s', async (_what, selectors) => {
+    const { isError, body, fetchFn, saveDir } = await csvCall(csvResponder, selectors);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('INVALID_SELECTOR');
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it('reports the canonical write path when the parent is a symlink', async () => {
     const realDir = mkdtempSync(join(dir, 'real-'));
     const linkDir = join(dir, 'via-link');
     symlinkSync(realDir, linkDir);
     // Allow-list the parent so the symlinked path is permitted.
     const { ctx } = harness(csvResponder, realpathSync(dir));
-    const savePath = join(linkDir, 'out.csv');
+    const savePath = join(linkDir, 'out.zip');
     const r = await byName('download_statement').handler(
       { format: 'csv', invoice_number: 'INV-9', save_to_path: savePath },
       ctx,
@@ -251,37 +665,14 @@ describe('download_statement format=csv', () => {
     const d = data(r) as { saved_to: string; bytes: number };
     // The file lands at (and is reported at) the resolved real directory, not the
     // caller-supplied symlinked path.
-    expect(d.saved_to).toBe(join(realpathSync(realDir), 'out.csv'));
-    expect(readFileSync(join(realDir, 'out.csv'), 'utf8')).toBe('a,b\n1,2\n');
-  });
-
-  it('leaves no file and no temp sibling when the download fails mid-stream (F2)', async () => {
-    const failDir = mkdtempSync(join(dir, 'midfail-'));
-    // A body that yields a chunk then errors mid-stream.
-    const failingBody = () =>
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(new Uint8Array([1, 2, 3]));
-          controller.error(new Error('connection reset mid-stream'));
-        },
-      });
-    const { ctx } = harness(async () => new Response(failingBody(), { status: 200 }));
-    const savePath = join(failDir, 'partial.csv');
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9', save_to_path: savePath },
-      ctx,
-    );
-    expect(isErr(r)).toBe(true);
-    if (isErr(r)) expect(r.error.code).toBe('WRITE_FAILED');
-    // No file at the destination, and no temp sibling left behind.
-    expect(existsSync(savePath)).toBe(false);
-    expect(readdirSync(failDir)).toEqual([]);
+    expect(d.saved_to).toBe(join(realpathSync(realDir), 'out.zip'));
+    expect(readFileSync(join(realDir, 'out.zip')).equals(ZIP)).toBe(true);
   });
 
   it('rejects a relative save_to_path without any HTTP call', async () => {
     const { fetchFn, ctx } = harness(csvResponder);
     const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9', save_to_path: 'relative/out.csv' },
+      { format: 'csv', invoice_number: 'INV-9', save_to_path: 'relative/out.zip' },
       ctx,
     );
     expect(isErr(r)).toBe(true);
@@ -291,148 +682,26 @@ describe('download_statement format=csv', () => {
   it('rejects a save_to_path whose parent directory does not exist', async () => {
     const { fetchFn, ctx } = harness(csvResponder);
     const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9', save_to_path: join(dir, 'nope', 'out.csv') },
+      { format: 'csv', invoice_number: 'INV-9', save_to_path: join(dir, 'nope', 'out.zip') },
       ctx,
     );
     expect(isErr(r)).toBe(true);
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
-  it('never overwrites an existing file — returns FILE_EXISTS on the second write', async () => {
-    const { ctx } = harness(csvResponder);
-    const savePath = join(dir, 'exists.csv');
-    const first = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9', save_to_path: savePath },
-      ctx,
-    );
-    expect(isErr(first)).toBe(false);
-    const second = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9', save_to_path: savePath },
-      ctx,
-    );
-    expect(isErr(second)).toBe(true);
-    if (isErr(second)) expect(second.error.code).toBe('FILE_EXISTS');
-    // The failed second write leaves no temp sibling behind.
-    expect(readdirSync(dir).some((f) => f.startsWith(`${basename(savePath)}.partial-`))).toBe(
-      false,
-    );
-  });
-
-  it('returns inline CSV truncated at 100KB with a truncated marker', async () => {
-    const big = `${'x'.repeat(200 * 1024)}`;
-    const { ctx } = harness(async () => new Response(big, { status: 200 }));
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9' },
-      ctx,
-    );
-    const d = data(r) as { content: string; truncated: boolean; bytes: number };
-    expect(d.truncated).toBe(true);
-    expect(d.content.length).toBe(100 * 1024);
-    expect(d.bytes).toBe(200 * 1024);
-  });
-
-  it('a token across the inline CSV cut leaves no part of it', async () => {
-    const secret = 'tok_secret_value_9f3a';
-    const csv = `${'x'.repeat(100 * 1024 - 10)}${secret},tail\n`;
-    const { ctx } = harness(async () => new Response(csv, { status: 200 }));
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-1' },
-      { ...ctx, config: { ...ctx.config, token: secret } },
-    );
-    const d = data(r) as { content: string; truncated: boolean; bytes: number };
-    expect(d.content).not.toContain('tok_secret');
-    expect(d.truncated).toBe(true);
-    expect(d.bytes).toBe(Buffer.byteLength(csv));
-  });
-
-  it('returns inline CSV untruncated when small', async () => {
-    const { ctx } = harness(csvResponder);
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-9' },
-      ctx,
-    );
-    const d = data(r) as { content: string; truncated: boolean };
-    expect(d.truncated).toBe(false);
-    expect(d.content).toBe('a,b\n1,2\n');
-  });
-
   it('passes through a 404 as a structured error', async () => {
     const { ctx } = harness(async () => new Response('{"message":"gone"}', { status: 404 }));
     const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-X' },
+      { format: 'csv', invoice_number: 'INV-X', save_to_path: join(dir, 'nf.zip') },
       ctx,
     );
     expect(isErr(r)).toBe(true);
     if (isErr(r)) expect(r.error.code).toBe('NOT_FOUND');
   });
-
-  it('bounds the inline CSV read: an over-limit Content-Length is RESPONSE_TOO_LARGE', async () => {
-    const { ctx } = harness(
-      async () =>
-        new Response('x', {
-          status: 200,
-          headers: { 'Content-Length': String(11 * 1024 * 1024) },
-        }),
-    );
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-BIG' },
-      ctx,
-    );
-    expect(isErr(r)).toBe(true);
-    if (isErr(r)) {
-      expect(r.error.code).toBe('RESPONSE_TOO_LARGE');
-      expect(r.error.message).toContain('save_to_path');
-    }
-  });
-
-  it('cancels the response body on the too-large Content-Length path (F4)', async () => {
-    let cancelled = false;
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new Uint8Array([1]));
-      },
-      cancel() {
-        cancelled = true;
-      },
-    });
-    const { ctx } = harness(
-      async () =>
-        new Response(body, {
-          status: 200,
-          headers: { 'Content-Length': String(11 * 1024 * 1024) },
-        }),
-    );
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-BIG' },
-      ctx,
-    );
-    expect(isErr(r)).toBe(true);
-    if (isErr(r)) expect(r.error.code).toBe('RESPONSE_TOO_LARGE');
-    expect(cancelled).toBe(true);
-  });
-
-  it('bounds the inline CSV read mid-stream when the body has no Content-Length', async () => {
-    // A ~11MB chunked body (no Content-Length) is aborted mid-stream, never
-    // fully buffered, and returns RESPONSE_TOO_LARGE.
-    const chunk = new Uint8Array(6 * 1024 * 1024);
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(chunk);
-        controller.enqueue(chunk);
-        controller.close();
-      },
-    });
-    const { ctx } = harness(async () => new Response(body, { status: 200 }));
-    const r = await byName('download_statement').handler(
-      { format: 'csv', invoice_number: 'INV-BIG2' },
-      ctx,
-    );
-    expect(isErr(r)).toBe(true);
-    if (isErr(r)) expect(r.error.code).toBe('RESPONSE_TOO_LARGE');
-  });
 });
 
 describe('download_statement format=invoice_pdf', () => {
+  const PDF = Buffer.from('%PDF-1.7\n%test body\n%%EOF\n');
   let dir: string;
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), 'lgmcp-inv-'));
@@ -470,8 +739,7 @@ describe('download_statement format=invoice_pdf', () => {
   });
 
   it('writes the binary PDF to save_to_path', async () => {
-    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
-    const { fetchFn, ctx } = harness(async () => new Response(pdfBytes, { status: 200 }));
+    const { fetchFn, ctx } = harness(async () => typed(PDF, 'application/pdf'));
     const savePath = join(dir, 'invoice.pdf');
     const r = await byName('download_statement').handler(
       { format: 'invoice_pdf', invoice_number: 'INV-1', save_to_path: savePath },
@@ -479,15 +747,17 @@ describe('download_statement format=invoice_pdf', () => {
     );
     expect(lastUrl(fetchFn)).toContain('/statements/INV-1/invoice');
     expect(existsSync(savePath)).toBe(true);
-    expect(new Uint8Array(readFileSync(savePath))).toEqual(pdfBytes);
+    expect(readFileSync(savePath).equals(PDF)).toBe(true);
     const d = data(r) as { saved_to: string; bytes: number };
-    expect(d.bytes).toBe(5);
+    expect(d.bytes).toBe(PDF.length);
   });
 
   it('streams a large PDF body to disk byte-identically', async () => {
     const big = Buffer.alloc(3 * 1024 * 1024);
     for (let i = 0; i < big.length; i++) big[i] = (i * 7) % 256;
-    const { ctx } = harness(async () => new Response(big, { status: 200 }));
+    big.write('%PDF-', 0);
+    big.write('%%EOF', big.length - 5);
+    const { ctx } = harness(async () => typed(big, 'application/pdf'));
     const savePath = join(dir, 'big-invoice.pdf');
     const r = await byName('download_statement').handler(
       { format: 'invoice_pdf', invoice_number: 'INV-9', save_to_path: savePath },
@@ -499,9 +769,8 @@ describe('download_statement format=invoice_pdf', () => {
   });
 
   it('allows a save_to_path inside the download directory', async () => {
-    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
     const inside = mkdtempSync(join(dir, 'inside-'));
-    const { ctx } = harness(async () => new Response(pdfBytes, { status: 200 }), realpathSync(dir));
+    const { ctx } = harness(async () => typed(PDF, 'application/pdf'), realpathSync(dir));
     const r = await byName('download_statement').handler(
       { format: 'invoice_pdf', invoice_number: 'INV-1', save_to_path: join(inside, 'ok.pdf') },
       ctx,
@@ -549,8 +818,7 @@ describe('download_statement format=invoice_pdf', () => {
   });
 
   it('never overwrites an existing PDF — returns FILE_EXISTS on the second write', async () => {
-    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
-    const { ctx } = harness(async () => new Response(pdfBytes, { status: 200 }));
+    const { ctx } = harness(async () => typed(PDF, 'application/pdf'));
     const savePath = join(dir, 'once.pdf');
     const first = await byName('download_statement').handler(
       { format: 'invoice_pdf', invoice_number: 'INV-1', save_to_path: savePath },
@@ -563,6 +831,72 @@ describe('download_statement format=invoice_pdf', () => {
     );
     expect(isErr(second)).toBe(true);
     if (isErr(second)) expect(second.error.code).toBe('FILE_EXISTS');
+  });
+
+  it.each<[string, string, () => Response]>([
+    ['a 204', 'DOWNLOAD_FAILED', () => new Response(null, { status: 204 })],
+    ['part of the file', 'DOWNLOAD_FAILED', () => typed(PDF, 'application/pdf', 206)],
+    ['a PDF sent as text/plain', 'DOWNLOAD_FAILED', () => typed(PDF, 'text/plain')],
+    ['a PDF with no media type', 'DOWNLOAD_FAILED', () => new Response(PDF)],
+    [
+      'bytes without the PDF signature',
+      'DOWNLOAD_FAILED',
+      () => typed('<html>sign in</html>\n%%EOF\n', 'application/pdf'),
+    ],
+    [
+      'a PDF without its end marker',
+      'DOWNLOAD_FAILED',
+      () => typed('%PDF-1.7\ncut', 'application/pdf'),
+    ],
+    ['a null body', 'EMPTY_DOWNLOAD', () => typed(null, 'application/pdf')],
+    ['an empty body', 'EMPTY_DOWNLOAD', () => typed('', 'application/pdf')],
+  ])(
+    'an invoice answer that is not a whole PDF writes nothing: %s',
+    async (_what, code, answer) => {
+      const saveDir = emptyDir(dir);
+      const { isError, body } = await callDownload(
+        {
+          format: 'invoice_pdf',
+          invoice_number: INVOICE,
+          save_to_path: join(saveDir, 'invoice.pdf'),
+        },
+        async () => answer(),
+        saveDir,
+      );
+      expect(isError).toBe(true);
+      expect(body.error?.code).toBe(code);
+      expect(readdirSync(saveDir)).toEqual([]);
+    },
+  );
+
+  it('an invoice save directory swapped during the download is INVALID_PATH and the body is not read', async () => {
+    const { root, inside, outside, swap } = swappableDir(dir);
+    const { seen, body: pdf } = recordingBody(PDF);
+    const { isError, body } = await callDownload(
+      { format: 'invoice_pdf', invoice_number: INVOICE, save_to_path: join(inside, 'invoice.pdf') },
+      async () => {
+        swap();
+        return typed(pdf, 'application/pdf');
+      },
+      root,
+    );
+    expect(isError).toBe(true);
+    expect(body.error?.code).toBe('INVALID_PATH');
+    expect(readdirSync(outside)).toEqual([]);
+    expect(seen).toEqual({ pulls: 0, cancelled: true });
+  });
+
+  it('an invoice PDF with media type parameters is saved', async () => {
+    const saveDir = emptyDir(dir);
+    const savePath = join(saveDir, 'invoice.pdf');
+    const { isError, body } = await callDownload(
+      { format: 'invoice_pdf', invoice_number: INVOICE, save_to_path: savePath },
+      async () => typed(PDF, 'application/pdf; charset=binary'),
+      saveDir,
+    );
+    expect(isError).toBe(false);
+    expect(body).toEqual({ saved_to: savePath, bytes: PDF.length });
+    expect(readFileSync(savePath).equals(PDF)).toBe(true);
   });
 });
 
