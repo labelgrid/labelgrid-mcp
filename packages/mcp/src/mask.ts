@@ -49,16 +49,37 @@ function decodePercentRuns(text: string): string {
 }
 
 /**
+ * Each token with the forms a URL parser leaves of it: tabs and line breaks
+ * removed, its own `%XX` runs decoded, and both lower-cased.
+ */
+function parsedForms(secrets: readonly string[]): string[] {
+  const out = new Set<string>(secrets);
+  for (const value of secrets) {
+    const stripped = value.replace(/[\t\n\r]/g, '');
+    const decoded = decodePercentRuns(stripped);
+    for (const form of [stripped, decoded, stripped.toLowerCase(), decoded.toLowerCase()]) {
+      if (form !== '') out.add(form);
+    }
+  }
+  return [...out];
+}
+
+/**
  * {@link maskText} for text the SDK built from a request, which can hold a
- * token percent-encoded (a resource URI is normalised before it is quoted):
- * when the text with its `%XX` runs decoded still holds a token, that decoded
- * text is returned masked.
+ * token as the URL parser rewrote it (tabs and line breaks removed, a literal
+ * `%XX` kept beside encoded characters, the scheme or a web host lower-cased):
+ * each such form is masked, and when the text with its `%XX` runs decoded
+ * still holds a form, that decoded text is returned masked. A token the parser
+ * rewrites otherwise (ends cut, dot segments removed, a backslash turned into
+ * a slash in a web URL path, a host rewritten in parts or as punycode or IPv4)
+ * is not masked.
  */
 export function maskBuiltText(text: string, secrets: readonly string[]): string {
-  const masked = maskText(text, secrets);
+  const forms = parsedForms(secrets);
+  const masked = maskText(text, forms);
   const decoded = decodePercentRuns(masked);
   if (decoded === masked) return masked;
-  const decodedMasked = maskText(decoded, secrets);
+  const decodedMasked = maskText(decoded, forms);
   return decodedMasked === decoded ? masked : decodedMasked;
 }
 
@@ -154,7 +175,8 @@ function maskMessage(message: JSONRPCMessage, secrets: readonly string[]): JSONR
  * error result have the tokens masked; every other message is passed on as
  * the same object, and the send options are forwarded. Patching the same
  * transport again replaces the earlier patch. Returns a function that puts the
- * earlier `send` back. With no token nothing is patched.
+ * earlier `send` back; after a later patch replaced this one it does nothing.
+ * With no token nothing is patched.
  */
 export function maskOutgoing(transport: Transport, secrets: readonly string[]): () => void {
   if (secrets.length === 0) return () => {};
@@ -162,9 +184,11 @@ export function maskOutgoing(transport: Transport, secrets: readonly string[]): 
   const previous = transport.send;
   const original = unpatched.get(transport) ?? previous;
   unpatched.set(transport, original);
-  transport.send = (message, options) =>
+  const installed: SendFn = (message, options) =>
     original.call(transport, maskMessage(message, secrets), options);
+  transport.send = installed;
   return () => {
+    if (transport.send !== installed) return;
     if (hadOwn) transport.send = previous;
     else Reflect.deleteProperty(transport, 'send');
     if (previous === original) unpatched.delete(transport);

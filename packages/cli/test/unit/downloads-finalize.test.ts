@@ -15,6 +15,8 @@ const faults = vi.hoisted(() => ({
   swapAt: undefined as string | undefined,
   swapTo: undefined as string | undefined,
   closeAt: undefined as string | undefined,
+  closeFd: undefined as number | undefined,
+  closeFired: 0,
 }));
 
 function errno(code: string): NodeJS.ErrnoException {
@@ -46,11 +48,10 @@ vi.mock('node:fs', async (importOriginal) => {
     (actual.writeFileSync as (...a: unknown[]) => void)(p, ...rest);
     if (faults.closeAt !== undefined && String(p) === faults.closeAt) throw errno('EIO');
   }) as typeof actual.writeFileSync;
-  let closeFd: number | undefined;
   // Swaps the freshly created destination for a symlink, as a racing process could.
   const openSync = ((p: realFs.PathLike, flags?: unknown, mode?: unknown) => {
     const fd = (actual.openSync as (...a: unknown[]) => number)(p, flags, mode);
-    if (faults.closeAt !== undefined && String(p) === faults.closeAt) closeFd = fd;
+    if (faults.closeAt !== undefined && String(p) === faults.closeAt) faults.closeFd = fd;
     if (faults.swapTo !== undefined && flags === 'wx' && String(p) === faults.swapAt) {
       actual.unlinkSync(p);
       actual.symlinkSync(faults.swapTo, p);
@@ -59,8 +60,9 @@ vi.mock('node:fs', async (importOriginal) => {
   }) as typeof actual.openSync;
   const closeSync = ((fd: number) => {
     actual.closeSync(fd);
-    if (closeFd !== undefined && fd === closeFd) {
-      closeFd = undefined;
+    if (faults.closeFd !== undefined && fd === faults.closeFd) {
+      faults.closeFd = undefined;
+      faults.closeFired++;
       throw errno('EIO');
     }
   }) as typeof actual.closeSync;
@@ -102,6 +104,8 @@ afterEach(() => {
   faults.swapAt = undefined;
   faults.swapTo = undefined;
   faults.closeAt = undefined;
+  faults.closeFd = undefined;
+  faults.closeFired = 0;
 });
 
 describe('download finalizer', () => {
@@ -184,8 +188,22 @@ describe('download finalizer', () => {
     realFs.writeFileSync(out, 'old statement');
     faults.closeAt = tmp;
     const result = await streamDownload(out, null, true);
+    expect(faults.closeFired).toBe(1);
     expect('error' in result && result.error.code).toBe('WRITE_FAILED');
     expect(realFs.existsSync(tmp)).toBe(false);
     expect(realFs.readFileSync(out, 'utf8')).toBe('old statement');
+  });
+
+  it('an empty forced download replaces the file with an empty one and leaves no temp', async () => {
+    const d = realFs.mkdtempSync(join(dir, 'empty-force-'));
+    const out = join(d, 'statement.pdf');
+    realFs.writeFileSync(out, 'old statement');
+    const witness = join(realFs.mkdtempSync(join(dir, 'empty-force-witness-')), 'old.pdf');
+    realFs.linkSync(out, witness);
+    const result = await streamDownload(out, null, true);
+    expect(result).toEqual({ bytes: 0 });
+    expect(realFs.readFileSync(out, 'utf8')).toBe('');
+    expect(realFs.readFileSync(witness, 'utf8')).toBe('old statement');
+    expect(realFs.readdirSync(d)).toEqual(['statement.pdf']);
   });
 });

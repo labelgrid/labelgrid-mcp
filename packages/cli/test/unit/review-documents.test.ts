@@ -1012,6 +1012,32 @@ describe('review upload-document', () => {
       expect(r.stderr).toContain('for tracks 3, 7');
     });
 
+    it.each([
+      { token: '12345,67890', tracks: '12345,67890', absent: ['12345', '67890'] },
+      { token: '12345,67890', tracks: '67890,12345', absent: ['12345', '67890'] },
+      { token: '67890,12345', tracks: '67890,12345', absent: ['12345', '67890'] },
+      { token: '12345,12345', tracks: '12345,12345', absent: ['12345'] },
+      { token: '12345,67890', tracks: '5,12345,67890', absent: ['12345', '67890'] },
+      { token: '345,678', tracks: '12345,67890', absent: ['345, 678', '345,678'] },
+      { token: '67890,12345', tracks: '67890, 12345', absent: ['12345', '67890'] },
+      { token: '12345,12345', tracks: '12345, 12345', absent: ['12345'] },
+    ])(
+      'the track list in the prompt does not hold a token made of track ids (token $token, tracks $tracks)',
+      async ({ token, tracks, absent }) => {
+        const r = await runReal([...base, pdfPath, '--type', 'rights_proof', '--tracks', tracks], {
+          env: { LABELGRID_API_TOKEN: token, LABELGRID_API_URL: API },
+          answer: 'n',
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(1);
+        expect(r.fetches).toHaveLength(0);
+        expect(r.stderr).toContain('Type y to confirm');
+        expect(r.stderr).toContain('***REDACTED***');
+        for (const text of absent) expect(r.stderr).not.toContain(text);
+        if (tracks === '5,12345,67890') expect(r.stderr).toContain('for tracks 5,***REDACTED***');
+      },
+    );
+
     it('the prompt names a general upload for the whole release', async () => {
       const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
         env: ENV,

@@ -6,9 +6,11 @@
  * stubbed core client with no live network.
  *
  * A program holds one list of the tokens it has seen, which only grows: the
- * env token (read once, when the program is built), every `--token` value in
- * the argv given to `parse` / `parseAsync`, and every token the store returned
- * or was given. Commander's usage errors, the usage error a parse rejects with
+ * env token (read when the program is built, when each parse starts and when
+ * an error is masked), every `--token` value in the argv given to `parse` /
+ * `parseAsync`, the token each command resolved, and every token the store
+ * returned or was given.
+ * Commander's usage errors, the usage error a parse rejects with
  * and the last line of `runCli` are masked with that list.
  */
 
@@ -101,7 +103,9 @@ export function buildProgram(deps: CliDeps = {}, argvSecrets: string[] = []): Co
 /**
  * Builds the program together with `secrets`, the spellings of every token it
  * holds. The list behind it only grows, so a second parse on the same program
- * still masks the first parse's tokens.
+ * still masks the first parse's tokens. It takes the env token as it is when
+ * each parse starts and when an error is masked, and the token each command
+ * resolved, so a change to the env after the build is masked too.
  */
 function assembleProgram(
   deps: CliDeps,
@@ -111,10 +115,14 @@ function assembleProgram(
   const envToken = base.env.LABELGRID_API_TOKEN;
   const held: string[] = [...(envToken === undefined ? [] : [envToken]), ...argvSecrets];
   const secrets = (): string[] => tokenSpellings(held);
+  const hold = (token: string | undefined): void => {
+    if (token !== undefined && !held.includes(token)) held.push(token);
+  };
   const resolved: Resolved = {
     ...base,
     tokenStore: recordingStore(base.tokenStore, held),
     secrets,
+    hold,
   };
   // Commander's usage errors also mask the stored token. It is read on the
   // first error write only, so the happy path stays store-read-free.
@@ -128,6 +136,7 @@ function assembleProgram(
         // A store that cannot be read holds nothing to mask; the usage error stays one.
       }
     }
+    hold(base.env.LABELGRID_API_TOKEN);
     return maskValues(text, secrets(), USAGE_MASK);
   };
   const program = new Command('labelgrid');
@@ -162,6 +171,7 @@ function assembleProgram(
   const parse = program.parse.bind(program);
   const parseAsync = program.parseAsync.bind(program);
   program.parse = ((argv?: readonly string[], options?: Parameters<Command['parse']>[1]) => {
+    hold(base.env.LABELGRID_API_TOKEN);
     held.push(...argvTokens(argv ?? process.argv));
     return parse(argv, options);
   }) as Command['parse'];
@@ -169,6 +179,7 @@ function assembleProgram(
     argv?: readonly string[],
     options?: Parameters<Command['parseAsync']>[1],
   ) => {
+    hold(base.env.LABELGRID_API_TOKEN);
     held.push(...argvTokens(argv ?? process.argv));
     return parseAsync(argv, options);
   }) as Command['parseAsync'];

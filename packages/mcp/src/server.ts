@@ -51,6 +51,22 @@ function buildInstructions(config: Config): string {
   return parts.join('\n\n');
 }
 
+/**
+ * The message of a thrown `Error`, read once, when it is text; for any other
+ * thrown value, a message that is not text, or a read that throws, a fixed text.
+ */
+function thrownMessage(err: unknown): string {
+  try {
+    if (err instanceof Error) {
+      const message: unknown = err.message;
+      if (typeof message === 'string') return message;
+    }
+  } catch {
+    // A getter or a proxy trap that throws gives the fixed text below.
+  }
+  return 'An unexpected error occurred.';
+}
+
 export function buildServer(config: Config, client: LabelGridClient, tools: ToolDef[]): McpServer {
   const server = new McpServer(
     { name: 'labelgrid-mcp', version: VERSION },
@@ -132,7 +148,7 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         try {
           result = await tool.handler(args ?? {}, { client, config });
         } catch (err) {
-          const raw = err instanceof Error ? err.message : 'An unexpected error occurred.';
+          const raw = thrownMessage(err);
           log('error', `tool ${tool.name} threw`, logMeta({ message: raw }, secrets));
           return toToolResult({
             error: { code: 'UNEXPECTED_ERROR', message: maskText(raw, secrets), status: 0 },

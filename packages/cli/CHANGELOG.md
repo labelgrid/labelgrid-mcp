@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A program built with buildProgram() masks the environment token as it is
+  when a parse starts and when an error is masked, and the token a command
+  resolved, also when the environment changed after the program was built.
+- The review upload-document prompt masks a token held in the --tracks value or
+  in the track list it shows.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

@@ -560,6 +560,88 @@ describe('a program built directly', () => {
     expect(stderr.text).not.toContain(first);
     expect(stderr.text).not.toContain(secret);
   });
+
+  function programOn(env: NodeJS.ProcessEnv) {
+    const stdout = new Buf();
+    const stderr = new Buf();
+    const built = buildProgram({ env, stdout, stderr, tokenStore: memoryStore() });
+    return { built, stderr };
+  }
+
+  it('a parse masks an env token that was set after the program was built', async () => {
+    const asyncEnv: NodeJS.ProcessEnv = { LABELGRID_API_TOKEN: TEST_TOKEN };
+    const viaAsync = programOn(asyncEnv);
+    asyncEnv.LABELGRID_API_TOKEN = secret;
+    const err = await rejection(
+      viaAsync.built.parseAsync(['auth', 'whoami', `--${secret}`], { from: 'user' }),
+    );
+    expect(err.exitCode).toBe(1);
+    expect(err.message).not.toContain(secret);
+    expect(viaAsync.stderr.text).not.toContain(secret);
+
+    const syncEnv: NodeJS.ProcessEnv = { LABELGRID_API_TOKEN: TEST_TOKEN };
+    const viaSync = programOn(syncEnv);
+    syncEnv.LABELGRID_API_TOKEN = secret;
+    let thrown: unknown;
+    try {
+      viaSync.built.parse(['auth', 'whoami', `--${secret}`], { from: 'user' });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(CommanderError);
+    expect((thrown as CommanderError).exitCode).toBe(1);
+    expect((thrown as CommanderError).message).not.toContain(secret);
+    expect(viaSync.stderr.text).not.toContain(secret);
+  });
+
+  it('a usage error after the command resolved its token masks an env token a pre-action listener set', async () => {
+    const env: NodeJS.ProcessEnv = { LABELGRID_API_TOKEN: TEST_TOKEN };
+    const { built, stderr } = programOn(env);
+    built.hook('preAction', async () => {
+      await Promise.resolve();
+      env.LABELGRID_API_TOKEN = secret;
+    });
+    const err = await rejection(
+      built.parseAsync(['catalog', 'search', '--type', secret], { from: 'user' }),
+    );
+    expect(err.exitCode).toBe(1);
+    expect(err.message).not.toContain(secret);
+    expect(stderr.text).not.toContain(secret);
+  });
+
+  it('a usage error before the command resolved its token masks an env token a pre-action listener set', async () => {
+    const env: NodeJS.ProcessEnv = { LABELGRID_API_TOKEN: TEST_TOKEN };
+    const { built, stderr } = programOn(env);
+    built.hook('preAction', async () => {
+      await Promise.resolve();
+      env.LABELGRID_API_TOKEN = secret;
+    });
+    const err = await rejection(
+      built.parseAsync(
+        ['review', 'upload-document', '--release', '55', '--file', 'x.pdf', '--type', secret],
+        { from: 'user' },
+      ),
+    );
+    expect(err.exitCode).toBe(1);
+    expect(err.message).toContain('Invalid --type');
+    expect(err.message).not.toContain(secret);
+    expect(stderr.text).not.toContain(secret);
+  });
+
+  it('an unknown option masks an env token a pre-subcommand listener set', async () => {
+    const env: NodeJS.ProcessEnv = { LABELGRID_API_TOKEN: TEST_TOKEN };
+    const { built, stderr } = programOn(env);
+    built.hook('preSubcommand', async () => {
+      env.LABELGRID_API_TOKEN = secret;
+    });
+    const err = await rejection(
+      built.parseAsync(['auth', 'whoami', `--${secret}`], { from: 'user' }),
+    );
+    expect(err.exitCode).toBe(1);
+    expect(err.message).toContain('unknown option');
+    expect(err.message).not.toContain(secret);
+    expect(stderr.text).not.toContain(secret);
+  });
 });
 
 describe('unexpected-error output is scrubbed', () => {

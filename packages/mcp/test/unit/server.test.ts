@@ -563,6 +563,52 @@ describe('what the server sends has the token masked', () => {
     expect(caught?.message).not.toContain(token);
   });
 
+  const unknownUriError = async (token: string, uri: string) => {
+    const client = await connectWithTools(config({ token }), answering([200, []]), accountTools);
+    const caught = await client.readResource({ uri }).then(
+      () => undefined,
+      (error: unknown) => error as { code: unknown; message: string },
+    );
+    expect(caught).toBeDefined();
+    expect(caught?.code).toBe(-32602);
+    expect(caught?.message).toContain('[redacted]');
+    return caught?.message ?? '';
+  };
+
+  it.each([
+    'tok-first-part\nsecond-part-123456',
+    'tok-first-part\rsecond-part-123456',
+    'tok-first-part\tsecond-part-123456',
+  ])(
+    'an unknown URI that holds a token with a line break, a carriage return or a tab is masked (%j)',
+    async (token) => {
+      const message = await unknownUriError(token, `labelgrid://reference/${token}`);
+      expect(message).not.toContain('tok-first-part');
+      expect(message).not.toContain('second-part-123456');
+    },
+  );
+
+  it('an unknown URI that holds a token with a literal percent escape next to a space is masked', async () => {
+    const token = 'tok%41 value-123456';
+    const message = await unknownUriError(token, `labelgrid://reference/${token}`);
+    expect(message).not.toContain('value-123456');
+  });
+
+  it('an unknown URI whose scheme is the token is masked', async () => {
+    const token = 'TokScheme9f3a';
+    const message = await unknownUriError(token, `${token}://reference/genres`);
+    expect(message).not.toContain('tokscheme9f3a');
+    expect(message).not.toContain('TokScheme9f3a');
+  });
+
+  it('an unknown URI whose host is the token with a literal percent escape is masked', async () => {
+    const token = 'Tok%41Host9f3a';
+    const message = await unknownUriError(token, `https://${token}.test/genres`);
+    expect(message).not.toContain('tokahost9f3a');
+    expect(message).not.toContain('TokAHost9f3a');
+    expect(message).not.toContain('Tok%41Host9f3a');
+  });
+
   it('a call refused before its handler runs does not hold the token', async () => {
     const client = await connectWithTools(
       config({ token: secret }),
@@ -757,6 +803,46 @@ describe('what the server sends has the token masked', () => {
     await expect(server.connect(transportB)).rejects.toThrow();
     expect(transportB.send).toBe(before);
   });
+
+  it('a refused connect does not remove the mask a second server put on the same transport', async () => {
+    const otherToken = 'tok_other_value_7c2d';
+    const serverFor = (token: string) =>
+      buildServer(
+        config({ token }),
+        new LabelGridClient({
+          baseUrl: 'https://api.example.test/api/public',
+          token,
+          fetchFn: answering([200, {}]),
+          version: '0.0.0-test',
+        }),
+        accountTools,
+      );
+    const one = serverFor(secret);
+    const [clientA, serverA] = InMemoryTransport.createLinkedPair();
+    const clientOne = new Client({ name: 'test-client', version: '1.0.0' });
+    await Promise.all([one.connect(serverA), clientOne.connect(clientA)]);
+    openHarnesses.push(async () => await clientOne.close());
+    const two = serverFor(otherToken);
+    const clientTwo = new Client({ name: 'test-client', version: '1.0.0' });
+    const [clientB, serverB] = InMemoryTransport.createLinkedPair();
+    const refused = one.connect(serverB).then(
+      () => 'connected',
+      () => 'refused',
+    );
+    await Promise.all([two.connect(serverB), clientTwo.connect(clientB)]);
+    openHarnesses.push(async () => await clientTwo.close());
+    expect(await refused).toBe('refused');
+    const caught = await clientTwo
+      .readResource({ uri: `labelgrid://reference/${otherToken}` })
+      .then(
+        () => undefined,
+        (error: unknown) => error as { code: unknown; message: string },
+      );
+    expect(caught).toBeDefined();
+    expect(caught?.code).toBe(-32602);
+    expect(caught?.message).toContain('[redacted]');
+    expect(caught?.message).not.toContain(otherToken);
+  });
 });
 
 describe('buildServer legal disclosure instructions', () => {
@@ -931,6 +1017,98 @@ describe('buildServer handler exception safety', () => {
     expect(parsed.error.message).toBe('kaboom internal detail');
     // The message carries no stack trace — only the error message string.
     expect(content[0].text).not.toContain('at ');
+  });
+
+  const secret = 'tok_secret_value_9f3a';
+
+  const getterThrows = () => {
+    const err = new Error('x');
+    Object.defineProperty(err, 'message', {
+      get() {
+        throw new Error('getter failed');
+      },
+    });
+    return err;
+  };
+
+  it.each([
+    {
+      shape: 'an object',
+      token: secret,
+      thrown: () => Object.assign(new Error('x'), { message: { note: secret } }),
+    },
+    {
+      shape: 'a number',
+      token: '987654',
+      thrown: () => Object.assign(new Error('x'), { message: 987654 }),
+    },
+    { shape: 'a getter that throws', token: secret, thrown: getterThrows },
+    {
+      shape: 'a value whose prototype cannot be read',
+      token: secret,
+      thrown: () =>
+        new Proxy(
+          {},
+          {
+            getPrototypeOf() {
+              throw new Error('trap failed');
+            },
+          },
+        ),
+    },
+  ])(
+    'a thrown value whose message cannot be read as text still returns the masked error result ($shape)',
+    async ({ token, thrown }) => {
+      const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const handler = vi.fn(async () => {
+        throw thrown();
+      });
+      const client = await connectWithTools(
+        config({ token }),
+        vi.fn(async () => jsonResponse(200, {})) as unknown as typeof fetch,
+        [{ ...throwingTool, handler }],
+      );
+      const result = await client.callTool({ name: 'boom', arguments: {} });
+      const text = (result.content as Array<{ text: string }>)[0].text;
+      expect(result.isError).toBe(true);
+      let parsed: unknown;
+      expect(() => {
+        parsed = JSON.parse(text);
+      }).not.toThrow();
+      expect(parsed).toEqual({
+        error: { code: 'UNEXPECTED_ERROR', message: 'An unexpected error occurred.', status: 0 },
+      });
+      expect(text).not.toContain(token);
+      const written = spy.mock.calls.map((c) => String(c[0])).join('');
+      expect(written).toContain('tool boom threw');
+      expect(written).not.toContain(token);
+      expect(handler).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('a thrown error whose message changes between reads is read once', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const handler = vi.fn(async () => {
+      const err = new Error('x');
+      let reads = 0;
+      Object.defineProperty(err, 'message', {
+        get() {
+          reads++;
+          return reads === 1 ? 'first read' : { note: secret };
+        },
+      });
+      throw err;
+    });
+    const client = await connectWithTools(
+      config({ token: secret }),
+      vi.fn(async () => jsonResponse(200, {})) as unknown as typeof fetch,
+      [{ ...throwingTool, handler }],
+    );
+    const result = await client.callTool({ name: 'boom', arguments: {} });
+    const text = (result.content as Array<{ text: string }>)[0].text;
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(text).error.message).toBe('first read');
+    expect(text).not.toContain(secret);
   });
 
   it('bounds a thrown-handler error without replaying the handler', async () => {
