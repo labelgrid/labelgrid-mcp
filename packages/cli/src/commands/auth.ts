@@ -52,7 +52,7 @@ export function registerAuth(program: Command, resolved: Resolved): void {
         throw new CliError(1);
       }
       const out = buildOutput(resolved, globals, [token]);
-      if (token.length === 0) {
+      if (token.trim().length === 0) {
         printApiError(out, {
           code: 'NO_TOKEN',
           message: 'No token provided. Pass --token <token> or pipe the token via stdin.',

@@ -13,10 +13,11 @@ import {
 } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { defaultResendSignal } from '../../src/context.js';
+import { WRITE_ACK_TIMEOUT_MS } from '../../src/output.js';
 import { buildProgram } from '../../src/program.js';
-import { TEST_TOKEN, makeStubClient, run, runReal } from '../helpers.js';
+import { Buf, TEST_TOKEN, makeStubClient, run, runReal } from '../helpers.js';
 
 const API = 'https://api.example.test/api/public';
 const ENV = { LABELGRID_API_TOKEN: TEST_TOKEN, LABELGRID_API_URL: API };
@@ -70,6 +71,11 @@ async function waitFor(check: () => boolean): Promise<boolean> {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   return check();
+}
+
+/** Lets the event loop turn `n` times. */
+async function turns(n: number): Promise<void> {
+  for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 const created = {
@@ -445,6 +451,108 @@ describe('review upload-document', () => {
     expect(r.stderr).toContain(
       'A retry more than 30 minutes after the first attempt can run as a new upload, so check `labelgrid review documents --release 55` first.',
     );
+  });
+
+  it.each([
+    ['equal to the token', 'upload_key-0001x', 'upload_key-0001x'],
+    ['holding the token', 'pre_upload_key-0001x_post', 'upload_key-0001x'],
+  ])(
+    'a key the token would mask is refused before the prompt and the request: %s',
+    async (_what, key, token) => {
+      await withPrivateTmp(async (tmp) => {
+        const r = await runReal(
+          [...base, pdfPath, '--type', 'rights_proof', '--idempotency-key', key],
+          {
+            env: { LABELGRID_API_TOKEN: token, LABELGRID_API_URL: API },
+            answer: 'y',
+            fetch: () => json(created, 201),
+          },
+        );
+        expect(r.code).toBe(1);
+        expect(r.fetches).toHaveLength(0);
+        expect(r.stderr).toContain('KEY_NOT_SHOWN');
+        expect(r.stderr).toContain('so this run sent nothing');
+        expect(r.stderr).toContain('labelgrid review documents --release 55');
+        expect(r.stderr).not.toContain('Type y to confirm');
+        expect(r.stderr).not.toContain('upload_key-0001x');
+        expect(readdirSync(tmp)).toEqual([]);
+      });
+    },
+  );
+
+  it.each(['released', 'rejected', 'never'] as const)(
+    'the request waits for stderr to confirm the key line: %s',
+    async (outcome) => {
+      type Done = (err?: Error | null) => void;
+      let held: Done | undefined;
+      const stderr = new Buf();
+      stderr.write = (chunk: string, done?: Done): boolean => {
+        stderr.chunks.push(chunk);
+        if (chunk.startsWith('idempotency key:')) held = done;
+        else done?.();
+        return true;
+      };
+      const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+      await withPrivateTmp(async (tmp) => {
+        const before = signals.map((s) => process.listenerCount(s));
+        let sent = 0;
+        const start = () =>
+          runReal(['--json', '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+            env: ENV,
+            stderr,
+            fetch: () => {
+              sent++;
+              return json(created, 201);
+            },
+          });
+        let r: Awaited<ReturnType<typeof start>>;
+        if (outcome === 'never') {
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          try {
+            const running = start();
+            for (let i = 0; i < 1000 && held === undefined; i++) await turns(1);
+            expect(held).toBeDefined();
+            expect(sent).toBe(0);
+            await vi.advanceTimersByTimeAsync(WRITE_ACK_TIMEOUT_MS);
+            r = await running;
+          } finally {
+            vi.useRealTimers();
+          }
+        } else {
+          const running = start();
+          expect(await waitFor(() => held !== undefined)).toBe(true);
+          expect(sent).toBe(0);
+          held?.(outcome === 'rejected' ? new Error('EPIPE') : undefined);
+          r = await running;
+        }
+        if (outcome === 'released') {
+          expect(r.code).toBe(0);
+          expect(r.fetches).toHaveLength(1);
+        } else {
+          expect(r.code).toBe(1);
+          expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
+          expect(r.fetches).toHaveLength(0);
+        }
+        expect(readdirSync(tmp)).toEqual([]);
+        expect(signals.map((s) => process.listenerCount(s))).toEqual(before);
+      });
+    },
+  );
+
+  it('a KEY_NOT_SHOWN refusal reaches stdout under --json when stderr throws', async () => {
+    const stderr = new Buf();
+    stderr.write = (): boolean => {
+      throw new Error('EPIPE');
+    };
+    const r = await runReal(['--json', '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+      env: ENV,
+      stderr,
+      fetch: () => json(created, 201),
+    });
+    expect(r.code).toBe(1);
+    expect(r.fetches).toHaveLength(0);
+    expect(r.stdout).not.toBe('');
+    expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
   });
 
   describe('an empty success', () => {

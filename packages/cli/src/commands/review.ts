@@ -44,8 +44,8 @@ import { buildContext } from '../context.js';
 import { displayText } from '../display.js';
 import { fileExistsError, validateOutPath } from '../downloads.js';
 import type { Output } from '../output.js';
-import { printData, printLine, renderTable, scrubSecrets } from '../output.js';
-import { DECIMAL_ID, failWith, requireId, requireRecordRef, runApi } from '../run.js';
+import { printData, printLine, renderTable, scrubSecrets, writeAndWait } from '../output.js';
+import { DECIMAL_ID, fail, failWith, requireId, requireRecordRef, runApi } from '../run.js';
 import { downloadUrlInvalid, saveSignedDownload, usableDownloadUrl } from './download.js';
 
 /** The document types the API accepts for a review document. */
@@ -309,6 +309,8 @@ type UploadOpts = {
  * open changes nothing. The directory is removed on every outcome, including
  * SIGINT, SIGTERM or SIGHUP during the prompt or the request; a removal that
  * fails is reported on stderr and does not change the command's result.
+ * Nothing is sent unless the idempotency key line can be shown unmasked and
+ * stderr confirms it (KEY_NOT_SHOWN).
  */
 async function uploadReviewDocument(
   ctx: CommandContext,
@@ -318,6 +320,19 @@ async function uploadReviewDocument(
   tracks: string[] | undefined,
   key: string,
 ): Promise<void> {
+  // The key printed must be the key sent.
+  const keyField = `idempotency key: ${key}. `;
+  const keyLine = scrubSecrets(
+    `${keyField}If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments. A 409 \`idempotency_key_processing\` means the first attempt is still running or its outcome is still being settled, which can take 15 minutes or more: wait and retry the same way. A retry more than 30 minutes after the first attempt can run as a new upload, so check \`labelgrid review documents --release ${release}\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
+    ctx.out.secrets,
+  );
+  if (!keyLine.startsWith(keyField)) {
+    fail(ctx, {
+      code: 'KEY_NOT_SHOWN',
+      message: `The idempotency key overlaps the API token and would be masked in the output, so this run sent nothing. If an earlier upload used this key and its outcome is unknown, do not start a new upload with a different key until \`labelgrid review documents --release ${release}\` shows whether it arrived; otherwise pass a different --idempotency-key.`,
+      status: 0,
+    });
+  }
   const ext = assertAllowedExtension(opts.file, REVIEW_DOCUMENT_EXTS);
   if ('error' in ext) failWith(ctx, ext.error);
   const source = readSource(ext.realPath);
@@ -367,12 +382,16 @@ async function uploadReviewDocument(
       ctx.yes,
       ctx.readLine,
     );
-    ctx.out.stderr.write(
-      scrubSecrets(
-        `idempotency key: ${key}. If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments. A 409 \`idempotency_key_processing\` means the first attempt is still running or its outcome is still being settled, which can take 15 minutes or more: wait and retry the same way. A retry more than 30 minutes after the first attempt can run as a new upload, so check \`labelgrid review documents --release ${release}\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
-        ctx.out.secrets,
-      ),
-    );
+    try {
+      await writeAndWait(ctx.out.stderr, keyLine);
+    } catch {
+      fail(ctx, {
+        code: 'KEY_NOT_SHOWN',
+        message:
+          'stderr did not confirm that the idempotency key was written, so nothing was sent.',
+        status: 0,
+      });
+    }
     const extras: Record<string, string | string[]> = { type: opts.type };
     if (issue !== undefined) extras.review_issue_id = issue;
     if (tracks !== undefined) extras.track_ids = tracks;

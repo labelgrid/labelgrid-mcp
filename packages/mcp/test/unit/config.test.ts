@@ -89,6 +89,26 @@ describe('loadConfig timeouts', () => {
     expect(loadConfig(baseEnv({ LABELGRID_TIMEOUT_MS: '0' })).timeoutMs).toBeUndefined();
   });
 
+  it('ignores a timeout above 2147483647 ms with a warning', () => {
+    const writes: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    let c: ReturnType<typeof loadConfig>;
+    try {
+      c = loadConfig(baseEnv({ LABELGRID_TIMEOUT_MS: '2147483648' }));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(c.timeoutMs).toBeUndefined();
+    expect(writes.join('')).toContain('LABELGRID_TIMEOUT_MS');
+  });
+
+  it('uses the largest timeout', () => {
+    expect(loadConfig(baseEnv({ LABELGRID_TIMEOUT_MS: '2147483647' })).timeoutMs).toBe(2147483647);
+  });
+
   it('a timeout variable set to the token warns without it', () => {
     const secret = 'tok_secret_value_9f3a';
     const writes: string[] = [];

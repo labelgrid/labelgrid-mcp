@@ -5,8 +5,12 @@
  *     directly (the signed URL is the credential — no auth header is sent).
  *     Redirects are not followed, and only a 200 with a non-empty body is
  *     saved.
- *   --statement <invoice> --type csv|invoice: an authenticated raw GET of the
- *     statement line items (CSV) or the invoice PDF.
+ *   --statement <invoice> --type invoice|csv: an authenticated raw GET of the
+ *     invoice PDF or the statement line items (CSV). An invoice is saved only
+ *     from an application/pdf answer that starts with %PDF- and holds %%EOF in
+ *     its last 1024 bytes. A csv is saved only from a text/csv answer; the API
+ *     answers with an export status instead, so csv cannot deliver a file until
+ *     that export can be collected.
  * Both write to --out with the wx-exclusive/absolute-path discipline
  * (overwrite requires --force).
  */
@@ -36,6 +40,11 @@ const TRACK_ASSETS: Record<string, string> = {
 };
 
 const STATEMENT_TYPES = new Set(['csv', 'invoice']);
+
+/** The bytes a PDF starts with. */
+export const PDF_SIGNATURE = Buffer.from('%PDF-', 'latin1');
+/** The end marker of a PDF. */
+export const PDF_TRAILER = Buffer.from('%%EOF', 'latin1');
 
 /**
  * The `download_url` of a mint response when it is an http(s) URL, else
@@ -143,9 +152,7 @@ export async function saveSignedDownload(
 /** What an authenticated download must prove before its file is published. */
 export type AuthenticatedDownloadOpts = {
   /** Only a status 200 with exactly this media type (parameters allowed) is saved. */
-  mediaType?: string;
-  /** A response with no bytes is an error and nothing is written. */
-  requireBytes?: boolean;
+  mediaType: string;
   /** The file must start with these bytes, checked before it is moved into place. */
   signature?: Buffer;
   /** These bytes must follow the signature within the file's last 1024 bytes. */
@@ -160,26 +167,26 @@ function mediaTypeOf(res: Response): string {
 }
 
 /**
- * An authenticated raw GET of `apiPath`, streamed to `outPath`. With
- * `opts.mediaType`, anything but a status 200 of that media type is
- * DOWNLOAD_FAILED and its body is discarded. The file is written to a temp
- * sibling and moved into place only after every check passes, so with
- * `force` an existing file survives every failure. Prints
- * `{ saved_to, bytes }` on success.
+ * An authenticated raw GET of `apiPath`, streamed to `outPath`. Every call
+ * requires status 200, `opts.mediaType` and at least one byte: another status
+ * or media type is DOWNLOAD_FAILED and its body is discarded, and no bytes is
+ * EMPTY_DOWNLOAD. The file is written to a temp sibling and moved into place
+ * only after every check passes, so with `force` an existing file survives
+ * every failure. Prints `{ saved_to, bytes }` on success.
  */
 export async function saveAuthenticatedDownload(
   ctx: CommandContext,
   apiPath: string,
   outPath: string,
   force: boolean,
-  opts: AuthenticatedDownloadOpts = {},
+  opts: AuthenticatedDownloadOpts,
 ): Promise<void> {
   const fail: (error: ApiError) => never =
     opts.fail ?? ((error: ApiError): never => failWith(ctx, error));
   const result = await ctx.client.getRaw(apiPath);
   if (!result.ok) fail(result.error);
   const res = result.res;
-  if (opts.mediaType !== undefined && (res.status !== 200 || mediaTypeOf(res) !== opts.mediaType)) {
+  if (res.status !== 200 || mediaTypeOf(res) !== opts.mediaType) {
     try {
       await res.body?.cancel();
     } catch {
@@ -195,20 +202,12 @@ export async function saveAuthenticatedDownload(
     });
   }
   const progress = makeProgress(ctx.out, contentLength(res));
-  const written = await streamDownload(
-    outPath,
-    res.body,
-    force,
-    progress.onProgress,
-    opts.requireBytes === true || opts.signature !== undefined || opts.trailer !== undefined
-      ? {
-          requireBytes: opts.requireBytes,
-          signature: opts.signature,
-          trailer: opts.trailer,
-          sourceError: TRANSFER_STOPPED,
-        }
-      : {},
-  );
+  const written = await streamDownload(outPath, res.body, force, progress.onProgress, {
+    requireBytes: true,
+    signature: opts.signature,
+    trailer: opts.trailer,
+    sourceError: TRANSFER_STOPPED,
+  });
   progress.done();
   if ('error' in written) fail(written.error);
   printData(ctx.out, { saved_to: outPath, bytes: written.bytes });
@@ -221,11 +220,18 @@ async function downloadStatementFile(
   outPath: string,
   force: boolean,
 ): Promise<void> {
-  const path =
-    type === 'csv'
-      ? `/statements/${encodeURIComponent(invoice)}/csv`
-      : `/statements/${encodeURIComponent(invoice)}/invoice`;
-  await saveAuthenticatedDownload(ctx, path, outPath, force);
+  const statement = `/statements/${encodeURIComponent(invoice)}`;
+  if (type === 'csv') {
+    await saveAuthenticatedDownload(ctx, `${statement}/csv`, outPath, force, {
+      mediaType: 'text/csv',
+    });
+    return;
+  }
+  await saveAuthenticatedDownload(ctx, `${statement}/invoice`, outPath, force, {
+    mediaType: 'application/pdf',
+    signature: PDF_SIGNATURE,
+    trailer: PDF_TRAILER,
+  });
 }
 
 export function registerDownload(program: Command, resolved: Resolved): void {
@@ -233,7 +239,10 @@ export function registerDownload(program: Command, resolved: Resolved): void {
     .command('download')
     .description('Download a track audio asset or a statement file to a local path')
     .option('--track <id>', `track download (types: ${Object.keys(TRACK_ASSETS).join('|')})`)
-    .option('--statement <invoice>', 'statement download (types: csv|invoice)')
+    .option(
+      '--statement <invoice>',
+      'statement download (types: invoice|csv; csv cannot deliver a file yet)',
+    )
     .requiredOption('--type <type>', 'what to download (depends on --track vs --statement)')
     .requiredOption('--out <path>', 'absolute path to write the file to')
     .option('--force', 'overwrite an existing file at --out')

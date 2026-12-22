@@ -12,7 +12,6 @@
 import { randomUUID } from 'node:crypto';
 import {
   ARTIST_EXPENSE_CATEGORIES,
-  type ApiError,
   type ApiResult,
   EXPENSE_DATE_PATTERN,
   type ExpenseReadBack,
@@ -34,16 +33,16 @@ import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
 import { displayText } from '../display.js';
 import { validateOutPath } from '../downloads.js';
-import { apiFailure } from '../errors.js';
-import { maskData, maskError, printData, scrubSecrets, writeAndWait } from '../output.js';
+import { maskData, printData, scrubSecrets, writeAndWait } from '../output.js';
 import {
+  fail,
   requireAccountId,
   requireDecimal,
   requireExpenseId,
   requirePattern,
   requirePeriod,
 } from '../run.js';
-import { saveAuthenticatedDownload } from './download.js';
+import { PDF_SIGNATURE, PDF_TRAILER, saveAuthenticatedDownload } from './download.js';
 
 const GROUP = 'labelgrid artist-royalties';
 
@@ -54,8 +53,6 @@ const READ_BACK: ExpenseReadBack = {
 
 const AMOUNT_RULES = { maxDecimals: 2, min: -99999999.99, max: 99999999.99, nonZero: true };
 const SPLIT_RULES = { maxDecimals: 2, min: 0, max: 100 };
-const PDF_SIGNATURE = Buffer.from('%PDF-', 'latin1');
-const PDF_TRAILER = Buffer.from('%%EOF', 'latin1');
 
 /** The terms a commit preview shows and compares with the committed record. */
 const TERMS = [
@@ -67,34 +64,6 @@ const TERMS = [
   'account_id',
   'release_id',
 ] as const;
-
-/**
- * Prints a structured error, then (outside `--json`) its suggestion on its
- * own line, and ends the command with exit 1. The error is masked first; the
- * stderr lines show its text escaped, the `--json` error on stdout is the
- * masked error as it is.
- */
-function fail(ctx: CommandContext, received: ApiError): never {
-  const { stderr, stdout, secrets } = ctx.out;
-  const error = maskError(received, secrets);
-  // A stderr that cannot be written does not stop the --json error or the exit with 1.
-  const toStderr = (text: string): void => {
-    try {
-      stderr.write(text);
-    } catch {
-      // Nothing more can be shown there; the exit code still reports the failure.
-    }
-  };
-  toStderr(
-    `${scrubSecrets(`${displayText(error.code)}: ${displayText(error.message)}`, secrets)}\n`,
-  );
-  if (ctx.out.json) {
-    stdout.write(`${JSON.stringify({ error }, null, 2)}\n`);
-  } else if (error.suggestion !== undefined) {
-    toStderr(`${scrubSecrets(displayText(error.suggestion), secrets)}\n`);
-  }
-  throw apiFailure();
-}
 
 /** A copy of API data with every string value and key escaped for a person. */
 function escapedCopy(value: unknown): unknown {
@@ -245,11 +214,14 @@ function proveTerms(expense: Record<string, unknown>): Preview | { lacks: string
   return { expense, recipient: { kind: 'release', title: release.title, publicId } };
 }
 
-/** Prints the terms of a preview, one per line, on stderr. */
-function printTerms(ctx: CommandContext, expenseId: number, preview: Preview): void {
+/**
+ * The terms of a preview, one per line, masked with `s`. An account expense
+ * that also has a release names it.
+ */
+function termsText(expenseId: number, preview: Preview, s: readonly string[]): string {
   const e = preview.expense;
   const r = preview.recipient;
-  const s = ctx.out.secrets;
+  const release = r.kind === 'account' ? record(e.release) : undefined;
   const lines = [
     `expense ${expenseId}`,
     `date: ${term(e.date, s)}`,
@@ -261,7 +233,10 @@ function printTerms(ctx: CommandContext, expenseId: number, preview: Preview): v
       ? `account: ${term(r.number, s)} (${term(r.artist, s)})`
       : `release: ${term(r.title, s)} (${term(r.publicId, s)})`,
   ];
-  ctx.out.stderr.write(scrubSecrets(`${lines.join('\n')}\n`, s));
+  if (release !== undefined) {
+    lines.push(`release: ${term(release.title, s)} (${term(release.public_id, s)})`);
+  }
+  return scrubSecrets(`${lines.join('\n')}\n`, s);
 }
 
 function commitPrompt(expenseId: number, r: Recipient, s: readonly string[]): string {
@@ -520,7 +495,6 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
           opts.force === true,
           {
             mediaType: 'application/pdf',
-            requireBytes: true,
             signature: PDF_SIGNATURE,
             trailer: PDF_TRAILER,
             fail: (error) => fail(ctx, accessHintError(error)),
@@ -749,13 +723,31 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
       let preview: Preview | undefined;
       if (!ctx.yes) {
         preview = await readPreview(ctx, expenseId);
-        printTerms(ctx, expenseId, preview);
-        await confirmOrAbort(
-          ctx.out,
-          commitPrompt(expenseId, preview.recipient, ctx.out.secrets),
-          false,
-          ctx.readLine,
-        );
+        const s = ctx.out.secrets;
+        const shown = termsText(expenseId, preview, s);
+        const action = commitPrompt(expenseId, preview.recipient, s);
+        // The person must see the terms as they are: the text masked with the
+        // held tokens has to equal the text masked with none.
+        if (
+          shown !== termsText(expenseId, preview, []) ||
+          scrubSecrets(action, s) !== commitPrompt(expenseId, preview.recipient, [])
+        ) {
+          fail(ctx, {
+            code: 'PREVIEW_INCOMPLETE',
+            message: `A term of expense ${expenseId} holds the API token and would be masked in the preview, so nothing was committed. The term is masked in every output while this token is in use.`,
+            status: 0,
+          });
+        }
+        try {
+          await writeAndWait(ctx.out.stderr, shown);
+        } catch {
+          fail(ctx, {
+            code: 'PREVIEW_INCOMPLETE',
+            message: `stderr did not confirm that the terms of expense ${expenseId} were written, so nothing was committed.`,
+            status: 0,
+          });
+        }
+        await confirmOrAbort(ctx.out, action, false, ctx.readLine);
         // Read again and compare: a change during the prompt stops the commit.
         // The commit itself carries no precondition, so this narrows the
         // window; it does not close it.

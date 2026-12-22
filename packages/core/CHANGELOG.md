@@ -10,6 +10,11 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- parseTimeoutMs rejects a value above 2147483647 ms, the largest delay Node's
+  timers accept.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added

@@ -12,7 +12,7 @@
 import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { log, parseTimeoutMs } from '@labelgrid/core';
+import { MAX_TIMEOUT_MS, log, parseTimeoutMs } from '@labelgrid/core';
 import { maskText, tokenSpellings } from './mask.js';
 
 export type Config = {
@@ -69,8 +69,9 @@ function resolveDownloadDir(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * Parses a timeout env var into a positive-integer ms, warning once (and
- * falling back to the client default) when the value is not a positive integer.
+ * Parses a timeout env var into whole milliseconds, warning once (and falling
+ * back to the client default) when the value is not a whole number from 1 to
+ * {@link MAX_TIMEOUT_MS}, the limit of Node's timers.
  */
 function timeoutFromEnv(
   raw: string | undefined,
@@ -82,7 +83,7 @@ function timeoutFromEnv(
     log(
       'warn',
       maskText(
-        `${varName} must be a positive integer of milliseconds; ignoring "${raw}".`,
+        `${varName} must be a whole number of milliseconds from 1 to ${MAX_TIMEOUT_MS}; ignoring "${raw}".`,
         secrets,
       ),
     );

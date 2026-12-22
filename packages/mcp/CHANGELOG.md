@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the usual UNEXPECTED_ERROR result.
 - A refused connect no longer removes the token masking a second server put on
   the same transport.
+- A timeout above 2147483647 ms is ignored with a warning instead of making
+  every request fail.
 
 ## [0.11.0] - 2026-12-20
 

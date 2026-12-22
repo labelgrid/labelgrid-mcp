@@ -356,10 +356,173 @@ describe('download --track', () => {
   });
 });
 
+/** A small structurally valid PDF: a catalog, its pages, one page and an xref table. */
+function minimalPdf(): string {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>',
+  ];
+  let body = '%PDF-1.7\n';
+  const offsets: number[] = [];
+  objects.forEach((o, i) => {
+    offsets.push(body.length);
+    body += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
+  const xref = body.length;
+  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const at of offsets) body += `${String(at).padStart(10, '0')} 00000 n \n`;
+  return `${body}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+}
+
+function typed(body: BodyInit | null, contentType: string, status = 200): Response {
+  return new Response(body, { status, headers: { 'Content-Type': contentType } });
+}
+
 describe('download --statement', () => {
+  const INVOICE = '00000000-0000-4000-8000-000000000001';
+
+  /** Runs a forced download over an existing file in a directory of its own. */
+  async function forcedOver(type: string, answer: () => Response) {
+    const caseDir = mkdtempSync(join(dir, 'case-'));
+    const out = join(caseDir, 'statement');
+    writeFileSync(out, 'old statement');
+    const r = await run(
+      ['download', '--statement', INVOICE, '--type', type, '--out', out, '--force'],
+      { stub: makeStubClient({ rawResponse: answer }) },
+    );
+    return { r, out, caseDir };
+  }
+
+  it.each<[string, string, () => Response]>([
+    ['a 204', 'DOWNLOAD_FAILED', () => new Response(null, { status: 204 })],
+    ['a 206 PDF', 'DOWNLOAD_FAILED', () => typed(minimalPdf(), 'application/pdf', 206)],
+    ['a PDF sent as text/plain', 'DOWNLOAD_FAILED', () => typed(minimalPdf(), 'text/plain')],
+    [
+      'a PDF with no media type',
+      'DOWNLOAD_FAILED',
+      () => new Response(new TextEncoder().encode(minimalPdf())),
+    ],
+    ['a null body', 'EMPTY_DOWNLOAD', () => typed(null, 'application/pdf')],
+    ['an empty body', 'EMPTY_DOWNLOAD', () => typed('', 'application/pdf')],
+    ['an HTML page', 'DOWNLOAD_FAILED', () => typed('<html>sign in</html>', 'text/html')],
+    [
+      'a JSON body',
+      'DOWNLOAD_FAILED',
+      () => typed('{"error":"Statement not found"}', 'application/json'),
+    ],
+    [
+      'bytes without the PDF signature',
+      'DOWNLOAD_FAILED',
+      () => typed('<html>sign in</html>\n%%EOF\n', 'application/pdf'),
+    ],
+    [
+      'a PDF without its end marker',
+      'DOWNLOAD_FAILED',
+      () => typed('%PDF-1.7\ncut', 'application/pdf'),
+    ],
+  ])(
+    'a forced invoice download that fails the PDF checks keeps the existing file: %s',
+    async (_what, code, answer) => {
+      const { r, out, caseDir } = await forcedOver('invoice', answer);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(code);
+      expect(readFileSync(out, 'utf8')).toBe('old statement');
+      expect(readdirSync(caseDir)).toEqual([basename(out)]);
+      expect(r.stdout).not.toContain('saved_to');
+    },
+  );
+
+  it('an invoice transfer that stops mid-stream keeps the existing file', async () => {
+    const { r, out, caseDir } = await forcedOver(
+      'invoice',
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('%PDF-1.7\n'));
+              controller.error(new Error('connection reset mid-stream'));
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/pdf' } },
+        ),
+    );
+    expect(r.code).toBe(1);
+    expect(readFileSync(out, 'utf8')).toBe('old statement');
+    expect(readdirSync(caseDir)).toEqual([basename(out)]);
+    expect(r.stderr).toContain('DOWNLOAD_FAILED');
+    expect(r.stderr).toContain('The transfer from storage stopped before the file was complete.');
+  });
+
+  it('a statement download without --force and with no existing file writes nothing when the answer fails the checks', async () => {
+    const caseDir = mkdtempSync(join(dir, 'case-'));
+    const out = join(caseDir, 'statement');
+    const r = await run(['download', '--statement', INVOICE, '--type', 'invoice', '--out', out], {
+      stub: makeStubClient({ rawResponse: () => typed('{"error":"x"}', 'application/json') }),
+    });
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(readdirSync(caseDir)).toEqual([]);
+  });
+
+  it.each<[string, string, () => Response]>([
+    [
+      'a queued export',
+      'DOWNLOAD_FAILED',
+      () =>
+        typed('{"message":"Export job has been queued","lockname":"x"}', 'application/json', 202),
+    ],
+    [
+      'a link to the export',
+      'DOWNLOAD_FAILED',
+      () =>
+        typed(
+          '{"filename":"a.zip","uri":"https://files.example.test/a.zip","context":"cached"}',
+          'application/json',
+        ),
+    ],
+    ['a 204', 'DOWNLOAD_FAILED', () => new Response(null, { status: 204 })],
+    ['an empty text/csv body', 'EMPTY_DOWNLOAD', () => typed('', 'text/csv')],
+    ['a null text/csv body', 'EMPTY_DOWNLOAD', () => typed(null, 'text/csv')],
+  ])(
+    'a forced csv download that is not a text/csv answer keeps the existing file: %s',
+    async (_what, code, answer) => {
+      const { r, out, caseDir } = await forcedOver('csv', answer);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(code);
+      expect(readFileSync(out, 'utf8')).toBe('old statement');
+      expect(readdirSync(caseDir)).toEqual([basename(out)]);
+      expect(r.stdout).not.toContain('saved_to');
+    },
+  );
+
+  it('a csv export that is already running is the API error and keeps the file', async () => {
+    const { r, out } = await forcedOver('csv', () =>
+      typed('{"message":"running"}', 'application/json', 409),
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('ERROR: running');
+    expect(r.stderr).not.toContain('DOWNLOAD_FAILED');
+    expect(readFileSync(out, 'utf8')).toBe('old statement');
+  });
+
+  it('a forced invoice download of a PDF replaces the file', async () => {
+    const { r, out, caseDir } = await forcedOver('invoice', () =>
+      typed(minimalPdf(), 'application/pdf; charset=binary'),
+    );
+    expect(r.code).toBe(0);
+    expect(readFileSync(out, 'utf8')).toBe(minimalPdf());
+    expect(readdirSync(caseDir)).toEqual([basename(out)]);
+    expect(r.stdout).toContain('saved_to');
+    expect(r.stdout).toContain('bytes');
+  });
+
   it('csv fetches the statement CSV with an authed raw GET and writes --out', async () => {
     const out = join(dir, 'statement.csv');
-    const stub = makeStubClient({ rawResponse: () => new Response('a,b\n1,2', { status: 200 }) });
+    // A `text/csv` answer (the API sends none today).
+    const stub = makeStubClient({
+      rawResponse: () => typed('a,b\n1,2', 'text/csv; charset=UTF-8'),
+    });
     const r = await run(['download', '--statement', 'INV-42', '--type', 'csv', '--out', out], {
       stub,
     });
@@ -377,13 +540,13 @@ describe('download --statement', () => {
 
   it('invoice routes to the invoice PDF endpoint', async () => {
     const out = join(dir, 'invoice.pdf');
-    const stub = makeStubClient({ rawResponse: () => new Response('%PDF', { status: 200 }) });
+    const stub = makeStubClient({ rawResponse: () => typed(minimalPdf(), 'application/pdf') });
     const r = await run(['download', '--statement', 'INV-42', '--type', 'invoice', '--out', out], {
       stub,
     });
     expect(r.code).toBe(0);
     expect(String(r.calls[0].args[0])).toContain('/statements/INV-42/invoice');
-    expect(readFileSync(out, 'utf8')).toBe('%PDF');
+    expect(readFileSync(out, 'utf8')).toBe(minimalPdf());
   });
 
   it('an HTTP error surfaces as a structured error (exit 1)', async () => {
