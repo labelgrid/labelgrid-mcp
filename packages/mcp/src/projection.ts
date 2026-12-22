@@ -190,7 +190,7 @@ export function applyProjection(
 /** The documented fields of a release's `customer_review`, kept in concise catalog reads. */
 export const RELEASE_REVIEW_FIELDS = {
   customer_review: ['state', 'attention_owner', 'post_approval_ask'],
-  post_approval_ask: ['issue_id', 'due_at', 'answered', 'message'],
+  post_approval_ask: ['issue_id', 'due_at', 'answered', 'message', 'revision', 'opened_at'],
 } as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

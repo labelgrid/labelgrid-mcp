@@ -44,13 +44,19 @@ describe('release skill: answering review requests', () => {
 
   it('works through every item of a proof-of-rights request; answered is not complete', () => {
     expect(skill).toMatch(
-      /The request can list several numbered items \(files to upload, questions to answer in a note\): do each one\. `answered: true` only means a first answer arrived; it does not mean every item is done/,
+      /The request can list several numbered items \(files to upload, questions to answer in a note\): do each one that is not done yet\. After an amendment, do not send again what you already sent for an earlier item; if you cannot tell which items are done, ask the user\. `answered: true` does not mean every item is done, and a later item can be added/,
+    );
+    expect(skill).toMatch(
+      /Where `revision` is present, an amendment raises it and returns `answered` to `false`\. Where it is absent, `answered` can stay `true` after an item is added: compare the text/,
     );
   });
 
   it('checks a proof-of-rights request is still open and unchanged before writing', () => {
     expect(skill).toMatch(
-      /Before any write: read the release again and require a non-null `post_approval_ask`; read `view: 'issues'` and require the issue with that id to have `status` `confirmed`; read its `custom_description` and check it still says what the user approved\. If the request is closed, or its text changed, stop and tell the user/,
+      /When you show the request to the user, note its `issue_id`, `revision` and `opened_at`: a higher `revision` is an amended request, another `opened_at` is a new one/,
+    );
+    expect(skill).toMatch(
+      /Before any write: read the release again and require a non-null `post_approval_ask`; read `view: 'issues'` and require the issue with that id to have `status` `confirmed`; read its `custom_description` and check it still says what the user approved\. If the request is closed, its text changed, or one of the three noted values changed, appeared or is gone, stop and tell the user/,
     );
   });
 
