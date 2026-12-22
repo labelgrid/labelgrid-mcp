@@ -1593,6 +1593,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
       input: 'body(application/json):commit',
       type: 'boolean',
     };
+    const DATE_ENTRY = { ...FIXED_ENTRY, input: 'body(application/json):date', type: 'string' };
     const TOOL_LIST = [...AR_TOOLS].map((name) => ({ name }));
     const updateBody = (doc: Doc) =>
       doc.components.schemas.UpdateArtistExpenseRequest as {
@@ -1671,6 +1672,92 @@ describe('check-api-coverage exit status (built catalog)', () => {
       expect(drift.compareFixedPayloads(commitOnly, [FIXED_ENTRY], TOOL_LIST).failures).toEqual([]);
     });
 
+    const requireOf = (doc: Doc, required: string[]) => {
+      (updateBody(doc) as { required?: string[] }).required = required;
+    };
+
+    it('a body is checked against every entry its tool has for it', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, DATE_ENTRY];
+      expect(drift.compareFixedPayloads(doc, list, TOOL_LIST).failures).toEqual([]);
+    });
+
+    it('a body with two entries is reported once', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date', 'amount']);
+      const list = [FIXED_ENTRY, DATE_ENTRY];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain('the API requires amount, which the tool does not send');
+    });
+
+    it.each([
+      {
+        name: 'an object property',
+        top: 'meta',
+        schema: { type: 'object', properties: { note: { type: 'string' } } },
+        input: 'body(application/json):meta.note',
+      },
+      {
+        name: "a property of an array's items",
+        top: 'lines',
+        schema: {
+          type: 'array',
+          items: { type: 'object', properties: { note: { type: 'string' } } },
+        },
+        input: 'body(application/json):lines[].note',
+      },
+    ])(
+      'an entry for a nested input sends its top-level property: $name',
+      ({ top, schema, input }) => {
+        const doc = arDoc();
+        updateBody(doc).properties[top] = schema;
+        requireOf(doc, ['commit', top]);
+        const list = [FIXED_ENTRY, { ...FIXED_ENTRY, input, type: 'string' }];
+        expect(drift.compareFixedPayloads(doc, list, TOOL_LIST).failures).toEqual([]);
+      },
+    );
+
+    it('each tool is held to the body it sends on its own', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, { ...DATE_ENTRY, tool: 'manage_artist_expense' }];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(2);
+      expect(failures[0]).toContain(
+        '(commit_artist_expense): the API requires date, which the tool does not send',
+      );
+      expect(failures[1]).toContain(
+        '(manage_artist_expense): the API requires commit, which the tool does not send',
+      );
+    });
+
+    it('each operation is held to the body its tool sends to it', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, { ...DATE_ENTRY, op: 'POST /artist-royalties/expenses' }];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(2);
+      expect(failures[0]).toContain(
+        'PATCH /artist-royalties/expenses/{expense} body(application/json) (commit_artist_expense): the API requires date, which the tool does not send',
+      );
+      expect(failures[1]).toContain(
+        'POST /artist-royalties/expenses body(application/json) (commit_artist_expense): the API requires category, amount, which the tool does not send',
+      );
+    });
+
+    it('a later entry for the same body still has its own type checked', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, { ...DATE_ENTRY, type: 'boolean' }];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain(
+        'body(application/json):date (commit_artist_expense): the API types it "string", not boolean',
+      );
+    });
+
     it('a fixed payload entry must name a registered tool', () => {
       const unknown = drift.compareFixedPayloads(
         arDoc(),
@@ -1729,6 +1816,22 @@ describe('check-api-coverage exit status (built catalog)', () => {
       expect(r.status).toBe(1);
       expect(r.stderr).toContain('the request body has anyOf, which this check does not read');
     });
+
+    it.each([
+      { keyword: 'oneOf', value: [{ required: ['amount'] }, { required: ['date'] }] },
+      { keyword: 'minProperties', value: 2 },
+    ])(
+      'the commit payload fails when the body carries $keyword, which the check does not read',
+      ({ keyword, value }) => {
+        const doc = arDoc();
+        (updateBody(doc) as Record<string, unknown>)[keyword] = value;
+        const failures = drift.compareFixedPayloads(doc, [FIXED_ENTRY], TOOL_LIST).failures;
+        expect(failures).toHaveLength(1);
+        expect(failures[0]).toContain(
+          `the request body has ${keyword}, which this check does not read`,
+        );
+      },
+    );
 
     const check = (doc: Doc, m: Manifest = manifest) => cli(doc, fixtureTree(source(m)));
 
