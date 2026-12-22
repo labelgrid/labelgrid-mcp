@@ -1733,6 +1733,20 @@ describe('check-api-coverage exit status (built catalog)', () => {
       );
     });
 
+    it('each operation is held to the body its tool sends to it', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, { ...DATE_ENTRY, op: 'POST /artist-royalties/expenses' }];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(2);
+      expect(failures[0]).toContain(
+        'PATCH /artist-royalties/expenses/{expense} body(application/json) (commit_artist_expense): the API requires date, which the tool does not send',
+      );
+      expect(failures[1]).toContain(
+        'POST /artist-royalties/expenses body(application/json) (commit_artist_expense): the API requires category, amount, which the tool does not send',
+      );
+    });
+
     it('a later entry for the same body still has its own type checked', () => {
       const doc = arDoc();
       requireOf(doc, ['commit', 'date']);
