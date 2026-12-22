@@ -132,13 +132,10 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         try {
           result = await tool.handler(args ?? {}, { client, config });
         } catch (err) {
-          const message = maskText(
-            err instanceof Error ? err.message : 'An unexpected error occurred.',
-            secrets,
-          );
-          log('error', `tool ${tool.name} threw`, { message });
+          const raw = err instanceof Error ? err.message : 'An unexpected error occurred.';
+          log('error', `tool ${tool.name} threw`, logMeta({ message: raw }, secrets));
           return toToolResult({
-            error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
+            error: { code: 'UNEXPECTED_ERROR', message: maskText(raw, secrets), status: 0 },
           }) as CallToolResult;
         }
         const logged = tool.logArgs ? tool.logArgs(args ?? {}) : (args ?? {});

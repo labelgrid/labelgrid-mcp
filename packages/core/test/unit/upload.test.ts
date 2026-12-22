@@ -305,6 +305,18 @@ describe('uploadViaPresignedUrl', () => {
     expect(known).toContain('ECONNREFUSED');
   });
 
+  it('the failure log names a timeout, an abort, and a known code on the error itself', async () => {
+    expect(await logFor(Object.assign(new Error('x'), { name: 'TimeoutError' }))).toContain(
+      '"reason":"timeout"',
+    );
+    expect(await logFor(Object.assign(new Error('x'), { name: 'AbortError' }))).toContain(
+      '"reason":"aborted"',
+    );
+    expect(await logFor(Object.assign(new Error('x'), { code: 'ECONNRESET' }))).toContain(
+      '"reason":"ECONNRESET"',
+    );
+  });
+
   it('returns FILE_NOT_FOUND when the file vanishes between validation and read', async () => {
     const gone = join(dir, 'vanishing.wav');
     writeFileSync(gone, Buffer.from([0x52, 0x49, 0x46, 0x46]));

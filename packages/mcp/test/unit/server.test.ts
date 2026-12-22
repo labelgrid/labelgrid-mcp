@@ -463,6 +463,30 @@ describe('buildServer tool invocation', () => {
     expect(written).not.toContain('signed-part-123');
   });
 
+  it('the log line for a tool that throws holds neither a token that ends in a URL scheme nor the URL after it', async () => {
+    const err = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const tool: ToolDef = {
+      ...accountTools[0],
+      name: 'throw_before_url',
+      inputShape: {},
+      handler: async () => {
+        throw new Error('see xyz_value_https://files.example.test/a?sig=signed-part-123');
+      },
+    };
+    const client = await connectWithTools(
+      config({ token: 'xyz_value_https' }),
+      fetchFn as unknown as typeof fetch,
+      [tool],
+    );
+    await client.callTool({ name: 'throw_before_url', arguments: {} });
+    const written = err.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(written).toContain('tool throw_before_url threw');
+    expect(written).not.toContain('xyz_value_');
+    expect(written).not.toContain('files.example.test');
+    expect(written).not.toContain('signed-part-123');
+  });
+
   it('errors when calling a gated-off tool and never invokes its handler', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connect(config({ writes: false }), fetchFn as unknown as typeof fetch);
@@ -615,6 +639,21 @@ describe('what the server sends has the token masked', () => {
     const parsed = JSON.parse(texts(result)) as Record<string, number>;
     expect(Object.keys(parsed)).toHaveLength(2);
     expect(Object.values(parsed).sort()).toEqual([1, 2]);
+  });
+
+  it('an error result whose text holds percent escapes stays valid JSON', async () => {
+    const message = `bad ${secret.replace('_', '%5F')} near %22x%22`;
+    const client = await connectWithTools(config({ token: secret }), answering([200, {}]), [
+      returning('encoded_error', { error: { code: 'VALIDATION_FAILED', message, status: 422 } }),
+    ]);
+    const result = await client.callTool({ name: 'encoded_error', arguments: {} });
+    expect(result.isError).toBe(true);
+    let parsed: { error: { code: string; message: string } } | undefined;
+    expect(() => {
+      parsed = JSON.parse(texts(result)) as { error: { code: string; message: string } };
+    }).not.toThrow();
+    expect(parsed?.error.code).toBe('VALIDATION_FAILED');
+    expect(parsed?.error.message).toContain('%22x%22');
   });
 
   it('the reply on a stdio transport does not hold the token', async () => {

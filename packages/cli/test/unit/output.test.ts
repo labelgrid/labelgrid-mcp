@@ -301,6 +301,23 @@ describe('exit codes', () => {
     expect(r.code).toBe(0);
     expect(r.stdout).toContain('labelgrid');
   });
+
+  it('help and version do not read the token store, and a usage error reads it once', async () => {
+    let loads = 0;
+    const store = {
+      ...memoryStore(),
+      load(): string | null {
+        loads += 1;
+        return null;
+      },
+    };
+    expect((await run(['--version'], { store })).code).toBe(0);
+    expect((await run(['--help'], { store })).code).toBe(0);
+    expect((await run(['auth', '--help'], { store })).code).toBe(0);
+    expect(loads).toBe(0);
+    expect((await run(['frobnicate'], { store })).code).toBe(2);
+    expect(loads).toBe(1);
+  });
 });
 
 describe('output modes', () => {

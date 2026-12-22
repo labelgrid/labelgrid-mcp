@@ -47,7 +47,7 @@ export LABELGRID_API_TOKEN=...   # from your CI secret store
 labelgrid catalog search --type release --json
 ```
 
-The CLI does not print a token it holds: the environment token, each --token value and the stored token are masked wherever an API response, an argument or an error message would show one.
+The CLI does not print a token it holds: the environment token, each --token value, and the stored token when the command read it, are masked wherever an API response, an argument or an error message would show one.
 
 ## Environment variables
 

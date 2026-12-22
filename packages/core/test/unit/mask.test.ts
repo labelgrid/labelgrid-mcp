@@ -81,4 +81,13 @@ describe('maskFields', () => {
       maskFields({ code: 'X', message: 'bad message-1', status: 422 }, ['message'], '[m]'),
     ).toEqual({ code: 'X', message: 'bad [m]-1', status: 422 });
   });
+
+  it('keeps a field named __proto__ as a field of the copy', () => {
+    const record = JSON.parse('{"code":"X","__proto__":"see tok-abc"}') as Record<string, unknown>;
+    const out = maskFields(record, ['tok-abc'], '[m]');
+    expect(Object.hasOwn(out, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(out, '__proto__')?.value).toBe('see [m]');
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(out.code).toBe('X');
+  });
 });

@@ -136,10 +136,12 @@ function maskMessage(message: JSONRPCMessage, secrets: readonly string[]): JSONR
     result.isError === true &&
     Array.isArray(result.content)
   ) {
+    // The text of an error result can be this server's own JSON, so it is
+    // masked as it is and never decoded.
     const content = result.content.map((item: unknown) => {
       const i = item as { type?: unknown; text?: unknown };
       return i !== null && i.type === 'text' && typeof i.text === 'string'
-        ? { ...i, text: maskBuiltText(i.text, secrets) }
+        ? { ...i, text: maskText(i.text, secrets) }
         : item;
     });
     return { ...m, result: { ...result, content } } as unknown as JSONRPCMessage;

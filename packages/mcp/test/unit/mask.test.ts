@@ -52,6 +52,23 @@ describe('maskOutgoing', () => {
     expect(recorded.result.isError).toBe(true);
   });
 
+  it('leaves the percent escapes in the text of an error result as they are', async () => {
+    const { transport, sent } = fakeTransport();
+    const text = JSON.stringify({
+      error: { message: `bad ${secret.replace('_', '%5F')} near %22x%22` },
+    });
+    maskOutgoing(transport, [secret]);
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 6,
+      result: { content: [{ type: 'text', text }], isError: true },
+    } as JSONRPCMessage);
+    const recorded = sent.mock.calls[0][0] as {
+      result: { content: Array<{ text: string }> };
+    };
+    expect(recorded.result.content[0].text).toBe(text);
+  });
+
   it('passes every other message on as the same object', async () => {
     const { transport, sent } = fakeTransport();
     maskOutgoing(transport, [secret]);
@@ -94,6 +111,20 @@ describe('maskOutgoing', () => {
     expect(sent).toHaveBeenCalledTimes(1);
     const recorded = sent.mock.calls[0][0] as { error: { message: string } };
     expect(recorded.error.message).toBe('x [redacted]');
+  });
+
+  it('a second patch on one transport replaces the first', async () => {
+    const { transport, sent } = fakeTransport();
+    maskOutgoing(transport, ['acct_password_9f3a']);
+    maskOutgoing(transport, [secret]);
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 7,
+      error: { code: -32602, message: `x acct_password_9f3a ${secret}` },
+    } as JSONRPCMessage);
+    expect(sent).toHaveBeenCalledTimes(1);
+    const recorded = sent.mock.calls[0][0] as { error: { message: string } };
+    expect(recorded.error.message).toBe('x acct_password_9f3a [redacted]');
   });
 });
 

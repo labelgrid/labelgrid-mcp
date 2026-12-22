@@ -8,8 +8,8 @@
  * A program holds one list of the tokens it has seen, which only grows: the
  * env token (read once, when the program is built), every `--token` value in
  * the argv given to `parse` / `parseAsync`, and every token the store returned
- * or was given. Commander's usage errors, the error a parse rejects with and
- * the last line of `runCli` are masked with that list.
+ * or was given. Commander's usage errors, the usage error a parse rejects with
+ * and the last line of `runCli` are masked with that list.
  */
 
 import { maskValues } from '@labelgrid/core';
@@ -148,6 +148,8 @@ function assembleProgram(
     )
     .exitOverride((err) => {
       if (err.code === 'commander.executeSubCommandAsync') return;
+      // Help and version exit with 0 and a fixed message: nothing to mask, the store is not read.
+      if (err.exitCode === 0) throw err;
       throw new CommanderError(err.exitCode, err.code, mask(err.message));
     })
     .configureOutput({

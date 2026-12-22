@@ -172,7 +172,12 @@ export function maskFields<T extends object>(
 ): T {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record)) {
-    out[key] = maskDeep(value, values, mask);
+    Object.defineProperty(out, key, {
+      value: maskDeep(value, values, mask),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out as T;
 }
