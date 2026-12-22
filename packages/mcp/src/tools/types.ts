@@ -41,6 +41,26 @@ export type ToolResult = {
   isError?: true;
 };
 
+/**
+ * Sends a POST that supports an idempotency key. A success the API marks as an
+ * earlier request's response is returned as `{ replayed, note, data }`.
+ */
+export async function keyedPost(
+  client: LabelGridClient,
+  path: string,
+  body: unknown,
+  idempotencyKey: string | undefined,
+  note: string,
+): Promise<ApiResult<unknown>> {
+  const { result, replayed } = await client.exchange<unknown>('POST', path, {
+    body,
+    idempotency: true,
+    idempotencyKey,
+  });
+  const earlier = 'data' in result && (replayed || result.replayUnavailable === true);
+  return earlier ? { data: { replayed: true, note, data: result.data } } : result;
+}
+
 /** Hard ceiling on the serialized text of a single tool result, in characters. */
 export const MAX_TOOL_TEXT = 400_000;
 

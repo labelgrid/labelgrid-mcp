@@ -94,7 +94,7 @@ labelgrid auth whoami
 
 ### `catalog` — labels, artists, writers, publishers, releases, tracks
 
-`search`, `get <id>`, `create`, `update <id>`, `delete <id>` — pick the kind with `--type label|artist|writer|publisher|release|track`. `search` takes repeatable `--filter k=v` pairs (passed through verbatim — the API owns validation); `create`/`update` take the payload as `--fields <json>` or `--fields-file <path>`. Release and track creates honor `--idempotency-key` to dedupe a retried call.
+`search`, `get <id>`, `create`, `update <id>`, `delete <id>` — pick the kind with `--type label|artist|writer|publisher|release|track`. `search` takes repeatable `--filter k=v` pairs (passed through verbatim — the API owns validation); `create`/`update` take the payload as `--fields <json>` or `--fields-file <path>`. Release and track creates honor `--idempotency-key` to dedupe a retried call. When a create with the same key already succeeded, the repeat creates nothing new while the API keeps that key: the output is `replayed: true`, a `note`, and the earlier response under `data` (`null` when no copy was kept), so the record's `id` is at `data.id`. Check `replayed` before reading `id`. After a refused call, or once the key has expired, the same command runs as a new create.
 
 ```bash
 labelgrid catalog search --type release --filter label_id=123 --per-page 20
@@ -102,7 +102,7 @@ labelgrid catalog search --type release --filter label_id=123 --per-page 20
 
 ### `release` — the release lifecycle
 
-`validate <id>` (safe, repeatable), `distribute <id>` (final, confirmed), `takedown <id>` (final, confirmed), `confirm-review <id>` (final, confirmed), `landing-config <id>`, `short-url <id>`
+`validate <id>` (safe, repeatable), `distribute <id>` (final, confirmed), `takedown <id>` (final, confirmed), `confirm-review <id>` (final, confirmed), `landing-config <id>`, `short-url <id>`. When a `distribute` with the same `--idempotency-key` already succeeded, the repeat submits nothing new while the API keeps that key, and returns `replayed: true`, a `note`, and the earlier response under `data`. After a refused call, or once the key has expired, the same command submits the release.
 
 ```bash
 labelgrid release validate 456
@@ -239,7 +239,7 @@ labelgrid beatport enable --label 123 --listed no --genres "House,Tech House"
 
 ## `--json` and scripting
 
-By default the CLI prints human-readable tables and `key: value` text. With `--json` it prints the **raw API response** to stdout, so it composes with `jq` and shell pipelines:
+By default the CLI prints human-readable tables and `key: value` text. With `--json` it prints the **raw API response** to stdout, so it composes with `jq` and shell pipelines. A `release distribute` or release/track `catalog create` that the API answered from an earlier call with the same `--idempotency-key` prints `{ replayed, note, data }`, with that response under `data`:
 
 ```bash
 # Every live release id

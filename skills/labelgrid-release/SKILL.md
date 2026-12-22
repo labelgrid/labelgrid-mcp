@@ -89,7 +89,8 @@ A release is created in **DRAFT** state; you add tracks to it next.
 - CLI: `labelgrid catalog create --type release --fields '<json>'` (or
   `--fields-file <path>`), optionally `--idempotency-key <key>`.
 
-Capture the returned release `id` — every later step needs it.
+Capture the returned release `id` (on a replayed create it is at `data.id`) — every later step
+needs it.
 
 ### Step 3 — Add each track
 

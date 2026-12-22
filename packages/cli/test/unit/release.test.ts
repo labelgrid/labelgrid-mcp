@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { run, runReal } from '../helpers.js';
+import { type RealRunResult, run, runReal } from '../helpers.js';
 
 describe('a refused release distribute', () => {
   it('prints the send-back time and requirements under --json', async () => {
@@ -51,8 +51,12 @@ describe('release lifecycle commands', () => {
     expect(r.code).toBe(0);
     expect(r.calls).toEqual([
       {
-        method: 'post',
-        args: ['/releases/12/distribute', undefined, { idempotency: true, idempotencyKey: 'k-1' }],
+        method: 'exchange',
+        args: [
+          'POST',
+          '/releases/12/distribute',
+          { body: undefined, idempotency: true, idempotencyKey: 'k-1' },
+        ],
       },
     ]);
   });
@@ -93,5 +97,124 @@ describe('release lifecycle commands', () => {
     expect(r.calls).toEqual([
       { method: 'post', args: ['/releases/short-url', { release_id: 12 }, undefined] },
     ]);
+  });
+});
+
+describe('a repeated distribute', () => {
+  const KEY = 'retry-key-1';
+  const submitted = { message: 'Release submitted for distribution.', status: 'pending_review' };
+  const note =
+    'An earlier distribute call for this release with this idempotency key succeeded, and this call submitted nothing new. data is the response to that earlier call, or null when no copy was kept. The release may have changed since, for example been sent back: read its review_status and preflight_hold with `labelgrid catalog get 12 --type release`. Do not repeat the call with a new key only because of this answer: a new idempotency key makes a new submission.';
+  const args = (...flags: string[]): string[] => [
+    'release',
+    'distribute',
+    '12',
+    '--idempotency-key',
+    KEY,
+    '--yes',
+    ...flags,
+  ];
+  const answer = (status: number, body: unknown, headers: Record<string, string> = {}): Response =>
+    new Response(body === null ? null : JSON.stringify(body), { status, headers });
+  const REPLAYED = { 'Idempotency-Replayed': 'true' };
+  const expectOneSubmission = (r: RealRunResult): void => {
+    expect(r.fetches).toHaveLength(1);
+    const { url, init } = r.fetches[0];
+    expect(init.method).toBe('POST');
+    expect(url).toBe('https://api.labelgrid.com/api/public/releases/12/distribute');
+    expect(new Headers(init.headers).get('Idempotency-Key')).toBe(KEY);
+    expect(init.body).toBeUndefined();
+  };
+
+  it('a replayed distribute says nothing new was submitted (--json)', async () => {
+    const seen = new Set<string | null>();
+    const fetch = (_url: string, init: RequestInit): Response => {
+      const key = new Headers(init.headers).get('Idempotency-Key');
+      const replayed = seen.has(key);
+      seen.add(key);
+      return answer(200, submitted, replayed ? REPLAYED : {});
+    };
+    const first = await runReal(args('--json'), { fetch });
+    const second = await runReal(args('--json'), { fetch });
+    for (const r of [first, second]) {
+      expect(r.code).toBe(0);
+      expectOneSubmission(r);
+    }
+    expect(JSON.parse(first.stdout)).toStrictEqual(submitted);
+    expect(JSON.parse(second.stdout)).toStrictEqual({ replayed: true, note, data: submitted });
+  });
+
+  it('a replayed distribute is marked in human output', async () => {
+    const r = await runReal(args(), { fetch: () => answer(200, submitted, REPLAYED) });
+    expect(r.code).toBe(0);
+    expectOneSubmission(r);
+    expect(r.stdout).toContain('replayed: true\n');
+    expect(r.stdout).toContain(`note: ${note}\n`);
+  });
+
+  it('an empty distribute replay is reported, not printed as null', async () => {
+    const r = await runReal(args('--json'), {
+      fetch: () => answer(200, null, { ...REPLAYED, 'Idempotency-Response-Unavailable': 'true' }),
+    });
+    expect(r.code).toBe(0);
+    expectOneSubmission(r);
+    expect(JSON.parse(r.stdout)).toStrictEqual({ replayed: true, note, data: null });
+  });
+
+  it.each([
+    ['empty', ''],
+    ['whitespace-only', '   '],
+  ])('an idempotency key that is %s is refused before the prompt', async (_name, key) => {
+    let prompted = false;
+    const r = await runReal(['release', 'distribute', '12', '--idempotency-key', key], {
+      readLine: async () => {
+        prompted = true;
+        return 'y';
+      },
+      fetch: () => answer(200, submitted),
+    });
+    expect(r.fetches).toHaveLength(0);
+    expect(prompted).toBe(false);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('--idempotency-key must not be blank.');
+  });
+
+  it('a fresh distribute prints exactly the API body, in both modes', async () => {
+    const fetch = () => answer(200, submitted);
+    const human = await runReal(args(), { fetch });
+    expect(human.code).toBe(0);
+    expect(human.stdout).toBe(
+      'message: Release submitted for distribution.\nstatus: pending_review\n',
+    );
+    const json = await runReal(args('--json'), { fetch });
+    expect(json.code).toBe(0);
+    expect(json.stdout).toBe(`${JSON.stringify(submitted, null, 2)}\n`);
+  });
+
+  it('an empty success without a replay header is unchanged', async () => {
+    const r = await runReal(args('--json'), { fetch: () => answer(200, null) });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe('null\n');
+  });
+
+  it.each([409, 422])('a %i with the replay header stays the same error', async (status) => {
+    const refusal = {
+      message: 'The release cannot be submitted.',
+      error_code: 'submission_refused',
+      details: { reason: ['not ready'] },
+    };
+    const plain = await runReal(args('--json'), { fetch: () => answer(status, refusal) });
+    const marked = await runReal(args('--json'), {
+      fetch: () => answer(status, refusal, REPLAYED),
+    });
+    expect(marked.code).toBe(1);
+    expectOneSubmission(marked);
+    expect(marked.stdout).toBe(plain.stdout);
+    expect(marked.stderr).toBe(plain.stderr);
+    expect(JSON.parse(marked.stdout).error).toMatchObject({
+      status,
+      message: refusal.message,
+      details: refusal.details,
+    });
   });
 });

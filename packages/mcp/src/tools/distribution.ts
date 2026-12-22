@@ -10,9 +10,14 @@
  * Beatport onboarding.
  */
 
-import { type ApiResult, assertAllowedExtension, uploadViaPresignedUrl } from '@labelgrid/core';
+import {
+  type ApiResult,
+  IDEMPOTENCY_KEY_PATTERN,
+  assertAllowedExtension,
+  uploadViaPresignedUrl,
+} from '@labelgrid/core';
 import { z } from 'zod';
-import type { ToolDef } from './types.js';
+import { type ToolDef, keyedPost } from './types.js';
 
 /** Per-target upload extension allow-lists: an upload tool never reads an arbitrary file. */
 const TRACK_UPLOAD_EXTS: Record<string, string[]> = {
@@ -42,8 +47,7 @@ const releaseId = z.number().int().positive().describe('The release id.');
 /** Optional caller-supplied idempotency key, plumbed to the Idempotency-Key header. */
 const idempotencyKey = z
   .string()
-  .min(8)
-  .max(128)
+  .regex(IDEMPOTENCY_KEY_PATTERN)
   .optional()
   .describe(
     'Deduplicated by the server for 24h — reuse the SAME key when retrying a call whose outcome you did not observe.',
@@ -235,10 +239,13 @@ const distributeRelease: ToolDef = {
   inputShape: { release_id: releaseId, idempotency_key: idempotencyKey },
   annotations: { destructiveHint: true },
   handler: (args, { client }) =>
-    client.post(`/releases/${args.release_id}/distribute`, undefined, {
-      idempotency: true,
-      idempotencyKey: args.idempotency_key as string | undefined,
-    }),
+    keyedPost(
+      client,
+      `/releases/${args.release_id}/distribute`,
+      undefined,
+      args.idempotency_key as string | undefined,
+      `An earlier distribute call for this release with this idempotency_key succeeded, and this call submitted nothing new. data is the response to that earlier call, or null when no copy was kept. The release may have changed since, for example been sent back: read its review_status and preflight_hold with get_catalog_item (entity release, id ${args.release_id}). Do not repeat the call with a new key only because of this answer: a new idempotency_key makes a new submission.`,
+    ),
 };
 
 const takedownRelease: ToolDef = {
