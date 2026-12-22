@@ -682,6 +682,42 @@ describe('upload_review_document', () => {
     }
   });
 
+  it('a replay whose record was not kept says that nothing new was stored', async () => {
+    const ctx = rawCtx(
+      () =>
+        new Response(null, {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'true', 'Idempotency-Replayed': 'true' },
+        }),
+    );
+    const r = await tool().handler(
+      { release_id: 55, file_path: pdf, type: 'rights_proof', idempotency_key: KEY },
+      ctx,
+    );
+    expect(r).toStrictEqual({
+      data: {
+        stored: true,
+        record_unavailable: true,
+        release_id: 55,
+        replayed: true,
+        note: "An earlier upload with this idempotency_key was stored, but the API did not return its record; this upload stored nothing new. The document may have changed or been removed since; look for it with get_release_review view documents. If it was sent to answer a request, read the request's state with get_release_review view issues: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new idempotency_key.",
+      },
+    });
+    expect(toToolResult(r).isError).toBeUndefined();
+  });
+
+  it('a replay without a document id is UNKNOWN_OUTCOME', async () => {
+    const ctx = rawCtx(
+      () => new Response('{}', { status: 201, headers: { 'Idempotency-Replayed': 'true' } }),
+    );
+    const r = await tool().handler(
+      { release_id: 55, file_path: pdf, type: 'rights_proof', idempotency_key: KEY },
+      ctx,
+    );
+    expect('error' in r && r.error.code).toBe('UNKNOWN_OUTCOME');
+    expect(toToolResult(r).isError).toBe(true);
+  });
+
   it('describes the retry rule, a 409 idempotency_key_processing and the 30-minute check', () => {
     const desc = tool().description;
     expect(desc).toContain('Retry with the same token, key, file and arguments;');

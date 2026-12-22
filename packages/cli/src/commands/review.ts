@@ -120,6 +120,14 @@ function hasDocumentId(body: unknown): boolean {
   return (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id !== '');
 }
 
+/** What an upload answered from an earlier one with the same key did, and what to read next. */
+function replayNote(release: string, recordReturned: boolean): string {
+  const opening = recordReturned
+    ? 'The API returned the response it stored for an earlier upload with this key: that upload was stored, and this one stored nothing new.'
+    : 'An earlier upload with this key was stored, but the API did not return its record; this upload stored nothing new.';
+  return `${opening} The document may have changed or been removed since; look for it with \`labelgrid review documents --release ${release}\`. If it was sent to answer a request, read the request's state with \`labelgrid review issues --release ${release}\`: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new key.`;
+}
+
 function idList(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.map((item) => String(isRecord(item) ? item.id : item));
@@ -408,7 +416,8 @@ async function uploadReviewDocument(
     );
     if ('error' in result) failWith(ctx, result.error);
     // An upload succeeds only with a document id; a marked replay is reported
-    // as stored, and any other success is an unknown outcome, never `null`.
+    // as stored, and any other success is an unknown outcome, never `null`. A
+    // success answered from an earlier upload also says this one stored nothing.
     if (result.replayUnavailable === true || !hasDocumentId(result.data)) {
       const list = `\`labelgrid review documents --release ${release}\``;
       if (result.replayUnavailable !== true) {
@@ -418,6 +427,21 @@ async function uploadReviewDocument(
           status: 0,
         });
       }
+      if (result.replayed === true) {
+        const note = replayNote(release, false);
+        if (ctx.out.json) {
+          printData(ctx.out, {
+            stored: true,
+            record_unavailable: true,
+            release_id: release,
+            replayed: true,
+            note,
+          });
+        } else {
+          printLine(ctx.out, `stored; record not returned. ${note}`);
+        }
+        return;
+      }
       if (ctx.out.json) {
         printData(ctx.out, { stored: true, record_unavailable: true, release_id: release });
       } else {
@@ -426,6 +450,14 @@ async function uploadReviewDocument(
           `stored; record not returned. List the release's documents with ${list}, and check the request's state before treating it as answered.`,
         );
       }
+      return;
+    }
+    if (result.replayed === true) {
+      printData(ctx.out, {
+        replayed: true,
+        note: replayNote(release, true),
+        data: (result.data as { data: unknown }).data,
+      });
       return;
     }
     printData(ctx.out, result.data);

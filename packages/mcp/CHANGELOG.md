@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same transport.
 - A timeout above 2147483647 ms is ignored with a warning instead of making
   every request fail.
+- upload_review_document says when the answer comes from an earlier upload with
+  the same idempotency_key and this one stored nothing new: `replayed: true` and
+  a note come with the record, which stays under `data`, or with the receipt
+  when the record is not returned.
 
 ## [0.11.0] - 2026-12-20
 

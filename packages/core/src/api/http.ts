@@ -70,6 +70,13 @@ type SendOpts = RequestOpts & { headers?: Record<string, string>; rawBody?: Body
  */
 export type Exchange<T = unknown> = { result: ApiResult<T>; status: number; replayed: boolean };
 
+/**
+ * A multipart POST's result. `replayed` is present, and true, only on a success
+ * the API marked `Idempotency-Replayed: true`: an earlier request with the same
+ * key succeeded, and this one ran nothing.
+ */
+export type MultipartResult<T = unknown> = ApiResult<T> & { replayed?: true };
+
 const TOKEN_SUGGESTION =
   'Check LABELGRID_API_TOKEN — create a new token in your dashboard under Profile → API Tokens.';
 
@@ -667,6 +674,9 @@ export class LabelGridClient {
    * symlink: a non-regular file or symlink returns FILE_NOT_FOUND, a different
    * file FILE_CHANGED, a file over the limit FILE_TOO_LARGE, all without
    * sending anything.
+   *
+   * A success the API returned again for the same idempotency key carries
+   * `replayed: true`; no other result has the field.
    */
   async postMultipart<T>(
     path: string,
@@ -679,7 +689,7 @@ export class LabelGridClient {
       maxBytes?: number;
       expectIdentity?: FileIdentity;
     },
-  ): Promise<ApiResult<T>> {
+  ): Promise<MultipartResult<T>> {
     const maxBytes = opts?.maxBytes;
     if (maxBytes !== undefined && !(Number.isSafeInteger(maxBytes) && maxBytes >= 0)) {
       return {
@@ -735,11 +745,12 @@ export class LabelGridClient {
       }
     }
     // Let fetch set the multipart Content-Type boundary; do not override it.
-    return this.send<T>('POST', path, {
+    const { result, replayed } = await this.exchange<T>('POST', path, {
       rawBody: form,
       idempotency: opts?.idempotency === true || opts?.idempotencyKey !== undefined,
       idempotencyKey: opts?.idempotencyKey,
     });
+    return replayed && 'data' in result ? { ...result, replayed: true } : result;
   }
 
   /**

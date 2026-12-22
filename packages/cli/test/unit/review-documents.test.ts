@@ -751,6 +751,120 @@ describe('review upload-document', () => {
     expect(file.size).toBe(20 * 1024 * 1024);
   });
 
+  describe('a replayed upload', () => {
+    const KEY = 'retry-key-0001';
+    const recordNote =
+      "The API returned the response it stored for an earlier upload with this key: that upload was stored, and this one stored nothing new. The document may have changed or been removed since; look for it with `labelgrid review documents --release 55`. If it was sent to answer a request, read the request's state with `labelgrid review issues --release 55`: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new key.";
+    const receiptNote =
+      "An earlier upload with this key was stored, but the API did not return its record; this upload stored nothing new. The document may have changed or been removed since; look for it with `labelgrid review documents --release 55`. If it was sent to answer a request, read the request's state with `labelgrid review issues --release 55`: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new key.";
+    const args = (): string[] => [
+      '--yes',
+      ...base,
+      pdfPath,
+      '--type',
+      'rights_proof',
+      '--issue',
+      '901',
+      '--tracks',
+      '3,7,12',
+      '--idempotency-key',
+      KEY,
+    ];
+    const replay = (body: unknown = created) =>
+      new Response(JSON.stringify(body), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Replayed': 'true' },
+      });
+    const replayWithoutRecord = () =>
+      new Response(null, {
+        status: 201,
+        headers: { 'Idempotency-Response-Unavailable': 'true', 'Idempotency-Replayed': 'true' },
+      });
+
+    it('--json: the same key twice prints the record, then a marked replay', async () => {
+      const seen = new Set<string | null>();
+      const fetch = (_url: string, init: RequestInit): Response => {
+        const key = header(init, 'Idempotency-Key');
+        if (seen.has(key)) return replay();
+        seen.add(key);
+        return json(created, 201);
+      };
+      const first = await runReal(['--json', ...args()], { env: ENV, fetch });
+      const second = await runReal(['--json', ...args()], { env: ENV, fetch });
+      for (const r of [first, second]) {
+        expect(r.code).toBe(0);
+        expect(r.fetches).toHaveLength(1);
+        const { url, init } = r.fetches[0];
+        expect(url).toBe(`${API}/releases/55/review-documents`);
+        expect(header(init, 'Idempotency-Key')).toBe(KEY);
+        const form = init.body as FormData;
+        expect(form.get('type')).toBe('rights_proof');
+        expect(form.get('review_issue_id')).toBe('901');
+        expect(form.getAll('track_ids[]')).toEqual(['3', '7', '12']);
+        const file = form.get('file') as File;
+        expect(file.name).toBe('proof.pdf');
+        expect(Buffer.from(await file.arrayBuffer()).toString()).toBe('%PDF-1.4 proof bytes');
+      }
+      expect(JSON.parse(first.stdout)).toStrictEqual(created);
+      expect(JSON.parse(second.stdout)).toStrictEqual({
+        replayed: true,
+        note: recordNote,
+        data: created.data,
+      });
+    });
+
+    it('a replay in human output says that nothing new was stored', async () => {
+      const general = { data: { ...created.data, review_issue_id: null, whole_release: true } };
+      const r = await runReal(
+        ['--yes', ...base, pdfPath, '--type', 'rights_proof', '--idempotency-key', KEY],
+        { env: ENV, fetch: () => replay(general) },
+      );
+      expect(r.code).toBe(0);
+      expect(r.stdout).toContain('replayed: true\n');
+      expect(r.stdout).toContain(`note: ${recordNote}\n`);
+      expect(r.stdout).toContain('"id":31');
+    });
+
+    it('a fresh upload shows no replay marker, in both modes', async () => {
+      for (const flags of [[], ['--json']]) {
+        const r = await runReal([...flags, ...args()], {
+          env: ENV,
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(0);
+        expect(r.stdout).toContain('rights_proof');
+        expect(r.stdout).not.toContain('replayed');
+        expect(r.stdout).not.toContain('note');
+      }
+    });
+
+    it('a replay whose record was not kept says that nothing new was stored', async () => {
+      const r = await runReal(args(), { env: ENV, fetch: replayWithoutRecord });
+      expect(r.code).toBe(0);
+      expect(r.stdout).toBe(`stored; record not returned. ${receiptNote}\n`);
+    });
+
+    it('--json: a replay whose record was not kept says that nothing new was stored', async () => {
+      const r = await runReal(['--json', ...args()], { env: ENV, fetch: replayWithoutRecord });
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.stdout)).toStrictEqual({
+        stored: true,
+        record_unavailable: true,
+        release_id: '55',
+        replayed: true,
+        note: receiptNote,
+      });
+    });
+
+    it('a replay without a document id is UNKNOWN_OUTCOME, in both modes', async () => {
+      for (const flags of [[], ['--json']]) {
+        const r = await runReal([...flags, ...args()], { env: ENV, fetch: () => replay({}) });
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+      }
+    });
+  });
+
   describe('the bytes sent are the bytes confirmed', () => {
     it('an in-place rewrite while the prompt is open still sends the original bytes', async () => {
       const p = join(dir, 'rewritten.pdf');

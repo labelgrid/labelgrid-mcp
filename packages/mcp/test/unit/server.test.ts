@@ -1,11 +1,13 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { type ApiResult, LabelGridClient } from '@labelgrid/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { type Config, FULL_WRITES_ACK, loadConfig } from '../../src/config.js';
 import { buildServer } from '../../src/server.js';
@@ -1142,6 +1144,76 @@ describe('buildServer handler exception safety', () => {
     await client.callTool({ name: 'boom', arguments: {} });
     const ok = await client.callTool({ name: 'get_account', arguments: { view: 'profile' } });
     expect(ok.isError).toBeFalsy();
+  });
+});
+
+describe('upload_review_document replay', () => {
+  let dir: string;
+  let pdf: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'lgmcp-upload-replay-'));
+    pdf = join(dir, 'rights.pdf');
+    writeFileSync(pdf, '%PDF-1.4 proof');
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('the same key twice returns the record, then a marked replay', async () => {
+    const body = {
+      data: { id: 31, type: 'rights_proof', review_issue_id: '901', whole_release: false },
+    };
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const seen = new Set<string | null>();
+    const keyOf = (init: RequestInit) => new Headers(init.headers).get('Idempotency-Key');
+    const fetchFn = async (url: string, init: RequestInit) => {
+      calls.push({ url: String(url), init });
+      const key = keyOf(init);
+      const headers: Record<string, string> = seen.has(key)
+        ? { 'Idempotency-Replayed': 'true' }
+        : {};
+      seen.add(key);
+      return new Response(JSON.stringify(body), { status: 201, headers });
+    };
+    const client = await connectWithTools(
+      config({ fullWrites: true }),
+      fetchFn as unknown as typeof fetch,
+      allTools(),
+    );
+    const upload = () =>
+      client.callTool({
+        name: 'upload_review_document',
+        arguments: {
+          release_id: 55,
+          file_path: pdf,
+          type: 'rights_proof',
+          review_issue_id: '901',
+          track_ids: [3, 7, 12],
+          idempotency_key: 'retry-key-0001',
+        },
+      });
+    const first = await upload();
+    const second = await upload();
+    expect(calls).toHaveLength(2);
+    for (const { url, init } of calls) {
+      expect(url).toBe('https://api.example.test/api/public/releases/55/review-documents');
+      expect(keyOf(init)).toBe('retry-key-0001');
+      const form = init.body as FormData;
+      expect(form.get('type')).toBe('rights_proof');
+      expect(form.get('review_issue_id')).toBe('901');
+      expect(form.getAll('track_ids[]')).toEqual(['3', '7', '12']);
+      const file = form.get('file') as File;
+      expect(file.name).toBe('rights.pdf');
+      expect(Buffer.from(await file.arrayBuffer()).toString()).toBe('%PDF-1.4 proof');
+    }
+    expect(first.isError).toBeUndefined();
+    expect(second.isError).toBeUndefined();
+    const parsed = (r: unknown): unknown =>
+      JSON.parse((r as { content: Array<{ text: string }> }).content[0].text);
+    expect(parsed(first)).toStrictEqual(body);
+    expect(parsed(second)).toStrictEqual({
+      replayed: true,
+      note: "The API returned the response it stored for an earlier upload with this idempotency_key: that upload was stored, and this one stored nothing new. The document may have changed or been removed since; look for it with get_release_review view documents. If it was sent to answer a request, read the request's state with get_release_review view issues: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new idempotency_key.",
+      data: body.data,
+    });
   });
 });
 
