@@ -292,7 +292,9 @@ describe('get_analytics_availability', () => {
   });
 
   it('points get_analytics callers to it first', () => {
-    expect(byName('get_analytics_availability').description).toContain('before get_analytics');
+    expect(byName('get_analytics_availability').description).toContain(
+      'Read it before get_analytics so an unreported section',
+    );
   });
 });
 

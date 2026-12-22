@@ -359,7 +359,15 @@ describe('get_release_review view documents', () => {
       verdict: 'insufficient',
       verdict_reason: 'unsigned',
     };
-    const { ctx } = harness({ data: [row], upload });
+    const wholeRelease = {
+      ...rest,
+      id: 10,
+      whole_release: true,
+      track_ids: [],
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
+    };
+    const { ctx } = harness({ data: [row, wholeRelease], upload });
     const r = await byName('get_release_review').handler(
       { release_id: 55, view: 'documents' },
       ctx,
@@ -369,6 +377,13 @@ describe('get_release_review view documents', () => {
       verdict: 'insufficient',
       verdict_reason: 'unsigned',
       track_ids: [1000],
+    });
+    expect(data.data[1]).toMatchObject({
+      id: 10,
+      whole_release: true,
+      track_ids: [],
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
     });
   });
 

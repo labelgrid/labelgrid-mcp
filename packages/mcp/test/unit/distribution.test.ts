@@ -128,7 +128,7 @@ describe('distribution toolset shape', () => {
   it('distribute_release says the reasons also count licenses and copies, and when a license is replaced', () => {
     const desc = byName('distribute_release').description;
     expect(desc).toContain(
-      'Reasons also count track licenses (no read shows their verdict) and copies of an insufficient file: if no document on that request’s tracks is insufficient, ask for a corrected file; replace a license (manage_track_license action update) only if missing lists track_license.',
+      'Reasons also count track licenses (no read shows their verdict) and copies of an insufficient file: if no document on that request’s tracks or whole_release is insufficient, ask for a corrected file; replace a license (manage_track_license action update) only if missing lists track_license.',
     );
     expect(desc).toMatch(
       /upload a corrected file under a new idempotency_key\. Reasons also count track licenses/,
