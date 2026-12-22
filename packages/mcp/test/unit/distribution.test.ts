@@ -125,6 +125,19 @@ describe('distribution toolset shape', () => {
     expect(desc).not.toMatch(/\b\d{4}\b/);
   });
 
+  it('distribute_release says the reasons also count licenses and copies, and when a license is replaced', () => {
+    const desc = byName('distribute_release').description;
+    expect(desc).toContain(
+      'Reasons also count track licenses (no read shows their verdict) and copies of an insufficient file: if no document on that request’s tracks or whole_release is insufficient, ask for a corrected file; replace a license (manage_track_license action update) only if missing lists track_license.',
+    );
+    expect(desc).toMatch(
+      /upload a corrected file under a new idempotency_key\. Reasons also count track licenses/,
+    );
+    expect(desc).toMatch(
+      /only if missing lists track_license\. For each, add new proof covering every track the request is about/,
+    );
+  });
+
   it('manage_track_license states what an upload needs', () => {
     const desc = byName('manage_track_license').description;
     expect(desc).toMatch(
@@ -138,6 +151,15 @@ describe('distribution toolset shape', () => {
   it('carries the immutability caveats in the upload/delete descriptions', () => {
     expect(byName('upload_asset').description).toContain('immutable');
     expect(byName('delete_asset').description).toContain('draft');
+  });
+
+  it('keeps the draft-only, cover-art and immutability rules in the asset descriptions', () => {
+    const del = byName('delete_asset').description;
+    expect(del).toContain('Allowed only while the parent release is an editable draft');
+    expect(del).toContain('Cover art cannot be deleted');
+    expect(byName('upload_asset').description).toContain(
+      'All assets become immutable once the release is distributed',
+    );
   });
 });
 
@@ -478,7 +500,7 @@ describe('standalone distribution actions', () => {
     });
   });
 
-  it('confirm_review says a blocker is found by id and a note clears it only when both flags are true', () => {
+  it('confirm_review finds a blocker by id, refreshes after a fix and matches it again by code', () => {
     const desc = byName('confirm_review').description;
     expect(desc).toMatch(
       /blocking_issues_open lists each blocker's id and code: find it by id in get_release_review view quality_report; answer with a note only if its requires_feedback and allow_user_note are both true, else fix it/,
@@ -486,8 +508,9 @@ describe('standalone distribution actions', () => {
     expect(desc).not.toContain('answer with a review-issue note before retrying');
     expect(desc).toContain('Re-read before retrying; stop if still blocking.');
     expect(desc).toContain(
-      'else fix it, then run refresh_quality_report. Re-read before retrying; stop if still blocking.',
+      'else fix it, run refresh_quality_report (refused: stop), then read the report detailed (hold false: stop) until checks_in_progress and stale are false and match the blocker by code (its id can change; none with that code: cleared). Re-read before retrying; stop if still blocking.',
     );
+    expect(desc).not.toContain('then run refresh_quality_report. Re-read');
   });
 
   it('a blocking_issues_open refusal reaches the result with each blocker as id and code only', async () => {

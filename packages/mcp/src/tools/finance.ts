@@ -560,11 +560,11 @@ const queryFinancials: ToolDef = {
   gate: 'read',
   title: 'Query financial data',
   description:
-    'Query your financial data. Pick ONE view with `view`: ' +
+    'Query your financial data. Pick ONE `view`: ' +
     '`statements` lists your royalty statements, paginated — `filters`: label_id, release_id, isrc, upc, start_date/end_date; group_by="release" rolls totals up per release. ' +
     '`statement_detail` retrieves one statement by `invoice_number` (required). ' +
     '`transactions` lists account transactions, paginated — same `filters` and `group_by`; sort with `sort`. ' +
-    '`royalty_breakdown` returns a cursor-paginated royalty breakdown — `group_by` is REQUIRED for this view: a comma-separated, ordered subset of: track, dsp, release, territory, period (e.g. "release,dsp"); same `filters`; pass `cursor` to page. ' +
+    '`royalty_breakdown` is cursor-paginated — `group_by` is REQUIRED: a comma-separated, ordered subset of: track, dsp, release, territory, period (e.g. "release,dsp"); same `filters`; pass `cursor` to page. ' +
     "Use download_statement for statement line items (CSV) or the invoice PDF. response_format:'detailed' returns the verbatim API response.",
   inputShape: {
     view: z
@@ -639,7 +639,7 @@ const downloadStatement: ToolDef = {
   gate: 'read',
   title: 'Download a statement file',
   description:
-    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'` downloads statement line items — pass invoice_number for one statement, OR a start_date/end_date range to export across statements; with save_to_path the CSV is written there and the byte count returned; otherwise it is returned inline, truncated at 100KB (truncated: true) — use save_to_path for large exports. `format: 'invoice_pdf'` downloads the invoice PDF — invoice_number and save_to_path are both REQUIRED (the PDF is binary). An existing file is never overwritten (returns FILE_EXISTS).",
+    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'` downloads statement line items — pass invoice_number for one statement, OR a start_date/end_date range to export across statements; with save_to_path the CSV is written there and the byte count returned; otherwise it is returned inline, truncated at 100KB (truncated: true) — use save_to_path for large exports. `format: 'invoice_pdf'` downloads the invoice PDF — invoice_number and save_to_path are both REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
   inputShape: {
     format: z.enum(['csv', 'invoice_pdf', 'artist_statement_pdf']).describe('Which file.'),
     account_id: z.string().uuid(ACCOUNT_ID_MESSAGE).optional(),

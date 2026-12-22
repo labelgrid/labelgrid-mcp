@@ -10,7 +10,7 @@ const listReferenceData: ToolDef = {
   gate: 'read',
   title: 'List reference data',
   description:
-    'Fetch a LabelGrid reference dataset used to resolve the IDs and codes the catalog and release tools expect. Pick ONE dataset with `type`: ' +
+    'Fetch a reference dataset that resolves the IDs and codes other tools expect. Pick ONE `type`: ' +
     '`genres` and `genre_categories` (genre IDs), `languages` (audio/metadata language codes), `contributor_roles`, `instruments`, `distro_outlets` (the outlets/stores available to you), ' +
     '`territories` (country codes), `issue_definitions` (review issue codes — string slugs — with severity and whether they block distribution), ' +
     'or `webhook_event_types` (event types with their payload schemas). ' +

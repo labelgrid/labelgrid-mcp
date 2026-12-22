@@ -228,8 +228,8 @@ const manageReleaseLinks: ToolDef = {
   gate: 'safe_write',
   title: 'Manage a release smart link',
   description:
-    "Manage a release's smart-link landing page. Pick ONE action with `action`: " +
-    '`update_landing_config` replaces the configuration with `config` (required for this action) — `config.actions` uses the v2 action-list contract (one entry per call-to-action); other keys: links_page_enabled, config_mode, page_style, custom_cta_text, custom_description, pre_order_links. ' +
+    "Manage a release's smart-link landing page. Pick ONE `action`: " +
+    '`update_landing_config` replaces the configuration with `config` (required) — `config.actions` uses the v2 action-list contract (one entry per call-to-action); other keys: links_page_enabled, config_mode, page_style, custom_cta_text, custom_description, pre_order_links. ' +
     '`create_short_url` creates (or returns the existing) short URL for the landing page — safe to repeat.',
   inputShape: {
     release_id: releaseId,
@@ -264,7 +264,7 @@ const addReviewIssueNote: ToolDef = {
   gate: 'safe_write',
   title: 'Add a note to a review issue',
   description:
-    'Add a note to a release review issue — to explain a fix, add reviewer context, or give a written answer (code metadata.ai-disclosure-understated takes a note, never a document). Only if `allow_user_note` is true; else 422 ISSUE_NOTES_NOT_ALLOWED. Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues (response_format detailed) with the notes seen before it, and do not resend if unsure. `review_issue_id` comes from get_release_review view issues (view quality_report during a hold).',
+    'Add a note to a release review issue — to explain a fix, add reviewer context, or give a written answer (code metadata.ai-disclosure-understated takes a note, never a document). Only if `allow_user_note` is true; else 422 ISSUE_NOTES_NOT_ALLOWED. Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues (response_format detailed) with the notes seen before it, and do not resend if unsure. During a hold no read lists notes: the note is in only if the issue level changed to answered after the call. `review_issue_id` comes from get_release_review view issues (view quality_report during a hold).',
   inputShape: {
     review_issue_id: decimalId,
     note: z.string().describe('The note text, 10 to 2,000 characters.'),
