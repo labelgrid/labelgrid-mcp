@@ -47,11 +47,14 @@ describe('release skill: answering review requests', () => {
       /The request can list several numbered items \(files to upload, questions to answer in a note\): do each one that is not done yet\. After an amendment, do not send again what you already sent for an earlier item; if you cannot tell which items are done, ask the user\. `answered: true` does not mean every item is done, and a later item can be added/,
     );
     expect(skill).toMatch(
-      /Where `revision` is present, an amendment raises it and returns `answered` to `false`\. Where it is absent, `answered` can stay `true` after an item is added: compare the text/,
+      /Where `revision` is present, an amendment raises it and returns `answered` to `false`; a request amended before the API sent `revision` can still show `answered: true`\. Where it is absent, `answered` can stay `true` after an item is added: compare the text\. A document for a later item or a later request needs a new `idempotency_key`/,
     );
   });
 
   it('checks a proof-of-rights request is still open and unchanged before writing', () => {
+    expect(skill).toMatch(
+      /`attention_owner` stays `none`, so check the field itself, also when you found the issue in `view: 'issues'`/,
+    );
     expect(skill).toMatch(
       /When you show the request to the user, note its `issue_id`, `revision` and `opened_at`: a higher `revision` is an amended request, another `opened_at` is a new one/,
     );

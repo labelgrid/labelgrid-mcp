@@ -266,9 +266,10 @@ cannot change.
   each one that is not done yet. After an amendment, do not send again what you already
   sent for an earlier item; if you cannot tell which items are done, ask the user.
   `answered: true` does not mean every item is done, and a later item can be added.
-  Where `revision` is present, an amendment raises it and returns `answered` to `false`.
+  Where `revision` is present, an amendment raises it and returns `answered` to `false`;
+  a request amended before the API sent `revision` can still show `answered: true`.
   Where it is absent, `answered` can stay `true` after an item is added: compare the
-  text. A document for a later request needs a new `idempotency_key`.
+  text. A document for a later item or a later request needs a new `idempotency_key`.
 
 ### Taking a release down
 
