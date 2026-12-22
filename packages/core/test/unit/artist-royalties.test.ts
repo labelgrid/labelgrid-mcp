@@ -298,6 +298,37 @@ describe('createArtistExpense', () => {
     expect(error.message).toContain('does not show that it has no release');
   });
 
+  it.each([
+    {
+      name: 'shows a release beside a null release_id',
+      response: expenseText('').replace(
+        '"release":null',
+        `"release":{"id":42,"public_id":"${REL}","title":"Tide"}`,
+      ),
+      says: 'a release that was not sent',
+    },
+    {
+      name: 'has a null release_id and no release key',
+      response: expenseText('').replace(',"release":null', ''),
+      says: 'does not show that it has no release',
+    },
+    {
+      name: 'shows a release_id beside a null release',
+      response: expenseText('').replace('"release_id":null', `"release_id":"${REL}"`),
+      says: 'a release that was not sent',
+    },
+  ])(
+    'a create that sent no release is not done on a record that $name',
+    async ({ response, says }) => {
+      const { client } = clientWith(() => raw(201, response));
+      const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
+      expect(error.code).toBe('UNKNOWN_OUTCOME');
+      expect(error.status).toBe(201);
+      expect(error.message).toContain(says);
+      expect(error.details).toEqual({ expense_id: EXPENSE_ID });
+    },
+  );
+
   it('a create answered other than 201 is UNKNOWN_OUTCOME that says to look for it first, then send it again with the same key', async () => {
     const { client } = clientWith(() => raw(202, '{"id":7,"queued":true}'));
     const error = errorOf(await createArtistExpense(client, body, KEY, READ_BACK));
