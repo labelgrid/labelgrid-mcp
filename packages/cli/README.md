@@ -239,7 +239,7 @@ labelgrid beatport enable --label 123 --listed no --genres "House,Tech House"
 
 ## `--json` and scripting
 
-By default the CLI prints human-readable tables and `key: value` text. With `--json` it prints the **raw API response** to stdout, so it composes with `jq` and shell pipelines:
+By default the CLI prints human-readable tables and `key: value` text. With `--json` it prints the **raw API response** to stdout, so it composes with `jq` and shell pipelines. A `release distribute` or release/track `catalog create` that the API answered from an earlier call with the same `--idempotency-key` prints `{ replayed, note, data }`, with that response under `data`:
 
 ```bash
 # Every live release id

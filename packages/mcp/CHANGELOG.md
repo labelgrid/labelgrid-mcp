@@ -44,8 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the output is `{ replayed: true, note, data }`, with the earlier response under
   `data` (a created record's `id` is at `data.id`), instead of looking like a
   new success.
-- A blank `idempotency_key` is refused on these tools; it used to turn off the
-  retry protection.
+- An `idempotency_key` that is blank, or has a character other than letters,
+  digits, `_` and `-`, is refused on these tools before any request is sent; a
+  blank one used to turn off the retry protection.
 
 ## [0.11.0] - 2026-12-20
 
