@@ -52,6 +52,33 @@ describe('auth login/logout', () => {
     expect(store.token).toBeNull();
   });
 
+  it.each(['   ', '\t', ' \n '])(
+    'login refuses a --token that is blank after trimming and keeps the stored token (%j)',
+    async (value) => {
+      const store = memoryStore('stored-token-value-0001');
+      const r = await run(['auth', 'login', '--token', value], { store });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('NO_TOKEN');
+      expect(store.load()).toBe('stored-token-value-0001');
+      expect(r.stdout).not.toContain('Token stored');
+    },
+  );
+
+  it('login with --token "" is NO_TOKEN', async () => {
+    const store = memoryStore('stored-token-value-0001');
+    const r = await run(['auth', 'login', '--token', ''], { store });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('NO_TOKEN');
+    expect(store.load()).toBe('stored-token-value-0001');
+  });
+
+  it('login passes a padded, non-blank --token to save as given', async () => {
+    const store = memoryStore();
+    const r = await run(['auth', 'login', '--token', ' padded-tok-123 '], { store });
+    expect(r.code).toBe(0);
+    expect(store.token).toBe(' padded-tok-123 ');
+  });
+
   it('logout clears the stored token', async () => {
     const store = memoryStore('old-tok');
     const r = await run(['auth', 'logout'], { env: {}, store });

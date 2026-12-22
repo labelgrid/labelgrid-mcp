@@ -15,8 +15,9 @@ import {
 } from '@labelgrid/core';
 import type { Command } from 'commander';
 import type { CommandContext } from './context.js';
+import { displayText } from './display.js';
 import { apiFailure } from './errors.js';
-import { printApiError, printData } from './output.js';
+import { maskError, printApiError, printData, scrubSecrets } from './output.js';
 
 /** Awaits an API result; prints data (exit 0) or the error (throws exit 1). */
 export async function runApi(
@@ -134,6 +135,34 @@ export function requireRecordRef(cmd: Command, flag: string, value: string): str
 /** Prints a structured error and throws exit 1 (for locally-detected errors). */
 export function failWith(ctx: CommandContext, error: ApiError): never {
   printApiError(ctx.out, error);
+  throw apiFailure();
+}
+
+/**
+ * Prints a structured error, then (outside `--json`) its suggestion on its
+ * own line, and ends the command with exit 1. The error is masked first; the
+ * stderr lines show its text escaped, the `--json` error on stdout is the
+ * masked error as it is.
+ */
+export function fail(ctx: CommandContext, received: ApiError): never {
+  const { stderr, stdout, secrets } = ctx.out;
+  const error = maskError(received, secrets);
+  // A stderr that cannot be written does not stop the --json error or the exit with 1.
+  const toStderr = (text: string): void => {
+    try {
+      stderr.write(text);
+    } catch {
+      // Nothing more can be shown there; the exit code still reports the failure.
+    }
+  };
+  toStderr(
+    `${scrubSecrets(`${displayText(error.code)}: ${displayText(error.message)}`, secrets)}\n`,
+  );
+  if (ctx.out.json) {
+    stdout.write(`${JSON.stringify({ error }, null, 2)}\n`);
+  } else if (error.suggestion !== undefined) {
+    toStderr(`${scrubSecrets(displayText(error.suggestion), secrets)}\n`);
+  }
   throw apiFailure();
 }
 

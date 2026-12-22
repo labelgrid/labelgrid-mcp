@@ -90,8 +90,8 @@ All configuration is via environment variables in your client config.
 | `LABELGRID_ENABLE_EXPENSE_COMMITS` | `false` | Allow committing artist expenses (`commit_artist_expense`). Needs full writes armed. |
 | `LABELGRID_READ_ONLY` | `false` | Force reads only; overrides both write flags. |
 | `LABELGRID_TOOLSETS` | all except `webhooks` | Comma-separated subset of toolsets to expose. |
-| `LABELGRID_TIMEOUT_MS` | `60000` | JSON request timeout in milliseconds. Must be a positive integer; a bad value is ignored with a warning. |
-| `LABELGRID_TRANSFER_TIMEOUT_MS` | `600000` | Upload/download transfer timeout in milliseconds (for presigned uploads and statement downloads). Same validation. |
+| `LABELGRID_TIMEOUT_MS` | `60000` | JSON request timeout in milliseconds. Must be a whole number from 1 to 2147483647; any other value is ignored with a warning. |
+| `LABELGRID_TRANSFER_TIMEOUT_MS` | `600000` | Upload/download transfer timeout in milliseconds (for presigned uploads and statement downloads). Same range and warning. |
 | `LABELGRID_DOWNLOAD_DIR` | `~/Downloads` if it exists, else the working directory | The only directory `download_statement` may write a `save_to_path` into; a path outside it is refused. |
 
 Valid toolsets (8): `account`, `reference`, `catalog`, `releases`, `insights`, `finance`, `webhooks`, `distribution`.

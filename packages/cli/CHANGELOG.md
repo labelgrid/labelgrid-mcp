@@ -14,6 +14,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolved, also when the environment changed after the program was built.
 - The review upload-document prompt masks a token held in the --tracks value or
   in the track list it shows.
+- auth login refuses a --token that is blank after trimming (NO_TOKEN); the
+  stored token is kept.
+- download --statement --type invoice checks the answer before writing: it must
+  be a status 200 application/pdf answer whose bytes start with %PDF- and hold
+  %%EOF in their last 1024 bytes; anything else fails and an existing file is
+  kept.
+- download --statement --type csv no longer writes the API's export-status
+  answer into the output file. The API answers that route with an export status
+  and a link, not a CSV file, so the command fails with DOWNLOAD_FAILED and an
+  existing file is kept; it cannot deliver a statement CSV until the export can
+  be collected.
+- review upload-document sends nothing unless its idempotency key line was shown
+  unmasked and stderr confirmed it (KEY_NOT_SHOWN); under --json the error
+  reaches stdout even when stderr cannot be written.
+- A timeout above 2147483647 ms is ignored with a warning instead of making
+  every request fail.
+- artist-royalties commit-expense commits nothing when a term of its preview
+  would be masked or stderr does not confirm the preview (PREVIEW_INCOMPLETE);
+  an account expense's preview names its release.
 
 ## [0.6.0] - 2026-12-20
 

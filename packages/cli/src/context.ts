@@ -11,7 +11,7 @@
  */
 
 import { constants as osConstants } from 'node:os';
-import { LabelGridClient, parseTimeoutMs } from '@labelgrid/core';
+import { LabelGridClient, MAX_TIMEOUT_MS, parseTimeoutMs } from '@labelgrid/core';
 import type { TokenStore } from './credentials.js';
 import { defaultTokenStore } from './credentials.js';
 import { CliError } from './errors.js';
@@ -193,9 +193,10 @@ export function resolveToken(
 }
 
 /**
- * Resolves one timeout: the flag wins over the env var; a non-positive-integer
- * value (from either source) is ignored — the client default applies — and a
- * single warning is written to stderr.
+ * Resolves one timeout: the flag wins over the env var. A value that is not a
+ * whole number of milliseconds from 1 to {@link MAX_TIMEOUT_MS} (the limit of
+ * Node's timers) is ignored with one warning on stderr: an ignored flag falls
+ * back to the env var, and an ignored env var to the client default.
  */
 function resolveOneTimeout(
   flagValue: string | undefined,
@@ -209,7 +210,7 @@ function resolveOneTimeout(
   if (fromFlag.invalid) {
     stderr.write(
       scrubSecrets(
-        `${flagName} must be a positive integer of milliseconds; ignoring "${flagValue}".\n`,
+        `${flagName} must be a whole number of milliseconds from 1 to ${MAX_TIMEOUT_MS}; ignoring "${flagValue}".\n`,
         secrets,
       ),
     );
@@ -220,7 +221,7 @@ function resolveOneTimeout(
   if (fromEnv.invalid) {
     stderr.write(
       scrubSecrets(
-        `${envName} must be a positive integer of milliseconds; ignoring "${envValue}".\n`,
+        `${envName} must be a whole number of milliseconds from 1 to ${MAX_TIMEOUT_MS}; ignoring "${envValue}".\n`,
         secrets,
       ),
     );

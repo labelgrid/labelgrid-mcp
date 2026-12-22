@@ -174,6 +174,15 @@ async function turns(n: number): Promise<void> {
   for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
+/** Polls until `check` holds or about two seconds pass; returns whether it held. */
+async function waitFor(check: () => boolean): Promise<boolean> {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return check();
+}
+
 describe('artist-royalties reads', () => {
   it('accounts routes the search and paging', async () => {
     const r = await run(ar('accounts', '--search', 'ada', '--page', '2', '--per-page', '10'));
@@ -1499,11 +1508,132 @@ describe('artist-royalties commit-expense', () => {
     expect(writes(r)).toBe(0);
   });
 
-  it('a preview term that is an object holding a token with a quote is masked', async () => {
+  it.each<[string, string, Record<string, unknown>]>([
+    ['an amount', '987654', { ...EXPENSE, amount: 987654, ledger_amount: -987654 }],
+    [
+      'the artist name',
+      'Ada Lovelace-0001',
+      {
+        ...EXPENSE,
+        account: { account_number: ACCOUNT, artist: { id: 5, name: 'Ada Lovelace-0001' } },
+      },
+    ],
+    [
+      'the title of the release paid',
+      'Night Drive-0001',
+      {
+        ...RELEASE_EXPENSE,
+        release: { id: 9, public_id: RELEASE, title: 'Live: Night Drive-0001' },
+      },
+    ],
+    [
+      'the title of the release on an account expense',
+      'Night Drive-0001',
+      {
+        ...EXPENSE,
+        release_id: RELEASE,
+        release: { id: 9, public_id: RELEASE, title: 'Live: Night Drive-0001' },
+      },
+    ],
+    ['the fixed text of the prompt', 'cannot be undone', { ...EXPENSE }],
+  ])(
+    'commit-expense commits nothing when a term it would show is masked: %s',
+    async (_what, token, data) => {
+      const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+        env: { LABELGRID_API_TOKEN: token },
+        answer: 'y',
+        stub: commitStub({ data }, { data: { ...data, committed: true } }),
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
+      expect(r.stderr).toContain('The term is masked in every output while this token is in use.');
+      expect(r.stderr).not.toContain('Type y to confirm');
+      expect(r.stderr).not.toContain(token);
+      expect(writes(r)).toBe(0);
+      expect(r.calls.map((c) => c.method)).toEqual(['get']);
+    },
+  );
+
+  it('commit-expense shows the release of an account expense in its preview', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'n',
+      stub: commitStub({
+        data: {
+          ...EXPENSE,
+          release_id: RELEASE,
+          release: { id: 9, public_id: RELEASE, title: 'Live: Night Drive' },
+        },
+      }),
+    });
+    expect(r.stderr).toContain(`release: Live: Night Drive (${RELEASE})`);
+    expect(writes(r)).toBe(0);
+  });
+
+  it.each(['released', 'rejected', 'never'] as const)(
+    'commit-expense reads the answer only after stderr confirms the terms: %s',
+    async (outcome) => {
+      type Done = (err?: Error | null) => void;
+      let held: Done | undefined;
+      const stderr = new Buf();
+      stderr.write = (chunk: string, done?: Done): boolean => {
+        stderr.chunks.push(chunk);
+        if (chunk.startsWith(`expense ${EXPENSE_ID}\n`)) held = done;
+        else done?.();
+        return true;
+      };
+      const readLine = vi.fn(async () => 'y');
+      let patches = 0;
+      const start = () =>
+        runReal(ar('commit-expense', String(EXPENSE_ID)), {
+          env: ENV,
+          stderr,
+          readLine,
+          fetch: (_url, init) => {
+            if (init.method !== 'PATCH') return json(EXPENSE);
+            patches++;
+            return json({ ...EXPENSE, committed: true });
+          },
+        });
+      const expectWaiting = (): void => {
+        expect(patches).toBe(0);
+        expect(readLine).not.toHaveBeenCalled();
+      };
+      let r: Awaited<ReturnType<typeof start>>;
+      if (outcome === 'never') {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          const running = start();
+          for (let i = 0; i < 1000 && held === undefined; i++) await turns(1);
+          expect(held).toBeDefined();
+          expectWaiting();
+          await vi.advanceTimersByTimeAsync(WRITE_ACK_TIMEOUT_MS);
+          r = await running;
+        } finally {
+          vi.useRealTimers();
+        }
+      } else {
+        const running = start();
+        expect(await waitFor(() => held !== undefined)).toBe(true);
+        expectWaiting();
+        held?.(outcome === 'rejected' ? new Error('EPIPE') : undefined);
+        r = await running;
+      }
+      if (outcome === 'released') {
+        expect(r.code).toBe(0);
+        expect(patches).toBe(1);
+      } else {
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
+        expect(patches).toBe(0);
+      }
+    },
+  );
+
+  it('a preview term that is an object holding a token with a quote stops the commit before the prompt', async () => {
     const token = 'tok"quote\\back-123456';
     const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
       env: { LABELGRID_API_TOKEN: token },
-      answer: 'n',
+      answer: 'y',
       stub: commitStub({
         data: {
           ...RELEASE_EXPENSE,
@@ -1512,7 +1642,8 @@ describe('artist-royalties commit-expense', () => {
       }),
     });
     expect(r.code).toBe(1);
-    expect(r.stderr).toContain('Type y to confirm');
+    expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
+    expect(r.stderr).not.toContain('Type y to confirm');
     expect(r.stderr).not.toContain('back-123456');
     expect(writes(r)).toBe(0);
   });
@@ -1905,12 +2036,12 @@ describe('artist-royalties commit-expense', () => {
     expect(r.fetches.filter((f) => f.init.method === 'PATCH')).toHaveLength(1);
   });
 
-  it('commit-expense reports a change between two amounts that a held token prints alike', async () => {
+  it('commit-expense reports a change to an amount the held token masks', async () => {
     const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
       answer: 'y',
       env: { LABELGRID_API_TOKEN: '987654' },
       stub: commitStub(
-        { data: { ...EXPENSE, amount: 987654, ledger_amount: -987654 } },
+        { data: { ...EXPENSE } },
         { data: { ...EXPENSE, committed: true, amount: 1987654, ledger_amount: -1987654 } },
       ),
     });
@@ -1918,6 +2049,7 @@ describe('artist-royalties commit-expense', () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('COMMITTED_WITH_CHANGES');
     expect(r.stderr).toContain('amount changed between the preview and the commit');
+    expect(r.stderr).not.toContain('987654');
   });
 
   it('commit-expense --yes prints API text escaped', async () => {
