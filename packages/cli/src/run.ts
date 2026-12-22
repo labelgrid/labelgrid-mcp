@@ -33,6 +33,34 @@ export async function runApi(
   return result.data;
 }
 
+/**
+ * Sends a POST that supports an idempotency key. A success the API marks as an
+ * earlier request's response is printed as `{ replayed, note, data }`.
+ */
+export async function runKeyedPost(
+  ctx: CommandContext,
+  path: string,
+  body: unknown,
+  idempotencyKey: string | undefined,
+  note: string,
+): Promise<void> {
+  const { result, replayed } = await ctx.client.exchange<unknown>('POST', path, {
+    body,
+    idempotency: true,
+    idempotencyKey,
+  });
+  const earlier = 'data' in result && (replayed || result.replayUnavailable === true);
+  const shown = earlier ? { data: { replayed: true, note, data: result.data } } : result;
+  await runApi(ctx, Promise.resolve(shown));
+}
+
+/** Refuses a blank key: the API treats it as no key, which turns off the retry protection. */
+export function refuseBlankKey(cmd: Command, key: string | undefined): void {
+  if (key !== undefined && key.trim() === '') {
+    cmd.error('--idempotency-key must not be blank.');
+  }
+}
+
 /** A positive decimal id: no sign, no leading zero, no dot segment. */
 export const DECIMAL_ID = /^[1-9][0-9]*$/;
 

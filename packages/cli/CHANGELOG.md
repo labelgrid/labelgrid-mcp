@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a note come with the record, which stays under `data`; when the record is not
   returned they come with the `--json` receipt, and the plain-text receipt line
   carries the note.
+- `release distribute` and release/track `catalog create` now say when the API
+  answered from an earlier successful call with the same idempotency key: the
+  output is `{ replayed: true, note, data }`, with the earlier response under
+  `data` (a created record's `id` is at `data.id`), instead of looking like a
+  new success.
+- A blank `--idempotency-key` is refused on these commands; it used to turn off
+  the retry protection.
 
 ## [0.6.0] - 2026-12-20
 

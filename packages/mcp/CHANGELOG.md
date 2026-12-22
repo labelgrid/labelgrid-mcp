@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same idempotency_key and this one stored nothing new: `replayed: true` and
   a note come with the record, which stays under `data`, or with the receipt
   when the record is not returned.
+- `distribute_release` and release/track `create_catalog_item` now say when the
+  API answered from an earlier successful call with the same idempotency_key:
+  the output is `{ replayed: true, note, data }`, with the earlier response under
+  `data` (a created record's `id` is at `data.id`), instead of looking like a
+  new success.
+- A blank `idempotency_key` is refused on these tools; it used to turn off the
+  retry protection.
 
 ## [0.11.0] - 2026-12-20
 

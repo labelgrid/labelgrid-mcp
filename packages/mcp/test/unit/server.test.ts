@@ -1217,6 +1217,203 @@ describe('upload_review_document replay', () => {
   });
 });
 
+describe('a repeated distribute_release or create_catalog_item', () => {
+  const KEY = 'retry-key-1';
+  const REPLAYED = { 'Idempotency-Replayed': 'true' };
+  const UNAVAILABLE = { 'Idempotency-Response-Unavailable': 'true' };
+  const submitted = { message: 'Release submitted for distribution.', status: 'pending_review' };
+  const record = { id: 77, cat: 'C1', state: 'draft' };
+  type Write = {
+    label: string;
+    name: string;
+    args: Record<string, unknown>;
+    path: string;
+    /** The JSON body sent, or undefined for a request without one. */
+    sent: unknown;
+    status: number;
+    body: unknown;
+    note: string;
+  };
+  const distribute: Write = {
+    label: 'distribute_release',
+    name: 'distribute_release',
+    args: { release_id: 12 },
+    path: '/releases/12/distribute',
+    sent: undefined,
+    status: 200,
+    body: submitted,
+    note: 'An earlier distribute call for this release with this idempotency_key succeeded, and this call submitted nothing new. data is the response to that earlier call, or null when no copy was kept. The release may have changed since, for example been sent back: read its review_status and preflight_hold with get_catalog_item (entity release, id 12). Do not repeat the call with a new key only because of this answer: a new idempotency_key makes a new submission.',
+  };
+  const creates: Write[] = [
+    {
+      label: 'create_catalog_item release',
+      name: 'create_catalog_item',
+      args: { entity: 'release', fields: { cat: 'C1' } },
+      path: '/releases',
+      sent: { cat: 'C1' },
+      status: 201,
+      body: record,
+      note: 'An earlier create with this idempotency_key succeeded, and this call created nothing new. data is the release as it was then, or null when no copy was kept. It may have been changed or deleted since: read it with get_catalog_item (entity release, id from data.id). When data is null, look for it with search_catalog (entity release) by the values you sent, and use a record only when exactly one matches. A new idempotency_key creates another release.',
+    },
+    {
+      label: 'create_catalog_item track',
+      name: 'create_catalog_item',
+      args: { entity: 'track', fields: { cat: 'C1' } },
+      path: '/tracks',
+      sent: { cat: 'C1' },
+      status: 201,
+      body: record,
+      note: 'An earlier create with this idempotency_key succeeded, and this call created nothing new. data is the track as it was then, or null when no copy was kept. It may have been changed or deleted since: read it with get_catalog_item (entity track, id from data.id). When data is null, look for it with search_catalog (entity track) by the values you sent, and use a record only when exactly one matches. A new idempotency_key creates another track.',
+    },
+  ];
+  const writes = [distribute, ...creates];
+
+  const answer = (status: number, body: unknown, headers: Record<string, string> = {}): Response =>
+    new Response(body === null ? null : JSON.stringify(body), { status, headers });
+  const connected = async (respond: (init: RequestInit) => Response) => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchFn = async (url: string, init: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return respond(init);
+    };
+    const client = await connectWithTools(
+      config({ fullWrites: true }),
+      fetchFn as unknown as typeof fetch,
+      allTools(),
+    );
+    const call = async (name: string, args: Record<string, unknown>) =>
+      (await client.callTool({ name, arguments: args })) as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+    return { calls, call };
+  };
+  const expectSent = (
+    calls: Array<{ url: string; init: RequestInit }>,
+    count: number,
+    write: Pick<Write, 'path' | 'sent'>,
+    key: string | null = KEY,
+  ): void => {
+    expect(calls).toHaveLength(count);
+    for (const { url, init } of calls) {
+      expect(init.method).toBe('POST');
+      expect(url).toBe(`https://api.example.test/api/public${write.path}`);
+      expect(new Headers(init.headers).get('Idempotency-Key')).toBe(key);
+      expect(init.body).toBe(write.sent === undefined ? undefined : JSON.stringify(write.sent));
+    }
+  };
+
+  it.each(writes)('$label marks a replay', async (write) => {
+    const seen = new Set<string | null>();
+    const { calls, call } = await connected((init) => {
+      const key = new Headers(init.headers).get('Idempotency-Key');
+      const replayed = seen.has(key);
+      seen.add(key);
+      return answer(write.status, write.body, replayed ? REPLAYED : {});
+    });
+    const args = { ...write.args, idempotency_key: KEY };
+    const first = await call(write.name, args);
+    expectSent(calls, 1, write);
+    const second = await call(write.name, args);
+    expectSent(calls, 2, write);
+    expect(first.isError).toBeUndefined();
+    expect(second.isError).toBeUndefined();
+    expect(JSON.parse(first.content[0].text)).toStrictEqual(write.body);
+    expect(JSON.parse(second.content[0].text)).toStrictEqual({
+      replayed: true,
+      note: write.note,
+      data: write.body,
+    });
+  });
+
+  it.each(writes)('$label reports an empty replay', async (write) => {
+    const { calls, call } = await connected(() =>
+      answer(write.status, null, { ...REPLAYED, ...UNAVAILABLE }),
+    );
+    const r = await call(write.name, { ...write.args, idempotency_key: KEY });
+    expectSent(calls, 1, write);
+    expect(r.isError).toBeUndefined();
+    expect(JSON.parse(r.content[0].text)).toStrictEqual({
+      replayed: true,
+      note: write.note,
+      data: null,
+    });
+  });
+
+  it.each(creates)(
+    '$label reports an empty answer marked only as response unavailable',
+    async (write) => {
+      const { calls, call } = await connected(() => answer(201, null, UNAVAILABLE));
+      const r = await call(write.name, { ...write.args, idempotency_key: KEY });
+      expectSent(calls, 1, write);
+      expect(r.isError).toBeUndefined();
+      expect(JSON.parse(r.content[0].text)).toStrictEqual({
+        replayed: true,
+        note: write.note,
+        data: null,
+      });
+    },
+  );
+
+  it.each(writes)('$label refuses an idempotency_key of eight spaces', async (write) => {
+    const { calls, call } = await connected(() => answer(write.status, write.body));
+    const r = await call(write.name, { ...write.args, idempotency_key: ' '.repeat(8) });
+    expect(calls).toHaveLength(0);
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain('idempotency_key');
+  });
+
+  it.each(writes)('$label returns exactly the API body of a fresh success', async (write) => {
+    const { calls, call } = await connected(() => answer(write.status, write.body));
+    const r = await call(write.name, { ...write.args, idempotency_key: KEY });
+    expectSent(calls, 1, write);
+    expect(r.isError).toBeUndefined();
+    expect(r.content[0].text).toBe(JSON.stringify(write.body, null, 2));
+  });
+
+  it.each(writes)('$label leaves an empty success with neither header unchanged', async (write) => {
+    const { call } = await connected(() => answer(write.status, null));
+    const r = await call(write.name, { ...write.args, idempotency_key: KEY });
+    expect(r.isError).toBeUndefined();
+    expect(r.content[0].text).toBe('null');
+  });
+
+  it.each(writes)('$label keeps a refusal that carries the replay header', async (write) => {
+    for (const status of [409, 422]) {
+      const refusal = {
+        message: 'The request was refused.',
+        error_code: 'write_refused',
+        details: { reason: ['not ready'] },
+      };
+      const args = { ...write.args, idempotency_key: KEY };
+      const plain = await connected(() => answer(status, refusal));
+      const marked = await connected(() => answer(status, refusal, REPLAYED));
+      const expected = await plain.call(write.name, args);
+      const r = await marked.call(write.name, args);
+      expectSent(marked.calls, 1, write);
+      expect(r.isError).toBe(true);
+      expect(r.content[0].text).toBe(expected.content[0].text);
+      expect(JSON.parse(r.content[0].text).error).toMatchObject({
+        status,
+        message: refusal.message,
+        details: refusal.details,
+      });
+    }
+  });
+
+  it('a label create sends no key and ignores a replay header', async () => {
+    const { calls, call } = await connected(() => answer(201, record, REPLAYED));
+    const r = await call('create_catalog_item', {
+      entity: 'label',
+      fields: { name: 'X' },
+      idempotency_key: KEY,
+    });
+    expectSent(calls, 1, { path: '/labels', sent: { name: 'X' } }, null);
+    expect(r.isError).toBeUndefined();
+    expect(JSON.parse(r.content[0].text)).toStrictEqual(record);
+  });
+});
+
 describe('artist royalty tools on the configured surface', () => {
   const ACCOUNT = '5b8e2f1c-3d4a-4b6c-8e9f-1a2b3c4d5e6f';
   const EVERY_TOOLSET = 'account,reference,catalog,releases,insights,finance,webhooks,distribution';

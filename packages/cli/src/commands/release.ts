@@ -9,7 +9,7 @@ import type { Command } from 'commander';
 import { confirmOrAbort } from '../confirm.js';
 import type { GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
-import { runApi } from '../run.js';
+import { refuseBlankKey, runApi, runKeyedPost } from '../run.js';
 
 export function registerRelease(program: Command, resolved: Resolved): void {
   const release = program
@@ -29,6 +29,7 @@ export function registerRelease(program: Command, resolved: Resolved): void {
     .description('Submit the release for distribution to the stores (FINAL action)')
     .option('--idempotency-key <key>', 'dedupe key — reuse the SAME key when retrying')
     .action(async (id: string, opts: { idempotencyKey?: string }, cmd: Command) => {
+      refuseBlankKey(cmd, opts.idempotencyKey);
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
       await confirmOrAbort(
         ctx.out,
@@ -36,12 +37,12 @@ export function registerRelease(program: Command, resolved: Resolved): void {
         ctx.yes,
         ctx.readLine,
       );
-      await runApi(
+      await runKeyedPost(
         ctx,
-        ctx.client.post(`/releases/${encodeURIComponent(id)}/distribute`, undefined, {
-          idempotency: true,
-          idempotencyKey: opts.idempotencyKey,
-        }),
+        `/releases/${encodeURIComponent(id)}/distribute`,
+        undefined,
+        opts.idempotencyKey,
+        `An earlier distribute call for this release with this idempotency key succeeded, and this call submitted nothing new. data is the response to that earlier call, or null when no copy was kept. The release may have changed since, for example been sent back: read its review_status and preflight_hold with \`labelgrid catalog get ${id} --type release\`. Do not repeat the call with a new key only because of this answer: a new idempotency key makes a new submission.`,
       );
     });
 

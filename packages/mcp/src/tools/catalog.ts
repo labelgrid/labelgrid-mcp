@@ -18,12 +18,13 @@ import {
   ENTITIES,
   ENTITY_NAMES,
   type EntityName,
+  IDEMPOTENCY_KEY_PATTERN,
   REPLACEMENT_ENTITIES,
   assertAllowedExtension,
 } from '@labelgrid/core';
 import { z } from 'zod';
 import { applyCatalogProjection } from '../projection.js';
-import type { ToolDef } from './types.js';
+import { type ToolDef, keyedPost } from './types.js';
 
 /** Accepted image extensions for the catalog image uploads. */
 const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff'];
@@ -47,8 +48,7 @@ function fieldsBody(desc: string): z.ZodType {
 /** Optional caller-supplied idempotency key, plumbed to the Idempotency-Key header. */
 const idempotencyKey = z
   .string()
-  .min(8)
-  .max(128)
+  .regex(IDEMPOTENCY_KEY_PATTERN)
   .optional()
   .describe(
     'Release and track only (ignored for other entities): the server deduplicates by this key for 24h — reuse the SAME key when retrying an unobserved call.',
@@ -138,10 +138,13 @@ const createCatalogItem: ToolDef = {
     // Only the release and track POST endpoints support idempotency keys — the
     // header is never sent for the other entities (their endpoints lack it).
     if (entity === 'release' || entity === 'track') {
-      return client.post(spec.path, args.fields, {
-        idempotency: true,
-        idempotencyKey: args.idempotency_key as string | undefined,
-      });
+      return keyedPost(
+        client,
+        spec.path,
+        args.fields,
+        args.idempotency_key as string | undefined,
+        `An earlier create with this idempotency_key succeeded, and this call created nothing new. data is the ${entity} as it was then, or null when no copy was kept. It may have been changed or deleted since: read it with get_catalog_item (entity ${entity}, id from data.id). When data is null, look for it with search_catalog (entity ${entity}) by the values you sent, and use a record only when exactly one matches. A new idempotency_key creates another ${entity}.`,
+      );
     }
     return client.post(spec.path, args.fields);
   },
