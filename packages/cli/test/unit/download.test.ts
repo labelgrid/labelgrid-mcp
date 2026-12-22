@@ -393,7 +393,8 @@ const ZIP = Buffer.concat([
 ]);
 const ZIP_END = ZIP.subarray(ZIP.length - 22);
 const LINK = 'https://files.example.test/export.zip?signature=signed-value';
-const PENDING_SUGGESTION = 'Run the same command again in a few minutes.';
+const PENDING_SUGGESTION =
+  'Run the same command again in a few minutes. If it is still pending after three runs a few minutes apart, stop and contact support.';
 
 /** The API's answer once an export is finished. */
 function ready(uri: string = LINK): Response {

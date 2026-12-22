@@ -271,7 +271,8 @@ async function downloadStatementExport(
       code: 'EXPORT_PENDING',
       message: 'The statement export is not ready yet; nothing was written.',
       status,
-      suggestion: 'Run the same command again in a few minutes.',
+      suggestion:
+        'Run the same command again in a few minutes. If it is still pending after three runs a few minutes apart, stop and contact support.',
     });
   }
   if ('error' in result) failWith(ctx, result.error);
