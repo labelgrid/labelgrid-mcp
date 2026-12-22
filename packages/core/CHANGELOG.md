@@ -14,6 +14,9 @@ server and CLI — there are no API-stability promises before 1.0.
 
 - parseTimeoutMs rejects a value above 2147483647 ms, the largest delay Node's
   timers accept.
+- `postMultipart` marks a success the API returned again for the same
+  idempotency key with `replayed: true` (type `MultipartResult`). Other results
+  are unchanged.
 
 ## [0.5.0] - 2026-12-20
 

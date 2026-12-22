@@ -681,6 +681,52 @@ describe('LabelGridClient.postMultipart', () => {
     expect(form.get('type')).toBe('cover');
     expect((form.get('file') as File).name).toBe('license.pdf');
   });
+
+  async function keyedUpload(response: () => Response) {
+    const pdf = join(dir, 'proof-replay.pdf');
+    writeFileSync(pdf, Buffer.from('%PDF-1.4'));
+    const fetchFn = vi.fn(async () => response());
+    return makeClient(fetchFn as unknown as typeof fetch).postMultipart(
+      '/x',
+      pdf,
+      'file',
+      undefined,
+      { idempotencyKey: 'retry-key-0001' },
+    );
+  }
+
+  it('marks a replayed success', async () => {
+    const r = await keyedUpload(() =>
+      jsonResponse(201, { id: 3 }, { 'Idempotency-Replayed': 'true' }),
+    );
+    expect(r).toStrictEqual({ data: { id: 3 }, replayed: true });
+  });
+
+  it('marks a replay whose response was not kept', async () => {
+    const r = await keyedUpload(() =>
+      jsonResponse(201, undefined, {
+        'Idempotency-Response-Unavailable': 'true',
+        'Idempotency-Replayed': 'true',
+      }),
+    );
+    expect(r).toStrictEqual({ data: null, replayUnavailable: true, replayed: true });
+  });
+
+  it.each([
+    ['no replay header', undefined],
+    ['a replay header of false', { 'Idempotency-Replayed': 'false' }],
+  ])('adds nothing to a success that is not a replay: %s', async (_what, headers) => {
+    const r = await keyedUpload(() => jsonResponse(201, { id: 3 }, headers));
+    expect(r).toStrictEqual({ data: { id: 3 } });
+  });
+
+  it('does not mark an error', async () => {
+    const r = await keyedUpload(() =>
+      jsonResponse(422, { message: 'no' }, { 'Idempotency-Replayed': 'true' }),
+    );
+    expect('error' in r).toBe(true);
+    expect('replayed' in r).toBe(false);
+  });
 });
 
 describe('LabelGridClient response-size bounds', () => {

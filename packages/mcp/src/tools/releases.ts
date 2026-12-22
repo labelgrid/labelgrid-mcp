@@ -10,7 +10,7 @@
  */
 
 import { statSync } from 'node:fs';
-import { type ApiResult, assertAllowedExtension } from '@labelgrid/core';
+import { type ApiResult, type MultipartResult, assertAllowedExtension } from '@labelgrid/core';
 import { z } from 'zod';
 import { applyProjection } from '../projection.js';
 import type { ToolDef } from './types.js';
@@ -340,6 +340,15 @@ const uploadReviewDocument: ToolDef = {
 };
 
 const DOCUMENT_LIST = 'get_release_review view documents';
+const REVIEW_ISSUES = 'get_release_review view issues';
+
+/** What an upload answered from an earlier one with the same key did, and what to read next. */
+function replayNote(recordReturned: boolean): string {
+  const opening = recordReturned
+    ? 'The API returned the response it stored for an earlier upload with this idempotency_key: that upload was stored, and this one stored nothing new.'
+    : 'An earlier upload with this idempotency_key was stored, but the API did not return its record; this upload stored nothing new.';
+  return `${opening} The document may have changed or been removed since; look for it with ${DOCUMENT_LIST}. If it was sent to answer a request, read the request's state with ${REVIEW_ISSUES}: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new idempotency_key.`;
+}
 
 /** Whether an upload's response body is `{ data: { id } }`, a stored document's record. */
 function hasDocumentId(body: unknown): boolean {
@@ -352,18 +361,32 @@ function hasDocumentId(body: unknown): boolean {
 
 /**
  * An upload succeeds only with a document id. A replay the API marks as stored
- * without its record becomes a receipt; any other success is an error.
+ * without its record becomes a receipt; any other success is an error. A success
+ * answered from an earlier upload also says that this one stored nothing new.
  */
-function receiptOrOutcome(result: ApiResult<unknown>, releaseId: number): ApiResult<unknown> {
+function receiptOrOutcome(result: MultipartResult<unknown>, releaseId: number): ApiResult<unknown> {
   if (!('data' in result)) return result;
-  if (result.replayUnavailable !== true && hasDocumentId(result.data)) return result;
+  if (result.replayUnavailable !== true && hasDocumentId(result.data)) {
+    if (result.replayed !== true) return result;
+    return {
+      data: {
+        replayed: true,
+        note: replayNote(true),
+        data: (result.data as { data: unknown }).data,
+      },
+    };
+  }
   if (result.replayUnavailable === true) {
     return {
       data: {
         stored: true,
         record_unavailable: true,
         release_id: releaseId,
-        note: `The upload was stored; the API did not return its record. List the release's documents with ${DOCUMENT_LIST}, and check the request's state before treating it as answered.`,
+        ...(result.replayed === true
+          ? { replayed: true, note: replayNote(false) }
+          : {
+              note: `The upload was stored; the API did not return its record. List the release's documents with ${DOCUMENT_LIST}, and check the request's state before treating it as answered.`,
+            }),
       },
     };
   }
