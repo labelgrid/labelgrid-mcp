@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The error for an unknown resource masks the configured API token also when
+  the URI held it with a tab or line break, with a literal percent escape, or
+  lower-cased as its scheme or host.
+- A tool whose handler throws an error with a message that is not text returns
+  the usual UNEXPECTED_ERROR result.
+- A refused connect no longer removes the token masking a second server put on
+  the same transport.
+
 ## [0.11.0] - 2026-12-20
 
 ### Added

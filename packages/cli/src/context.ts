@@ -82,8 +82,13 @@ export type Resolved = {
   stdinIsTTY: boolean;
   readSecret: () => Promise<string>;
   resendSignal: (signal: NodeJS.Signals) => void;
-  /** The spellings of every token the program holds (env, each `--token`, the store). */
+  /**
+   * The spellings of every token the program holds (env, each `--token`, the
+   * store, the token a command resolved).
+   */
   secrets: () => string[];
+  /** Adds a token a command resolved to the tokens the program holds. */
+  hold: (token: string) => void;
 };
 
 function defaultReadLine(): Promise<string> {
@@ -165,6 +170,7 @@ export function resolveDeps(deps: CliDeps): Resolved {
     readSecret: deps.readSecret ?? defaultReadSecret,
     resendSignal: deps.resendSignal ?? ((signal: NodeJS.Signals) => defaultResendSignal(signal)),
     secrets: () => [],
+    hold: () => {},
   };
 }
 
@@ -303,6 +309,7 @@ export function buildContext(resolved: Resolved, globals: GlobalOpts): CommandCo
     });
     throw new CliError(1);
   }
+  resolved.hold(resolution.token);
   const baseUrl = resolveBaseUrl(resolved.env, globals.apiUrl);
   const { timeoutMs, rawTimeoutMs } = resolveTimeouts(
     resolved.env,

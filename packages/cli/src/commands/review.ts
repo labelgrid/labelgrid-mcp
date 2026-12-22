@@ -85,6 +85,23 @@ function parseTrackIds(cmd: Command, value: string): string[] {
   });
 }
 
+/**
+ * The track part of the upload prompt: the `--tracks` value as typed, or with
+ * each entry trimmed, masked, when it holds a token; otherwise the sorted ids,
+ * masked in their compact form, then spaced.
+ */
+function shownTracks(typed: string, tracks: string[], secrets: readonly string[]): string {
+  const entries = typed
+    .split(',')
+    .map((p) => p.trim())
+    .join(',');
+  for (const value of [typed, entries]) {
+    const masked = scrubSecrets(value, secrets);
+    if (masked !== value) return masked;
+  }
+  return scrubSecrets(tracks.join(','), secrets).split(',').join(', ');
+}
+
 function formatSize(bytes: bigint): string {
   const n = Number(bytes);
   if (n < 1024) return `${n} bytes`;
@@ -346,7 +363,7 @@ async function uploadReviewDocument(
       ctx.out,
       `upload ${displayText(name)} (${formatSize(snapshot.size)}) as a ${opts.type} review document to release ${release}, ` +
         `${issue !== undefined ? `answering review issue ${issue}` : 'as a general upload'}, ` +
-        `${tracks !== undefined ? `for tracks ${tracks.join(', ')}` : 'for the whole release'}`,
+        `${tracks !== undefined ? `for tracks ${shownTracks(opts.tracks ?? '', tracks, ctx.out.secrets)}` : 'for the whole release'}`,
       ctx.yes,
       ctx.readLine,
     );
