@@ -960,6 +960,10 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     if (b.apiNull !== undefined) {
       if (typeof b.apiNull !== 'string' || !b.apiNull.trim()) fail(where, 'apiNull has no reason');
       if (!expect.has('enum')) fail(where, 'apiNull needs a binding that expects enum');
+      // Null acceptance is read on the input itself, so it says nothing about a null item.
+      if (doc.enumOn === 'items' || resolved.enumOn === 'items') {
+        fail(where, 'apiNull covers a null value, not a null array item');
+      }
       if (guard(where, () => acceptsNull(spec, doc.written)) === false) {
         fail(where, 'apiNull: the API no longer accepts null; remove it');
       }

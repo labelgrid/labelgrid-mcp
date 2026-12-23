@@ -477,6 +477,21 @@ describe('constraint drift: null the API accepts and the tool does not offer', (
     const r = run({ spec: platform(NULLABLE), bindings: declare('x', { expect: ['minimum'] }) });
     expect(text(r)).toContain('apiNull needs a binding that expects enum');
   });
+
+  it.each([
+    ['refuses', { type: 'string', enum: SECTIONS }],
+    ['offers', { type: ['string', 'null'], enum: [...SECTIONS, null] }],
+  ])('never covers a null array item, when the tool %s it', (_label, items) => {
+    const r = run({
+      spec: withSpecParam('metrics[]', {
+        type: ['array', 'null'],
+        items: { type: ['string', 'null'], enum: [...SECTIONS, null] },
+      }),
+      props: { ...TOOL_PROPS, metrics: { ...TOOL_PROPS.metrics, items } },
+      bindings: BINDINGS.map((b) => (b.input === 'query:metrics[]' ? { ...b, apiNull: 'x' } : b)),
+    });
+    expect(text(r)).toContain('apiNull covers a null value, not a null array item');
+  });
 });
 
 describe('constraint drift: exemptions on an input that is a union with an enum', () => {
