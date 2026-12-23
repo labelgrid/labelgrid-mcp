@@ -690,7 +690,7 @@ describe('what the server sends has the token masked', () => {
   });
 
   it('an error result whose text holds percent escapes stays valid JSON', async () => {
-    const message = `bad ${secret.replace('_', '%5F')} near %22x%22`;
+    const message = 'bad tok%5Fsecret_value_9f3a near %22x%22';
     const client = await connectWithTools(config({ token: secret }), answering([200, {}]), [
       returning('encoded_error', { error: { code: 'VALIDATION_FAILED', message, status: 422 } }),
     ]);

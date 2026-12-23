@@ -257,7 +257,7 @@ describe('uploadViaPresignedUrl', () => {
           { status: 200 },
         );
       }
-      if (u.startsWith('https://storage.example.test')) throw failure;
+      if (u.startsWith('https://storage.example.test/')) throw failure;
       return new Response('{}', { status: 200 });
     }) as unknown as typeof fetch;
     const writes: string[] = [];

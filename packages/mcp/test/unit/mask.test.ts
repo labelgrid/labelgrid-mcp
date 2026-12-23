@@ -55,7 +55,7 @@ describe('maskOutgoing', () => {
   it('leaves the percent escapes in the text of an error result as they are', async () => {
     const { transport, sent } = fakeTransport();
     const text = JSON.stringify({
-      error: { message: `bad ${secret.replace('_', '%5F')} near %22x%22` },
+      error: { message: 'bad tok%5Fsecret_value_9f3a near %22x%22' },
     });
     maskOutgoing(transport, [secret]);
     await transport.send({
