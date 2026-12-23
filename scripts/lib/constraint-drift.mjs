@@ -409,6 +409,63 @@ export function constraintsOf(root, node) {
   return { constraints: out, problems, enumOn };
 }
 
+/**
+ * Whether a schema, as written, accepts null. Resolving a schema unwraps a union
+ * with one non-null branch, so this reads the unresolved form.
+ */
+export function acceptsNull(root, node, stack = new Set()) {
+  if (typeof node === 'boolean') return node;
+  const s = deref(root, node);
+  if (!s || typeof s !== 'object') return typeof s === 'boolean' ? s : true;
+  if (stack.has(s)) throw new Error('recursive schema');
+  const inner = new Set(stack).add(s);
+  if ('type' in s && ![s.type].flat().includes('null') && s.nullable !== true) return false;
+  if (Array.isArray(s.enum) && !s.enum.includes(null)) return false;
+  if ('const' in s && s.const !== null) return false;
+  const accepts = (b) => acceptsNull(root, b, inner);
+  if (Array.isArray(s.allOf) && !s.allOf.every(accepts)) return false;
+  if (Array.isArray(s.anyOf) && !s.anyOf.some(accepts)) return false;
+  if (Array.isArray(s.oneOf) && s.oneOf.filter(accepts).length !== 1) return false;
+  return true;
+}
+
+/**
+ * The one union form an exemption can pin: a flat `anyOf` whose branches carry
+ * only a `type` and, in at least one, an `enum` of scalar values (a reference
+ * to such a branch included). It is read from the schema as written, and any
+ * other keyword, nesting or value returns undefined, so nothing is left out of
+ * the digest unseen. Branch and value order do not matter.
+ */
+export function unionShape(root, node) {
+  const keys = (v) => Object.keys(v).filter((k) => !ANNOTATIONS.has(k) && !k.startsWith('x-'));
+  const s = deref(root, node);
+  if (!s || typeof s !== 'object' || keys(s).join() !== 'anyOf' || !Array.isArray(s.anyOf)) {
+    return undefined;
+  }
+  const branches = [];
+  for (const b of s.anyOf) {
+    const branch = deref(root, b);
+    if (!branch || typeof branch !== 'object' || Array.isArray(branch)) return undefined;
+    const has = keys(branch);
+    if (has.length === 0 || has.some((k) => k !== 'type' && k !== 'enum')) return undefined;
+    const out = {};
+    if (has.includes('type')) {
+      const types = [branch.type].flat();
+      if (types.length === 0 || types.some((t) => typeof t !== 'string')) return undefined;
+      out.type = [...new Set(types)].sort();
+    }
+    if (has.includes('enum')) {
+      if (!Array.isArray(branch.enum) || branch.enum.length === 0) return undefined;
+      if (branch.enum.some((v) => v !== null && typeof v === 'object')) return undefined;
+      out.enum = [...new Set(branch.enum.map(canon))].sort();
+    }
+    branches.push(JSON.stringify(out));
+  }
+  if (!branches.some((b) => 'enum' in JSON.parse(b))) return undefined;
+  const text = `anyOf [${[...new Set(branches)].sort().join(', ')}]`;
+  return { digest: digestOf(text), text };
+}
+
 const ENUM_ON = { value: 'the value', items: 'each array item' };
 
 function sameSet(a, b) {
@@ -436,14 +493,15 @@ export function findOperation(spec, op) {
 
 /**
  * Walk a schema, recording every reachable property under `name(prefix)`.
- * `join(prefix, key)` builds a child name; array items use `prefix[]`.
+ * `join(prefix, key)` builds a child name; array items use `prefix[]`. `record`
+ * is given the resolved schema and the schema as written.
  */
 function walkSchema(root, schema, prefix, record, join, stack = new Set()) {
   if (!schema || typeof schema !== 'object' || stack.has(schema)) return;
   const inner = new Set(stack).add(schema);
   const s = resolveSchema(root, schema, stack);
   if (!s || typeof s !== 'object') return;
-  record(prefix, s);
+  record(prefix, s, schema);
   for (const [k, v] of Object.entries(s.properties ?? {})) {
     walkSchema(root, v, join(prefix, k), record, join, inner);
   }
@@ -455,8 +513,11 @@ function walkSchema(root, schema, prefix, record, join, stack = new Set()) {
   }
 }
 
-/** Every input of an operation: Map<inputName, schema>. */
-export function operationInputs(spec, found) {
+/**
+ * Every input of an operation: Map<inputName, schema>. `written`, when given, is
+ * filled with the same names and each schema as written, before it is resolved.
+ */
+export function operationInputs(spec, found, written = new Map()) {
   const out = new Map();
   // Operation-level parameters override path-item ones with the same name and location.
   const params = new Map();
@@ -474,7 +535,10 @@ export function operationInputs(spec, found) {
       spec,
       schema,
       key,
-      (name, s) => out.set(name, s),
+      (name, s, w) => {
+        out.set(name, s);
+        written.set(name, w);
+      },
       (prefix, k) => (deep ? `${prefix}[${k}]` : `${prefix}.${k}`),
     );
     if (!out.has(key)) out.set(key, schema);
@@ -487,7 +551,10 @@ export function operationInputs(spec, found) {
       spec,
       media.schema,
       '',
-      (name, s) => out.set(`${base}${name === '' ? '$' : name}`, s),
+      (name, s, w) => {
+        out.set(`${base}${name === '' ? '$' : name}`, s);
+        written.set(`${base}${name === '' ? '$' : name}`, w);
+      },
       (prefix, k) => (prefix === '' ? k : prefix === '[]' ? `[].${k}` : `${prefix}.${k}`),
     );
   }
@@ -563,21 +630,28 @@ export function compareFixedPayloads(spec, list) {
 
 /** Resolve a tool field path (`metrics`, `filters.status`, `files[].type`) in its input schema. */
 export function toolField(inputSchema, field) {
+  return toolFieldForms(inputSchema, field)?.resolved;
+}
+
+/** The same field, resolved and as written. */
+function toolFieldForms(inputSchema, field) {
+  let written = inputSchema;
   let cur = resolveSchema(inputSchema, inputSchema);
   for (const part of field.split('.')) {
     const isItems = part.endsWith('[]');
     const name = isItems ? part.slice(0, -2) : part;
     if (name) {
-      cur = cur?.properties?.[name];
-      if (cur === undefined) return undefined;
-      cur = resolveSchema(inputSchema, cur);
+      written = cur?.properties?.[name];
+      if (written === undefined) return undefined;
+      cur = resolveSchema(inputSchema, written);
     }
     if (isItems) {
       if (!cur?.items) return undefined;
-      cur = resolveSchema(inputSchema, cur.items);
+      written = cur.items;
+      cur = resolveSchema(inputSchema, written);
     }
   }
-  return cur;
+  return { resolved: cur, written };
 }
 
 /**
@@ -721,7 +795,7 @@ export function compareConstraints(spec, tools, coverage, manifest) {
   // Tool fields whose schema problems a binding or exemption already reported.
   const reportedFields = new Set();
 
-  const docInput = (op, input, where) => {
+  const docInput = (op, input, where, union = false) => {
     if (op in pending) {
       // Pending operations are never compared: binding one would let it pass
       // while absent and again if it disappears after being published.
@@ -733,7 +807,8 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       fail(where, `operation ${op} is not in the API document`);
       return {};
     }
-    const inputs = guard(where, () => operationInputs(spec, found));
+    const forms = new Map();
+    const inputs = guard(where, () => operationInputs(spec, found, forms));
     if (!inputs) return {};
     const schema = inputs.get(input);
     if (schema === undefined) {
@@ -742,8 +817,14 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     }
     const result = guard(where, () => constraintsOf(spec, schema));
     if (!result) return {};
-    for (const p of result.problems) fail(where, `API document: ${p}`);
-    return { constraints: result.constraints, enumOn: result.enumOn };
+    const written = forms.get(input) ?? schema;
+    // `union`: the caller pins the whole union, which accounts for every problem
+    // in it, as `unionShape` takes no form it cannot read in full.
+    const shape = result.problems.length
+      ? guard(where, () => unionShape(spec, written))
+      : undefined;
+    if (!(union && shape)) for (const p of result.problems) fail(where, `API document: ${p}`);
+    return { ...result, written, shape };
   };
 
   const resolveTool = (op, tool, field, where) => {
@@ -759,11 +840,12 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       fail(where, `tool ${tool} is not in the built catalog`);
       return undefined;
     }
-    const schema = guard(where, () => toolField(t.inputSchema, field));
-    if (schema === undefined) {
+    const forms = guard(where, () => toolFieldForms(t.inputSchema, field));
+    if (forms?.resolved === undefined) {
       fail(where, `tool field ${tool}.${field} does not exist`);
       return undefined;
     }
+    const schema = forms.resolved;
     const result = guard(where, () => constraintsOf(t.inputSchema, schema));
     if (!result) return undefined;
     // Problems are returned, not failed here: a binding may declare item-level
@@ -772,6 +854,7 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       constraints: result.constraints,
       enumOn: result.enumOn,
       inputSchema: t.inputSchema,
+      written: forms.written,
       problems: result.problems,
     };
   };
@@ -874,6 +957,20 @@ export function compareConstraints(spec, tools, coverage, manifest) {
         `the enum applies to ${ENUM_ON[doc.enumOn]} in the API document but to ${ENUM_ON[resolved.enumOn]} in the tool schema`,
       );
     }
+    if (b.apiNull !== undefined) {
+      if (typeof b.apiNull !== 'string' || !b.apiNull.trim()) fail(where, 'apiNull has no reason');
+      if (!expect.has('enum')) fail(where, 'apiNull needs a binding that expects enum');
+      // Null acceptance is read on the input itself, so it says nothing about a null item.
+      if (doc.enumOn === 'items' || resolved.enumOn === 'items') {
+        fail(where, 'apiNull covers a null value, not a null array item');
+      }
+      if (guard(where, () => acceptsNull(spec, doc.written)) === false) {
+        fail(where, 'apiNull: the API no longer accepts null; remove it');
+      }
+      if (guard(where, () => acceptsNull(resolved.inputSchema, resolved.written)) === true) {
+        fail(where, 'apiNull: the tool now offers null; remove it');
+      }
+    }
     if (expect.has('enum') && doc.constraints.enum && tool.enum) {
       const toolOnly = new Set((b.toolOnly ?? []).map(canon));
       for (const v of toolOnly) {
@@ -885,7 +982,9 @@ export function compareConstraints(spec, tools, coverage, manifest) {
         }
       }
       const t = tool.enum.filter((v) => !toolOnly.has(v));
-      const missing = doc.constraints.enum.filter((v) => !t.includes(v));
+      const missing = doc.constraints.enum.filter(
+        (v) => !t.includes(v) && !(v === 'null' && b.apiNull !== undefined),
+      );
       const extra = t.filter((v) => !doc.constraints.enum.includes(v));
       if (missing.length) {
         fail(where, `the API accepts values the tool does not: ${missing.map(show).join(', ')}`);
@@ -909,7 +1008,8 @@ export function compareConstraints(spec, tools, coverage, manifest) {
   // 2. Exemptions: an input the tool deliberately does not pin. The API
   // constraint is pinned as reviewed, and so is the tool side: the field's
   // whole schema shape (forwarded) or the tool's field names (not-sent). A
-  // change on either side reopens the review.
+  // change on either side reopens the review. An input that is a union with an
+  // enum has no constraint set to pin; `reviewedShape` pins the union itself.
   for (const [key, e] of Object.entries(unpinned)) {
     const space = key.indexOf(' ', key.indexOf(' ') + 1);
     const op = key.slice(0, space);
@@ -918,10 +1018,34 @@ export function compareConstraints(spec, tools, coverage, manifest) {
     accountedInputs.add(key);
     if (!e.reason) fail(where, 'has no reason');
     if (e.mode !== 'forwarded' && e.mode !== 'not-sent') fail(where, `unknown mode ${e.mode}`);
-    const doc = docInput(op, input, where);
+    const union = e.reviewedShape !== undefined;
+    if (union === (e.reviewed !== undefined)) {
+      fail(where, 'takes exactly one of reviewed and reviewedShape');
+      continue;
+    }
+    if (e.reviewed === constraintDigest({})) {
+      fail(where, 'reviewed is the digest of no constraint at all; it pins nothing');
+    }
+    const doc = docInput(op, input, where, union);
     if (!doc.constraints) continue;
-    const current = { reviewed: constraintDigest(doc.constraints, doc.enumOn) };
-    let ok = true;
+    if (union && !doc.problems.length) {
+      fail(where, 'the input can be compared again; pin it with reviewed');
+    } else if (union && !doc.shape) {
+      fail(where, `reviewedShape does not cover this form: ${written(doc.written)}`);
+    } else if (!union && doc.problems.length) {
+      // No constraint digest is offered here: it would leave the unread part out.
+      fail(
+        where,
+        doc.shape
+          ? `reviewedShape would be ${doc.shape.digest} for ${doc.shape.text}`
+          : `the input is now ${written(doc.written)}`,
+      );
+    }
+    const current = doc.problems.length
+      ? { reviewedShape: doc.shape?.digest }
+      : { reviewed: constraintDigest(doc.constraints, doc.enumOn) };
+    // Both sides must be in the same form to be compared below.
+    let ok = union === 'reviewedShape' in current && (!union || doc.shape !== undefined);
     if (e.mode === 'forwarded') {
       if (!e.field) {
         fail(where, 'a forwarded exemption must name its tool field');
@@ -966,7 +1090,14 @@ export function compareConstraints(spec, tools, coverage, manifest) {
       }
     }
     exemptionDigests[key] = current;
-    if (e.reviewed !== current.reviewed) {
+    if (union && doc.shape && e.reviewedShape !== doc.shape.digest) {
+      ok = false;
+      fail(
+        where,
+        `the API schema changed since it was reviewed: reviewedShape is now ${doc.shape.digest} for ${doc.shape.text}`,
+      );
+    }
+    if (!union && 'reviewed' in current && e.reviewed !== current.reviewed) {
       ok = false;
       fail(
         where,
@@ -1235,6 +1366,12 @@ function summarise(c) {
       return `enum(${v.length})=[${v.slice(0, 6).join(', ')}${v.length > 6 ? ', …' : ''}]`;
     });
   return `{ ${parts.join('; ')} }`;
+}
+
+/** A schema as written, for a failure message; long ones are cut. */
+function written(schema) {
+  const text = JSON.stringify(schema);
+  return text.length > 2000 ? `${text.slice(0, 2000)}…` : text;
 }
 
 function fmt(v) {
