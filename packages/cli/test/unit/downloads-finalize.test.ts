@@ -310,6 +310,18 @@ describe('a save directory swapped during the download', () => {
     },
   );
 
+  it('a replacement that cannot be followed is reported as a changed directory', async () => {
+    const t = swappable();
+    const act = () => {
+      realFs.renameSync(t.inside, t.moved);
+      realFs.symlinkSync(t.inside, t.inside);
+    };
+    const source = actingBody(join(t.inside, t.partial), act, '%PDF-1.7\n', new Error('reset'));
+    const result = await streamDownload(t.out, source, false, undefined, CHECKS);
+    expect(result).toMatchObject(changed);
+    expect(realFs.readdirSync(t.moved)).toEqual([t.partial]);
+  });
+
   it('an empty forced download publishes nothing', async () => {
     const t = swappable();
     realFs.writeFileSync(t.out, 'old statement');

@@ -152,7 +152,7 @@ function identifyTemp(fd: number, path: string, dir: FileId | undefined): Temp {
 
 /**
  * What the temp's path names now: `ours`, the file this process created;
- * `changed`, another file, or nothing because the directory itself changed; or
+ * `changed`, another file, or no readable file and not the same directory; or
  * the error when neither is shown (the temp alone is gone, or cannot be read).
  */
 function tempState(temp: Temp): 'ours' | 'changed' | { unsure: unknown } {
@@ -160,8 +160,7 @@ function tempState(temp: Temp): 'ours' | 'changed' | { unsure: unknown } {
     const named = lstatSync(temp.path, { bigint: true });
     return named.isFile() && sameId(named, temp) ? 'ours' : 'changed';
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if ((code !== 'ENOENT' && code !== 'ENOTDIR') || temp.dir === undefined) return { unsure: err };
+    if (temp.dir === undefined) return { unsure: err };
     const dir = directoryId(temp.path);
     return dir !== undefined && sameId(dir, temp.dir) ? { unsure: err } : 'changed';
   }

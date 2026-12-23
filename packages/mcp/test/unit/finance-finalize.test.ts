@@ -165,6 +165,25 @@ describe('publishing a downloaded file without hardlinks', () => {
     },
   );
 
+  it('a replacement that cannot be followed is reported as a changed directory', async () => {
+    const t = swappablePdf();
+    faults.link = 'EXDEV';
+    faults.beforeLink = () => {
+      const inside = join(t.root, 'inside');
+      fs.renameSync(inside, t.moved);
+      fs.symlinkSync(inside, inside);
+    };
+    const r = await t.call();
+    expect(r).toMatchObject({
+      error: {
+        code: 'INVALID_PATH',
+        message: expect.stringContaining('partial file may remain'),
+      },
+    });
+    expect(fs.readdirSync(t.moved)).toEqual([t.partial]);
+    fs.rmSync(t.root, { recursive: true, force: true });
+  });
+
   it('a save directory swapped right after the link keeps the other partial file and is reported', async () => {
     const t = swappablePdf();
     faults.afterLink = t.swap;
