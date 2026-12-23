@@ -510,6 +510,12 @@ function exportLink(data: unknown): string | undefined {
   }
 }
 
+/** Whether the answer to an export request says that the export before it failed. */
+function previousExportFailed(data: unknown): boolean {
+  if (data === null || typeof data !== 'object') return false;
+  return (data as { context?: unknown }).context === 'previous_export_failed';
+}
+
 /**
  * The route and query of a csv export, or undefined unless the arguments are
  * exactly one complete selector: an invoice number, or both dates. An argument
@@ -543,8 +549,10 @@ function isTaken(path: string): boolean {
  * Asks once for a csv export and saves the finished ZIP to save_to_path. Every
  * argument problem and an existing file are refused before the request, because
  * the request itself can start an export. An export that is still being built is
- * a result with `export_status: 'pending'`, not an error. No error here holds
- * the link, and a failure of the storage body stream is reported in fixed text.
+ * a result with `export_status: 'pending'`, not an error; it also has
+ * `previous_export_failed: true` when the answer says that the previous export
+ * failed. No error here holds the link, and a failure of the storage body
+ * stream is reported in fixed text.
  */
 async function downloadStatementExport(
   args: Record<string, unknown>,
@@ -583,11 +591,21 @@ async function downloadStatementExport(
   const pending =
     'error' in result ? status === 409 && result.error.code === 'CONFLICT' : status === 202;
   if (pending) {
+    if ('data' in result && previousExportFailed(result.data)) {
+      return {
+        data: {
+          export_status: 'pending',
+          previous_export_failed: true,
+          message:
+            'The previous export failed and produced no file. A new export is queued; nothing was written. Tell the user. If an earlier call already reported a failure for this export, stop and tell the user to contact support. Otherwise make the same call again every few minutes, and if it reports a failure again or is still pending 30 minutes from now, stop and tell the user to contact support.',
+        },
+      };
+    }
     return {
       data: {
         export_status: 'pending',
         message:
-          'The export is not ready yet; nothing was written. Make the same call again in a few minutes. If it is still pending after three calls a few minutes apart, stop and tell the user.',
+          'The export is not ready yet; nothing was written. An export can take more than 15 minutes. Make the same call again every few minutes. If it is still pending 30 minutes after the first call, or after the last reported failure, stop and tell the user.',
       },
     };
   }
@@ -744,7 +762,7 @@ const downloadStatement: ToolDef = {
   gate: 'read',
   title: 'Download a statement file',
   description:
-    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'`: statement line items as a ZIP that can hold several CSV files, or a no-data note; save_to_path (ending in .zip) REQUIRED, with invoice_number (exports that statement's whole calendar month) OR start_date and end_date (whole months). The export is built in the background: `export_status: 'pending'` means no file was written yet, so make the same call again in a few minutes, and after three pending calls stop and tell the user; 'ready' means it was saved. `format: 'invoice_pdf'`: the invoice PDF; invoice_number and save_to_path REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
+    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'`: statement line items as a ZIP that can hold several CSV files, or a no-data note; save_to_path (ending in .zip) REQUIRED, with invoice_number (exports that statement's whole calendar month) OR start_date and end_date (whole months). The export is built in the background: `export_status: 'pending'` means no file was written yet, so make the same call again every few minutes, and if it is still pending after 30 minutes stop and tell the user; with `previous_export_failed: true` the last export failed and a new one is queued, and if that comes back again stop and tell the user to contact support; 'ready' means it was saved. `format: 'invoice_pdf'`: the invoice PDF; invoice_number and save_to_path REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
   inputShape: {
     format: z.enum(['csv', 'invoice_pdf', 'artist_statement_pdf']).describe('Which file.'),
     account_id: z.string().uuid(ACCOUNT_ID_MESSAGE).optional(),

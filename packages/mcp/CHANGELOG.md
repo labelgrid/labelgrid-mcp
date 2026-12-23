@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writing the API's export-status answer as the file. The export covers whole
   calendar months, and the ZIP can hold several CSV files or a no-data note.
   While the export is being built the tool returns `export_status: 'pending'`
-  and writes nothing.
+  and writes nothing. When the previous export failed, that result also has
+  `previous_export_failed: true`; a new export is then queued.
 - `download_statement` `format: 'invoice_pdf'` writes a file only from a status
   200 `application/pdf` answer that starts with the PDF signature and has the
   PDF end marker in its last 1024 bytes, and writes nothing when the save
