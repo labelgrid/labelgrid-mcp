@@ -16,6 +16,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `end_date`, and refuses any other combination.
 - Concise `get_catalog_item` and `search_catalog` keep `revision` and `opened_at` of
   a release's `post_approval_ask` when the API sends them.
+- `get_release_review` keeps `allow_user_note` in its concise view; its
+  description and `add_review_issue_note`'s say a note answers only an issue
+  whose `allow_user_note` is true.
+- `get_catalog_item` on a release keeps each `dsp_configs` row's `enabled`,
+  `last_ineligibility_reason_code` and `ineligibility_detail` in its concise
+  view.
+- `confirm_review` says how to find a blocker by id, when a note clears it,
+  and to refresh the quality report after a fix.
+- `distribute_release` says `insufficient_reasons` also count track licenses,
+  whose verdict no read shows, and copies of an insufficient file, to ask for
+  a corrected file when no listed document explains them, and to replace a
+  license with `manage_track_license` `update` only when `missing` lists
+  `track_license`; `add_review_issue_note` says how an unobserved note is
+  checked during a hold; `confirm_review` says to stop when the refresh is
+  refused or the hold has ended, to wait for the refreshed report and to match
+  the blocker by `code`.
+- Shorter descriptions for `get_account`, `list_reference_data`,
+  `list_webhooks`, `manage_webhook`, `query_artificial_streaming`,
+  `manage_release_links`, `query_financials`, `delete_catalog_item`,
+  `update_catalog_item`, `manage_track_license`, `get_analytics`,
+  `upload_asset`, `delete_asset` and `download_statement`; no rule changes.
 
 ### Fixed
 
@@ -51,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `idempotency_key` that is blank, or has a character other than letters,
   digits, `_` and `-`, is refused on these tools before any request is sent; a
   blank one used to turn off the retry protection.
+- `distribute_release` names `issue_code` and `insufficient_reasons` of a
+  `proof_documents_required` refusal, and `upload_review_document` says a
+  changed file needs a new key.
 
 ## [0.11.0] - 2026-12-20
 

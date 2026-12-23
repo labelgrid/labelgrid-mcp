@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../../src/config.js';
 import { distributionTools } from '../../src/tools/distribution.js';
+import { toToolResult } from '../../src/tools/types.js';
 import type { ToolContext, ToolDef } from '../../src/tools/types.js';
 
 const BASE = 'https://api.example.test/api/public';
@@ -102,7 +103,11 @@ describe('distribution toolset shape', () => {
   it('explains a proof_documents_required refusal from its requirements', () => {
     const desc = byName('distribute_release').description;
     expect(desc).toMatch(
-      /proof_documents_required carries sendback_at \(latest send-back\) and requirements, one per request code: \{code, issue_ids, missing, document_types\}/,
+      /proof_documents_required carries sendback_at \(latest send-back\) and requirements, one per request code: \{code, issue_code, issue_ids, missing, document_types, insufficient_reasons\}/,
+    );
+    expect(desc).toMatch(/issue_code \(may be absent\) matches code in view issues/);
+    expect(desc).toMatch(
+      /insufficient_reasons \(may be absent or empty\): why sent files did not count; if any, check verdicts in view documents and upload a corrected file under a new idempotency_key/,
     );
     expect(desc).toMatch(
       /add new proof covering every track the request is about \(affected_tracks of each issue in get_release_review view issues; if none are listed, ask, do not guess\)/,
@@ -120,6 +125,19 @@ describe('distribution toolset shape', () => {
     expect(desc).not.toMatch(/\b\d{4}\b/);
   });
 
+  it('distribute_release says the reasons also count licenses and copies, and when a license is replaced', () => {
+    const desc = byName('distribute_release').description;
+    expect(desc).toContain(
+      'Reasons also count track licenses (no read shows their verdict) and copies of an insufficient file: if no document on that request’s tracks or whole_release is insufficient, ask for a corrected file; replace a license (manage_track_license action update) only if missing lists track_license.',
+    );
+    expect(desc).toMatch(
+      /upload a corrected file under a new idempotency_key\. Reasons also count track licenses/,
+    );
+    expect(desc).toMatch(
+      /only if missing lists track_license\. For each, add new proof covering every track the request is about/,
+    );
+  });
+
   it('manage_track_license states what an upload needs', () => {
     const desc = byName('manage_track_license').description;
     expect(desc).toMatch(
@@ -133,6 +151,15 @@ describe('distribution toolset shape', () => {
   it('carries the immutability caveats in the upload/delete descriptions', () => {
     expect(byName('upload_asset').description).toContain('immutable');
     expect(byName('delete_asset').description).toContain('draft');
+  });
+
+  it('keeps the draft-only, cover-art and immutability rules in the asset descriptions', () => {
+    const del = byName('delete_asset').description;
+    expect(del).toContain('Allowed only while the parent release is an editable draft');
+    expect(del).toContain('Cover art cannot be deleted');
+    expect(byName('upload_asset').description).toContain(
+      'All assets become immutable once the release is distributed',
+    );
   });
 });
 
@@ -473,6 +500,53 @@ describe('standalone distribution actions', () => {
     });
   });
 
+  it('confirm_review finds a blocker by id, refreshes after a fix and matches it again by code', () => {
+    const desc = byName('confirm_review').description;
+    expect(desc).toMatch(
+      /blocking_issues_open lists each blocker's id and code: find it by id in get_release_review view quality_report; answer with a note only if its requires_feedback and allow_user_note are both true, else fix it/,
+    );
+    expect(desc).not.toContain('answer with a review-issue note before retrying');
+    expect(desc).toContain('Re-read before retrying; stop if still blocking.');
+    expect(desc).toContain(
+      'else fix it, run refresh_quality_report (refused: stop), then read the report detailed (hold false: stop) until checks_in_progress and stale are false and match the blocker by code (its id can change; none with that code: cleared). Re-read before retrying; stop if still blocking.',
+    );
+    expect(desc).not.toContain('then run refresh_quality_report. Re-read');
+  });
+
+  it('a blocking_issues_open refusal reaches the result with each blocker as id and code only', async () => {
+    const blockingIssues = [
+      { id: '17', code: 'release_title_format' },
+      { id: '23', code: 'cover_art_text' },
+    ];
+    const fetchFn = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            message: 'Resolve the blocking issues before confirming review.',
+            error_code: 'blocking_issues_open',
+            blocking_issues: blockingIssues,
+          }),
+          { status: 409 },
+        ),
+    );
+    const client = new LabelGridClient({
+      baseUrl: BASE,
+      token: 'tok',
+      fetchFn: fetchFn as unknown as typeof fetch,
+      version: 't',
+    });
+    const { ctx } = harness();
+    const result = await byName('confirm_review').handler({ release_id: 9 }, { ...ctx, client });
+    const out = toToolResult(result);
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.content[0].text);
+    expect(body.error.code).toBe('blocking_issues_open');
+    expect(body.error.blocking_issues).toEqual(blockingIssues);
+    for (const entry of body.error.blocking_issues) {
+      expect(Object.keys(entry)).toEqual(['id', 'code']);
+    }
+  });
+
   it('distribute_release returns the send-back time and requirements of a proof refusal', async () => {
     const details = { '9001': ['track_license', 'review_document'] };
     const sentBackAt = '2026-12-03T10:15:00+00:00';
@@ -519,6 +593,60 @@ describe('standalone distribution actions', () => {
         requirements,
       }),
     });
+  });
+
+  it('distribute_release returns issue_code and insufficient_reasons of each requirement unchanged', async () => {
+    const requirements = [
+      {
+        code: 9001,
+        issue_code: 'distribution.territory-conflict',
+        issue_ids: [9012],
+        missing: ['review_document'],
+        document_types: ['rights_proof'],
+        insufficient_reasons: ['unsigned', 'track_not_named'],
+      },
+      { code: 9002, issue_ids: [9013], missing: ['track_license'], document_types: [] },
+      {
+        code: 9003,
+        issue_ids: [9014],
+        missing: ['review_document'],
+        document_types: ['rights_proof'],
+        insufficient_reasons: [],
+      },
+      {
+        code: 9004,
+        issue_code: 'distribution.missing-licence',
+        issue_ids: [9015],
+        missing: ['track_license'],
+        document_types: [],
+      },
+    ];
+    const fetchFn = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            message: 'This release still needs supporting documents before it can be resubmitted.',
+            error_code: 'proof_documents_required',
+            sendback_at: '2026-12-03T10:15:00+00:00',
+            requirements,
+          }),
+          { status: 422 },
+        ),
+    );
+    const client = new LabelGridClient({
+      baseUrl: BASE,
+      token: 'tok',
+      fetchFn: fetchFn as unknown as typeof fetch,
+      version: 't',
+    });
+    const { ctx } = harness();
+    const result = await byName('distribute_release').handler(
+      { release_id: 9 },
+      { ...ctx, client },
+    );
+    expect('error' in result && (result.error as Record<string, unknown>).requirements).toEqual(
+      requirements,
+    );
   });
 
   it('enable_beatport → POST /labels/{id}/enable-beatport with the onboarding body', async () => {

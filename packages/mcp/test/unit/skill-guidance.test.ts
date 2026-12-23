@@ -63,9 +63,118 @@ describe('release skill: answering review requests', () => {
     );
   });
 
+  it('answers with a note only when allow_user_note is true', () => {
+    expect(skill).toMatch(
+      /Answer with a note only when the issue's `allow_user_note` is true; `requires_feedback` does not tell you that/,
+    );
+    expect(skill).toMatch(
+      /A note to an issue with `allow_user_note: false` is refused \(`ISSUE_NOTES_NOT_ALLOWED`\)/,
+    );
+    expect(skill).not.toMatch(/`requires_feedback` \(reply with a note\)/);
+  });
+
+  it('switches a refused document to a note only after a fresh read of the same issue, by error.code', () => {
+    expect(skill).toMatch(
+      /If `upload_review_document` is refused with `DOCUMENT_ISSUE_NOT_ACCEPTING`, read the same issue again by its `id` before switching to a note, and switch only if it shows `allow_user_note: true`, `status` `confirmed` and a `level` other than `answered`/,
+    );
+    expect(skill).toMatch(
+      /if it is still missing, stop and tell the user\. A note never replaces proof that a `requirements` entry or `answerable_issues` still asks for/,
+    );
+    expect(skill).toMatch(
+      /Branch on the tool result's `error\.code` \(it carries the API's `error_code`\) and `allow_user_note`, never on the message; with the CLI, pass `--json`/,
+    );
+  });
+
+  it('answers a confirmation blocker found by id only when it requires feedback and takes notes', () => {
+    expect(skill).toMatch(/each entry in `blocking_issues` gives only an issue `id` and `code`/);
+    expect(skill).toMatch(/find each blocker by `id`; if one is not there, stop and report it/);
+    expect(skill).toMatch(
+      /When its `requires_feedback` and `allow_user_note` are both true and its `status` is `confirmed`, answer it with a note; otherwise fix it on the release/,
+    );
+    expect(skill).toMatch(
+      /if it is still `blocking`, stop and tell the user: never add another note to retry/,
+    );
+    expect(skill).toMatch(
+      /Explain a fix or add context with `add_review_issue_note` on an issue whose `allow_user_note` is true/,
+    );
+    expect(skill).not.toMatch(/or add the requested customer note/);
+  });
+
+  it('re-runs the checks after a fix on a held release and finds the blocker again by code', () => {
+    expect(skill).toMatch(
+      /After a fix, re-run the checks: until then the report shows the findings from before the fix or none \(`stale` is true\) and confirmation is refused/,
+    );
+    expect(skill).toMatch(
+      /Call `run_release_checks` \(`check: 'refresh_quality_report'`\); if it is refused, stop and report its `error\.code`\. Then read the report again with `response_format: 'detailed'` until `checks_in_progress` and `stale` are both false/,
+    );
+    expect(skill).toMatch(
+      /The re-run can give an issue a new `id`, so find the blocker by its `code`; if no issue with that `code` is listed, the fix cleared it/,
+    );
+  });
+
   it('reconciles an unobserved note from the detailed read and never resends when unsure', () => {
     expect(skill).toMatch(
       /After a call whose outcome you did not see, read the issue with `response_format: 'detailed'` and compare with the note ids and text you saw before the call\. If you cannot tell whether your note is there \([^)]*\), report it as unresolved and do not resend/,
     );
+  });
+
+  it('reconciles an unobserved note on a held release from the issue level, never from an empty read', () => {
+    expect(skill).toMatch(
+      /While the release is on hold no read lists notes \(`view: 'issues'` is empty and the quality report carries none\), so an empty read does not mean the note is missing: the note is in only if the issue's `level` was not `answered` before the call and is `answered` after it; otherwise report it as unresolved and do not resend/,
+    );
+  });
+});
+
+describe('release skill: a refused distribution', () => {
+  it('names issue_code and insufficient_reasons and checks verdicts before asking for a new file', () => {
+    expect(skill).toMatch(
+      /one entry per request code: `issue_ids`, `missing`, `document_types`, and when present `issue_code` \(the `code` that `view: 'issues'` shows for that issue\) and `insufficient_reasons`/,
+    );
+    expect(skill).toMatch(
+      /`insufficient_reasons` may be absent or empty; when it lists reasons \(such as `unsigned` or `track_not_named`\), they cover every file judged insufficient for that request, not one file/,
+    );
+    expect(skill).toMatch(
+      /Before asking the user to replace a file, read `view: 'documents'` and check each file's `verdict` and `verdict_reason`/,
+    );
+    expect(skill).toMatch(
+      /Upload a corrected or replacement file under a new `idempotency_key`; reuse a key only to retry the same unchanged upload whose outcome you did not see/,
+    );
+    expect(skill).toMatch(/`proof_documents_required` \(the tool result's `error\.code`\)/);
+  });
+
+  it('asks for a corrected licence or document when reasons are listed and no listed document is judged insufficient', () => {
+    expect(skill).toMatch(
+      /`insufficient_reasons` also counts track licences, and no read shows a licence's verdict/,
+    );
+    expect(skill).toMatch(
+      /When it lists reasons and no document in `view: 'documents'` has `verdict` `insufficient`, the file judged insufficient can be a licence on one of the request's tracks or a copy of a file judged insufficient before/,
+    );
+    expect(skill).toMatch(
+      /Replace the licence when `missing` lists `track_license` \(`list_track_licenses` for its id, then `manage_track_license` with `action: 'update'` and the new file\), or upload a document of a type in `document_types`/,
+    );
+  });
+});
+
+describe('release skill: store rows', () => {
+  it('reads a store row from get_catalog_item, routes the genre case on its detail and leaves the genre to the user', () => {
+    expect(skill).toMatch(
+      /Read the release with `get_catalog_item` \(`entity: 'release'`\): each `dsp_configs` row has `enabled`, `last_ineligibility_reason_code` and `ineligibility_detail`/,
+    );
+    expect(skill).toMatch(
+      /`enabled` and the code are independent: a row can be on and still give a code/,
+    );
+    expect(skill).toMatch(
+      /A non-null `ineligibility_detail` means that store does not take the release's genre/,
+    );
+    expect(skill).toMatch(
+      /`ineligibility_detail\.suggested_genres` lists genres the store accepts and can be empty\. Changing the genre is the user's call: show the options and never pick one without asking/,
+    );
+    expect(skill).toMatch(
+      /Another `last_ineligibility_reason_code` with a null detail: tell the user the code and do not guess a fix\. A null code gives no reason/,
+    );
+    expect(skill).toMatch(
+      /Concise `search_catalog` rows carry neither `enabled` nor the code, and only part of the detail: read the release itself/,
+    );
+    expect(skill).not.toMatch(/rows do not carry them/);
   });
 });

@@ -683,23 +683,16 @@ const queryFinancials: ToolDef = {
   gate: 'read',
   title: 'Query financial data',
   description:
-    'Query your financial data. Pick ONE view with `view`: ' +
-    '`statements` lists your royalty statements, paginated — `filters`: label_id, release_id, isrc, upc, start_date/end_date; group_by="release" rolls totals up per release. ' +
-    '`statement_detail` retrieves one statement by `invoice_number` (required). ' +
-    '`transactions` lists account transactions, paginated — same `filters` and `group_by`; sort with `sort`. ' +
-    '`royalty_breakdown` returns a cursor-paginated royalty breakdown — `group_by` is REQUIRED for this view: a comma-separated, ordered subset of: track, dsp, release, territory, period (e.g. "release,dsp"); same `filters`; pass `cursor` to page. ' +
-    "Use download_statement for statement line items (CSV) or the invoice PDF. response_format:'detailed' returns the verbatim API response.",
+    'Query your financial data. Pick ONE `view`: ' +
+    '`statements`: your royalty statements, paginated — `filters`: label_id, release_id, isrc, upc, start_date/end_date; group_by="release" rolls totals up per release. ' +
+    '`statement_detail`: one statement by `invoice_number` (required). ' +
+    '`transactions`: account transactions, paginated — same `filters` and `group_by`; sort with `sort`. ' +
+    '`royalty_breakdown`: cursor-paginated — `group_by` is REQUIRED: a comma-separated, ordered subset of: track, dsp, release, territory, period (e.g. "release,dsp"); same `filters`; pass `cursor` to page. ' +
+    'Statement line items (CSV) or the invoice PDF: download_statement.',
   inputShape: {
-    view: z
-      .enum(['statements', 'statement_detail', 'transactions', 'royalty_breakdown'])
-      .describe('Which financial read.'),
+    view: z.enum(['statements', 'statement_detail', 'transactions', 'royalty_breakdown']),
     invoice_number: z.string().optional().describe('Required for view statement_detail.'),
-    group_by: z
-      .string()
-      .optional()
-      .describe(
-        'Required for royalty_breakdown; "release" rolls statements/transactions up per release.',
-      ),
+    group_by: z.string().optional().describe('Required for royalty_breakdown.'),
     sort: z.string().optional().describe('Sort expression (view transactions).'),
     filters: z
       .record(z.string(), z.unknown())
@@ -711,7 +704,7 @@ const queryFinancials: ToolDef = {
     response_format: z
       .enum(['concise', 'detailed'])
       .optional()
-      .describe("'concise' (default) or 'detailed'."),
+      .describe("'concise' (default) or 'detailed' (verbatim API response)."),
   },
   annotations: { readOnlyHint: true },
   handler: async (args, { client }) => {
@@ -762,21 +755,21 @@ const downloadStatement: ToolDef = {
   gate: 'read',
   title: 'Download a statement file',
   description:
-    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'`: statement line items as a ZIP that can hold several CSV files, or a no-data note; save_to_path (ending in .zip) REQUIRED, with invoice_number (exports that statement's whole calendar month) OR start_date and end_date (whole months). The export is built in the background: `export_status: 'pending'` means no file was written yet, so make the same call again every few minutes, and if it is still pending after 30 minutes stop and tell the user; with `previous_export_failed: true` the last export failed and a new one is queued, and if that comes back again stop and tell the user to contact support; 'ready' means it was saved. `format: 'invoice_pdf'`: the invoice PDF; invoice_number and save_to_path REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
+    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'`: statement line items as a ZIP of one or more CSV files, or a no-data note; save_to_path (ending in .zip) REQUIRED, with invoice_number (exports that statement's whole calendar month) OR start_date and end_date (whole months). `export_status: 'pending'`: the export is still being built and no file was written; repeat the same call every few minutes; if still pending after 30 minutes, stop and tell the user. `previous_export_failed: true`: the last export failed and a new one is queued; if it comes back again, stop and tell the user to contact support. 'ready': saved. `format: 'invoice_pdf'`: the invoice PDF; invoice_number and save_to_path REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
   inputShape: {
-    format: z.enum(['csv', 'invoice_pdf', 'artist_statement_pdf']).describe('Which file.'),
+    format: z.enum(['csv', 'invoice_pdf', 'artist_statement_pdf']),
     account_id: z.string().uuid(ACCOUNT_ID_MESSAGE).optional(),
     period: z.string().regex(STATEMENT_PERIOD_PATTERN).optional(),
     invoice_number: z
       .string()
       .optional()
-      .describe('Single-statement invoice number. Required for format invoice_pdf.'),
-    start_date: z.string().optional().describe('CSV export range start, YYYY-MM-DD.'),
-    end_date: z.string().optional().describe('CSV export range end, YYYY-MM-DD.'),
+      .describe('Statement invoice number. Required for invoice_pdf.'),
+    start_date: z.string().optional().describe('CSV range start, YYYY-MM-DD.'),
+    end_date: z.string().optional().describe('CSV range end, YYYY-MM-DD.'),
     save_to_path: z
       .string()
       .optional()
-      .describe('Absolute path (its parent directory must exist) to write the file to.'),
+      .describe('Absolute file path; its parent directory must exist.'),
   },
   annotations: { readOnlyHint: true },
   handler: async (args, { client, config }): Promise<ApiResult<unknown>> => {

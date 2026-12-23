@@ -74,6 +74,15 @@ describe('finance toolset shape', () => {
       expect(t.annotations.readOnlyHint).toBe(true);
     }
   });
+
+  it('keeps the required inputs, paging and save path rules in the descriptions', () => {
+    const q = byName('query_financials').description;
+    expect(q).toContain('`group_by` is REQUIRED');
+    expect(q).toContain('pass `cursor` to page');
+    const d = byName('download_statement').description;
+    expect(d).toContain('invoice_number and save_to_path REQUIRED');
+    expect(d).toContain('save_to_path (ending in .zip) REQUIRED');
+  });
 });
 
 describe('query_financials', () => {

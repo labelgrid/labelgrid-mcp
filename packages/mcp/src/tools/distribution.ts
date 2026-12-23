@@ -90,7 +90,7 @@ const uploadAsset: ToolDef = {
     '`track_stereo` (WAV/FLAC), `track_dolby` (Dolby Atmos WAV) and `track_lyrics` (LRC) process asynchronously — check state with get_asset (mode info). ' +
     '`release_cover_art` uploads or replaces the static cover art image. ' +
     '`release_motion_square`/`release_motion_tall` upload the animated cover (motion artwork) video, also asynchronous. ' +
-    'All assets become immutable once the release is distributed — upload final files first.',
+    'All assets become immutable once the release is distributed.',
   inputShape: {
     target: z
       .enum([
@@ -141,7 +141,7 @@ const deleteAsset: ToolDef = {
   gate: 'full_write',
   title: 'Delete a release/track asset',
   description:
-    'Delete a track asset (track_*) or an animated cover / motion artwork video (release_motion_*). Allowed only while the parent release is an editable draft; refused once locked or distributed. Cover art cannot be deleted.',
+    'Delete a track asset (track_*) or an animated cover / motion artwork video (release_motion_*). Allowed only while the parent release is an editable draft. Cover art cannot be deleted.',
   inputShape: {
     target: z
       .enum([
@@ -175,7 +175,7 @@ const manageTrackLicense: ToolDef = {
   title: 'Manage a track license',
   description:
     'Manage license documents on a track (cover or cleared sample). ' +
-    '`upload` attaches a new license — `file_path` and `type` (cover/sample) required; a cover also needs `original_track_link`, and a track holds one cover: if the upload is refused because one exists, read list_track_licenses and use `update` only to replace that file. Other metadata is optional. ' +
+    '`upload` attaches a new license — `file_path` and `type` (cover/sample) required; a cover also needs `original_track_link`, and a track holds one cover: if the upload is refused because one exists, read list_track_licenses and use `update` only to replace that file. ' +
     '`update` replaces the file and/or metadata — `track_license_id` (from list_track_licenses) and `file_path` required. ' +
     '`delete` permanently removes a license and its file — `track_license_id` required; cannot be undone. ' +
     'Immutability-governed once the release is live.',
@@ -235,7 +235,7 @@ const distributeRelease: ToolDef = {
   gate: 'full_write',
   title: 'Distribute a release',
   description:
-    'Submit a release to the stores/outlets — the FINAL action that sends it out; run_release_checks (check validate) should pass first. The server enforces the account’s weekly submission limit. Reuse the SAME idempotency_key when retrying an unobserved call; without one each call is a new submission. A 422 proof_documents_required carries sendback_at (latest send-back) and requirements, one per request code: {code, issue_ids, missing, document_types}. For each, add new proof covering every track the request is about (affected_tracks of each issue in get_release_review view issues; if none are listed, ask, do not guess): upload_review_document with review_issue_id from issue_ids, a type from document_types (empty: no document answers it) and track_ids of the tracks the file covers, or, if missing lists track_license, manage_track_license on each such track. Branch on error code and requirements, not message.',
+    'Submit a release to the stores/outlets — the FINAL action that sends it out; run_release_checks (check validate) should pass first. The server enforces the account’s weekly submission limit. Reuse the SAME idempotency_key when retrying an unobserved call; without one each call is a new submission. A 422 proof_documents_required carries sendback_at (latest send-back) and requirements, one per request code: {code, issue_code, issue_ids, missing, document_types, insufficient_reasons}. issue_code (may be absent) matches code in view issues. insufficient_reasons (may be absent or empty): why sent files did not count; if any, check verdicts in view documents and upload a corrected file under a new idempotency_key. Reasons also count track licenses (no read shows their verdict) and copies of an insufficient file: if no document on that request’s tracks or whole_release is insufficient, ask for a corrected file; replace a license (manage_track_license action update) only if missing lists track_license. For each, add new proof covering every track the request is about (affected_tracks of each issue in get_release_review view issues; if none are listed, ask, do not guess): upload_review_document with review_issue_id from issue_ids, a type from document_types (empty: no document answers it) and track_ids of the tracks the file covers, or, if missing lists track_license, manage_track_license on each such track. Branch on error code and requirements, not message.',
   inputShape: { release_id: releaseId, idempotency_key: idempotencyKey },
   annotations: { destructiveHint: true },
   handler: (args, { client }) =>
@@ -266,7 +266,7 @@ const confirmReview: ToolDef = {
   gate: 'full_write',
   title: 'Confirm a held release into review',
   description:
-    'Confirm a release Preflight QC placed on hold, moving it into distribution review, after reviewing the quality report and accepting the release as-is. If blocking issues remain, the blocking_issues_open error includes blocking_issues to resolve or answer with a review-issue note before retrying. Safe to repeat.',
+    "Confirm a release Preflight QC placed on hold, moving it into distribution review, after reviewing the quality report and accepting the release as-is. blocking_issues_open lists each blocker's id and code: find it by id in get_release_review view quality_report; answer with a note only if its requires_feedback and allow_user_note are both true, else fix it, run refresh_quality_report (refused: stop), then read the report detailed (hold false: stop) until checks_in_progress and stale are false and match the blocker by code (its id can change; none with that code: cleared). Re-read before retrying; stop if still blocking. Safe to repeat.",
   inputShape: { release_id: releaseId },
   annotations: { destructiveHint: true, idempotentHint: true },
   handler: (args, { client }) => client.post(`/releases/${args.release_id}/confirm-review`),
