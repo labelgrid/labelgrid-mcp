@@ -370,6 +370,11 @@ describe('download_statement format=csv', () => {
   const queued = () =>
     typed('{"message":"server text","lockname":"lock-value"}', 'application/json', 202);
   const running = () => typed('{"message":"server text"}', 'application/json', 409);
+  const plainPending = {
+    export_status: 'pending',
+    message:
+      'The export is not ready yet; nothing was written. An export can take more than 15 minutes. Make the same call again every few minutes. If it is still pending 30 minutes after the first call, or after the last reported failure, stop and tell the user.',
+  };
 
   it.each<[string, () => Response, Record<string, unknown>]>([
     ['queued, one statement', queued, byInvoice],
@@ -381,17 +386,86 @@ describe('download_statement format=csv', () => {
     async (_what, answer, selectors) => {
       const { isError, body, text, fetchFn, saveDir } = await csvCall(route(answer), selectors);
       expect(isError).toBe(false);
-      expect(body).toEqual({
-        export_status: 'pending',
-        message:
-          'The export is not ready yet; nothing was written. Make the same call again in a few minutes. If it is still pending after three calls a few minutes apart, stop and tell the user.',
-      });
+      expect(body).toEqual(plainPending);
       expect(text).not.toContain('server text');
       expect(text).not.toContain('lock-value');
       expect(fetchFn).toHaveBeenCalledTimes(1);
       expect(readdirSync(saveDir)).toEqual([]);
     },
   );
+
+  it.each<[string, Record<string, unknown>]>([
+    ['one statement', byInvoice],
+    ['a date range', byRange],
+  ])('an export queued after a failed one is pending and says so: %s', async (_what, selectors) => {
+    const { isError, body, text, fetchFn, saveDir } = await csvCall(
+      route(() =>
+        typed(
+          '{"message":"server text","lockname":"lock-value","context":"previous_export_failed"}',
+          'application/json',
+          202,
+        ),
+      ),
+      selectors,
+    );
+    expect(isError).toBe(false);
+    expect(body).toEqual({
+      export_status: 'pending',
+      previous_export_failed: true,
+      message:
+        'The previous export failed and produced no file. A new export is queued; nothing was written. Tell the user. If an earlier call already reported a failure for this export, stop and tell the user to contact support. Otherwise make the same call again every few minutes, and if it reports a failure again or is still pending 30 minutes from now, stop and tell the user to contact support.',
+    });
+    expect(text).not.toContain('server text');
+    expect(text).not.toContain('lock-value');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(readdirSync(saveDir)).toEqual([]);
+  });
+
+  it.each<[string, number, string, string]>([
+    ['another context', 202, '{"context":"cached"}', 'application/json'],
+    ['a different case', 202, '{"context":"PREVIOUS_EXPORT_FAILED"}', 'application/json'],
+    ['a trailing space', 202, '{"context":"previous_export_failed "}', 'application/json'],
+    ['a context of true', 202, '{"context":true}', 'application/json'],
+    ['a context of null', 202, '{"context":null}', 'application/json'],
+    ['a list with the value', 202, '{"context":["previous_export_failed"]}', 'application/json'],
+    ['a nested value', 202, '{"data":{"context":"previous_export_failed"}}', 'application/json'],
+    ['only the message', 202, '{"message":"previous_export_failed"}', 'application/json'],
+    ['a JSON string', 202, '"previous_export_failed"', 'application/json'],
+    ['a JSON list', 202, '[{"context":"previous_export_failed"}]', 'application/json'],
+    ['a text body', 202, 'previous_export_failed', 'text/plain'],
+    ['an empty body', 202, '', 'application/json'],
+    ['a JSON null', 202, 'null', 'application/json'],
+    ['a running export', 409, '{"context":"previous_export_failed"}', 'application/json'],
+  ])(
+    'an export is plainly pending unless a 202 reports the failure: %s',
+    async (_what, status, answer, type) => {
+      const { isError, body, fetchFn, saveDir } = await csvCall(
+        route(() => typed(answer, type, status)),
+      );
+      expect(isError).toBe(false);
+      expect(body).toEqual(plainPending);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(readdirSync(saveDir)).toEqual([]);
+    },
+  );
+
+  it('a finished export is saved whatever its context says', async () => {
+    const { isError, body, savePath } = await csvCall(
+      route(() =>
+        typed(JSON.stringify({ uri: LINK, context: 'previous_export_failed' }), 'application/json'),
+      ),
+    );
+    expect(isError).toBe(false);
+    expect(body).toEqual({ export_status: 'ready', saved_to: savePath, bytes: ZIP.length });
+    expect(readFileSync(savePath).equals(ZIP)).toBe(true);
+  });
+
+  it('the description names the failure flag and the 30 minute limit', () => {
+    const { description } = byName('download_statement');
+    expect(description).toContain('`previous_export_failed: true`');
+    expect(description).toContain('still pending after 30 minutes');
+    expect(description).not.toContain('three pending calls');
+  });
 
   it('csv without save_to_path is INVALID_SELECTOR and sends nothing', async () => {
     const { isError, body, fetchFn } = await callDownload(
