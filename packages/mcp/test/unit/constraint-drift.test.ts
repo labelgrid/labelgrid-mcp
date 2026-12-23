@@ -37,10 +37,11 @@ const { compareConstraints, constraintDigest, constraintsOf } = drift as {
     node: unknown,
   ) => { constraints: Record<string, unknown>; problems: string[] };
 };
-const { operationInputs, toolShapeDigest, toolPropertiesDigest } = drift as {
+const { operationInputs, toolShapeDigest, toolPropertiesDigest, unionShape } = drift as {
   operationInputs: (spec: unknown, found: unknown) => Map<string, unknown>;
   toolShapeDigest: (inputSchema: unknown, field: string) => string;
   toolPropertiesDigest: (inputSchema: unknown) => string;
+  unionShape: (root: unknown, schema: unknown) => { digest: string } | undefined;
 };
 
 // ── fixtures shaped like the generated API document ─────────────────────────
@@ -415,6 +416,213 @@ describe('constraint drift: exemptions', () => {
     const props = { ...TOOL_PROPS, label_id: { type: 'integer', exclusiveMinimum: 0, maximum: 9 } };
     const changed = run({ spec: s, props, unpinned: forwarded });
     expect(changed.failures.join('\n')).toContain('the tool field changed since it was reviewed');
+  });
+});
+
+describe('constraint drift: null the API accepts and the tool does not offer', () => {
+  const platform = (schema: unknown) => withSpecParam('filter[platform]', schema);
+  const NULLABLE = { type: ['string', 'null'], enum: [...PLATFORMS, null] };
+  const declare = (apiNull: unknown, extra: Record<string, unknown> = {}) =>
+    BINDINGS.map((b) => (b.input === 'query:filter[platform]' ? { ...b, ...extra, apiNull } : b));
+  const bindings = declare('the same as leaving the filter out');
+  const text = (r: { failures: string[] }) => r.failures.join('\n');
+
+  it('accepts a declared null, and fails an undeclared one', () => {
+    expect(run({ spec: platform(NULLABLE), bindings }).failures).toEqual([]);
+    expect(text(run({ spec: platform(NULLABLE) }))).toContain(
+      'the API accepts values the tool does not: null',
+    );
+  });
+
+  it.each([
+    ['TIDAL', 'TIDAL'],
+    ['the text "null"', 'null'],
+  ])('still fails %s when the API adds it, and names only that value', (_label, value) => {
+    const s = platform({ ...NULLABLE, enum: [...PLATFORMS, value, null] });
+    const r = run({ spec: s, bindings });
+    expect(r.failures).toHaveLength(1);
+    expect(r.failures[0].endsWith(`the API accepts values the tool does not: ${value}`)).toBe(true);
+  });
+
+  it.each([
+    ['left the enum', { type: ['string', 'null'], enum: PLATFORMS }],
+    ['left the type but not the enum', { type: 'string', enum: [...PLATFORMS, null] }],
+    ['is refused by an allOf branch', { ...NULLABLE, allOf: [{ type: 'string' }] }],
+  ])('fails once null %s', (_label, schema) => {
+    expect(text(run({ spec: platform(schema), bindings }))).toContain(
+      'apiNull: the API no longer accepts null',
+    );
+  });
+
+  const offered = [...PLATFORMS, 'APPLE_MUSIC'];
+  it.each([
+    ['in its enum', { type: ['string', 'null'], enum: [...offered, null] }],
+    ['as a union branch', { anyOf: [{ type: 'string', enum: offered }, { type: 'null' }] }],
+  ])('fails once the tool offers null %s', (_label, field) => {
+    const r = run({
+      spec: platform(NULLABLE),
+      props: { ...TOOL_PROPS, platform: field },
+      bindings,
+    });
+    expect(text(r)).toContain('apiNull: the tool now offers null');
+  });
+
+  it.each([[''], ['  '], [true], [null]])('fails the reason %j', (reason) => {
+    expect(text(run({ spec: platform(NULLABLE), bindings: declare(reason) }))).toContain(
+      'apiNull has no reason',
+    );
+  });
+
+  it('fails on a binding that does not compare the enum', () => {
+    const r = run({ spec: platform(NULLABLE), bindings: declare('x', { expect: ['minimum'] }) });
+    expect(text(r)).toContain('apiNull needs a binding that expects enum');
+  });
+});
+
+describe('constraint drift: exemptions on an input that is a union with an enum', () => {
+  const KEY = 'GET /analytics/summary query:kind';
+  const EMPTY = constraintDigest({});
+  const doc = (schema: unknown, kinds: unknown[] = ['Single', 'Album']) => ({
+    ...spec(summaryOp({ extraParams: [{ name: 'kind', in: 'query', schema }] })),
+    components: { schemas: { Kind: { type: 'string', enum: kinds } } },
+  });
+  const REF = { $ref: '#/components/schemas/Kind' };
+  const union = { anyOf: [REF, { type: 'string' }] };
+  const entry = (pins: Record<string, unknown>) => ({
+    [KEY]: {
+      tool: 'get_analytics',
+      mode: 'not-sent',
+      reviewedTool: toolPropertiesDigest(tool(TOOL_PROPS).inputSchema),
+      reason: 'not sent',
+      ...pins,
+    },
+  });
+  const digest = (d: unknown, schema: unknown) => {
+    const shape = unionShape(d, schema);
+    if (!shape) throw new Error('not a supported union');
+    return shape.digest;
+  };
+  const pinned = () => entry({ reviewedShape: digest(doc(union), union) });
+  const text = (r: { failures: string[] }) => r.failures.join('\n');
+
+  it('accepts the reviewed shape, in any branch or value order, and counts it', () => {
+    const reordered = { anyOf: [{ type: 'string', description: 'free text' }, REF] };
+    for (const d of [doc(union), doc(reordered, ['Album', 'Single'])]) {
+      const r = run({ spec: d, unpinned: pinned() });
+      expect(r.failures).toEqual([]);
+      expect(r.exempted).toBe(1);
+    }
+  });
+
+  it('fails a value added behind a reference, and prints the new digest and values', () => {
+    const changed = doc(union, ['Single', 'Album', 'Mixtape']);
+    const r = run({ spec: changed, unpinned: pinned() });
+    expect(r.exempted).toBe(0);
+    expect(text(r)).toContain('the API schema changed since it was reviewed');
+    expect(text(r)).toContain(digest(changed, union));
+    expect(text(r)).toContain('Mixtape');
+  });
+
+  it.each([
+    ['another free type', { anyOf: [REF, { type: 'integer' }] }],
+    ['a null branch', { anyOf: [REF, { type: 'string' }, { type: 'null' }] }],
+    ['a nullable branch', { anyOf: [REF, { type: ['string', 'null'] }] }],
+  ])('fails %s', (_label, schema) => {
+    expect(text(run({ spec: doc(schema), unpinned: pinned() }))).toContain(
+      'the API schema changed since it was reviewed',
+    );
+  });
+
+  // Each of these can read the same as the reviewed union once resolved, or
+  // hides a part that cannot be read: none of them may be pinned.
+  it.each([
+    ['a union inside the union', { anyOf: [union, { type: 'null' }] }],
+    ['an allOf around the union', { allOf: [union, false] }],
+    ['a conflicting allOf in a branch', { anyOf: [REF, { allOf: [{ type: 'integer' }, REF] }] }],
+    ['a keyword beside the union', { ...union, minItems: 2 }],
+    ['a keyword beside a reference', { anyOf: [{ ...REF, maxLength: 3 }, { type: 'string' }] }],
+    ['a length limit in a branch', { anyOf: [REF, { type: 'string', maxLength: 9 }] }],
+    ['an object value', { anyOf: [{ enum: [{ title: 'A' }] }, { type: 'string' }] }],
+    ['oneOf', { oneOf: union.anyOf }],
+  ])('refuses %s', (_label, schema) => {
+    const d = doc(schema);
+    expect(unionShape(d, schema)).toBeUndefined();
+    const r = run({ spec: d, unpinned: pinned() });
+    expect(text(r)).toContain('reviewedShape does not cover this form');
+    expect(r.exempted).toBe(0);
+  });
+
+  it('fails with both digests, and with neither', () => {
+    const reviewedShape = digest(doc(union), union);
+    for (const pins of [{ reviewed: EMPTY, reviewedShape }, {}]) {
+      expect(text(run({ spec: doc(union), unpinned: entry(pins) }))).toContain(
+        'takes exactly one of reviewed and reviewedShape',
+      );
+    }
+  });
+
+  it('fails once the input can be compared again', () => {
+    const r = run({ spec: doc(REF), unpinned: pinned() });
+    expect(text(r)).toContain('can be compared again; pin it with reviewed');
+  });
+
+  it('never suggests or accepts a constraint digest for a union, the empty one included', () => {
+    for (const reviewed of [EMPTY, 'sha256:0000000000000000']) {
+      const r = run({ spec: doc(union), unpinned: entry({ reviewed }) });
+      expect(text(r)).toContain('a constraint inside a multi-branch anyOf');
+      expect(text(r)).toContain(`reviewedShape would be ${digest(doc(union), union)}`);
+      expect(text(r)).not.toContain(`reviewed is now ${EMPTY}`);
+      expect(r.exempted).toBe(0);
+    }
+  });
+
+  it('fails an exemption that pins no constraint, on an input without one', () => {
+    const r = run({ spec: doc({ type: 'string' }), unpinned: entry({ reviewed: EMPTY }) });
+    expect(text(r)).toContain('pins nothing');
+  });
+
+  it('still watches the tool field of a forwarded exemption', () => {
+    const props = { ...TOOL_PROPS, fields: { type: 'object' } };
+    const forwarded = (field: string) => ({
+      [KEY]: {
+        ...pinned()[KEY],
+        mode: 'forwarded',
+        field,
+        reviewedTool: toolShapeDigest(tool(props).inputSchema, 'fields'),
+      },
+    });
+    const s = doc(union);
+    expect(run({ spec: s, props, unpinned: forwarded('fields') }).failures).toEqual([]);
+    const changed = { ...TOOL_PROPS, fields: { type: 'object', required: ['kind'] } };
+    expect(text(run({ spec: s, props: changed, unpinned: forwarded('fields') }))).toContain(
+      'the tool field changed since it was reviewed',
+    );
+    expect(text(run({ spec: s, props, unpinned: forwarded('gone') }))).toContain('does not exist');
+  });
+});
+
+describe('constraint drift: the shipped manifest', () => {
+  const rows = CONSTRAINT_BINDINGS as unknown as Array<Record<string, unknown>>;
+
+  it('compares the metrics item bounds instead of declaring them', () => {
+    const row = rows.find((b) => b.input === 'query:metrics[]');
+    expect(row?.expect).toEqual(['enum', 'minItems', 'maxItems']);
+    expect(row?.toolLimits).toBeUndefined();
+  });
+
+  it('declares null on exactly the three inputs whose tool does not offer it', () => {
+    const declaring = rows.filter((b) => b.apiNull !== undefined);
+    expect(declaring.map((b) => `${b.op} ${b.input}`).sort()).toEqual([
+      'GET /artist-royalties/expenses query:filter[committed_status]',
+      'POST /tracks/{track}/licenses body(multipart/form-data):license_provider',
+      'POST /tracks/{track}/licenses/{trackLicense} body(multipart/form-data):license_provider',
+    ]);
+  });
+
+  it('never pins the digest of an empty constraint set', () => {
+    for (const e of Object.values(coverage.CONSTRAINT_UNPINNED)) {
+      expect((e as { reviewed?: string }).reviewed).not.toBe(constraintDigest({}));
+    }
   });
 });
 
@@ -1440,7 +1648,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
               date('filter[end_date]'),
               query(
                 'filter[committed_status]',
-                nullable('string', { enum: ['committed', 'uncommitted'] }),
+                nullable('string', { enum: ['committed', 'uncommitted', null] }),
               ),
               page(),
               perPage(),
@@ -1457,7 +1665,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
           get: {
             parameters: [
               uuid('filter[account_id]'),
-              query('filter[type]', nullable('string', { enum: ['month', 'quarter'] })),
+              query('filter[type]', nullable('string', { enum: ['month', 'quarter', null] })),
               query('filter[period]', nullable('string')),
               search(),
               page(),
