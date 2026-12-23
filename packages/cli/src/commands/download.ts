@@ -9,9 +9,9 @@
  *     invoice PDF, saved only from an application/pdf answer that starts with
  *     %PDF- and holds %%EOF in its last 1024 bytes.
  *   --statement <invoice> --type csv: asks the API for the export once. While
- *     it is being built the command ends with EXPORT_PENDING; once it is
- *     finished the ZIP is fetched from its signed link, as for a track, and
- *     saved as delivered.
+ *     it is being built the command ends with EXPORT_PENDING, which also says
+ *     when the export before it failed; once it is finished the ZIP is fetched
+ *     from its signed link, as for a track, and saved as delivered.
  * All write to --out with the wx-exclusive/absolute-path discipline
  * (overwrite requires --force).
  */
@@ -85,6 +85,12 @@ function exportLink(data: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Whether the answer to an export request says that the export before it failed. */
+function previousExportFailed(data: unknown): boolean {
+  if (data === null || typeof data !== 'object') return false;
+  return (data as { context?: unknown }).context === 'previous_export_failed';
 }
 
 /** The error for a response without a usable link in `field` (never echoes the URL). */
@@ -242,8 +248,9 @@ export async function saveAuthenticatedDownload(
 
 /**
  * Asks once for the csv export at `apiPath` and saves the finished ZIP. An
- * export that is still being built is EXPORT_PENDING; a wrong --out name and,
- * without `force`, an existing file are refused before the request.
+ * export that is still being built is EXPORT_PENDING, with its own text and
+ * `details` when the answer says that the previous export failed; a wrong --out
+ * name and, without `force`, an existing file are refused before the request.
  */
 async function downloadStatementExport(
   ctx: CommandContext,
@@ -267,12 +274,23 @@ async function downloadStatementExport(
   const pending =
     'error' in result ? status === 409 && result.error.code === 'CONFLICT' : status === 202;
   if (pending) {
+    if ('data' in result && previousExportFailed(result.data)) {
+      fail(ctx, {
+        code: 'EXPORT_PENDING',
+        message:
+          'The previous statement export failed and produced no file. A new export is queued; nothing was written.',
+        status,
+        suggestion:
+          'If an earlier run already reported a failure for this export, stop and contact support. Otherwise run the same command again every few minutes, and if it reports a failure again or is still pending 30 minutes from now, stop and contact support.',
+        details: { previous_export_failed: true },
+      });
+    }
     fail(ctx, {
       code: 'EXPORT_PENDING',
       message: 'The statement export is not ready yet; nothing was written.',
       status,
       suggestion:
-        'Run the same command again in a few minutes. If it is still pending after three runs a few minutes apart, stop and contact support.',
+        'An export can take more than 15 minutes. Run the same command again every few minutes. If it is still pending 30 minutes after the first run, or after the last reported failure, stop and contact support.',
     });
   }
   if ('error' in result) failWith(ctx, result.error);
