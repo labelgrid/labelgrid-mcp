@@ -235,7 +235,9 @@ export const PENDING_DOCS: Record<string, string> = {
  * agree on. An input is `<in>:<name>` (`query:metrics[]`) or
  * `body(<media type>):<property path>`; `wire` repeats the API input name the
  * tool's handler sends. `toolOnly` lists values the tool accepts that the API
- * normalises before validating. `toolLimits` declares a tool-side bound the API
+ * normalises before validating. `apiNull` says why a tool does not offer the null
+ * its API input accepts; it covers null alone, and fails once the API refuses
+ * null or the tool offers it. `toolLimits` declares a tool-side bound the API
  * document does not carry, with the value it was reviewed at: the check lists
  * it while the tool still sets that value and fails when the value changes. For
  * `items`, the value is the constraint set of the array items
@@ -262,6 +264,7 @@ export interface ConstraintBinding {
     | 'maxItems'
   >;
   toolOnly?: string[];
+  apiNull?: string;
   toolLimits?: Record<string, ToolLimit>;
 }
 
@@ -295,14 +298,7 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     tool: 'get_analytics',
     field: 'metrics',
     wire: 'metrics[]',
-    expect: ['enum'],
-    toolLimits: {
-      minItems: { value: 1, reason: 'at least one section is required' },
-      maxItems: {
-        value: 49,
-        reason: 'one entry per section key, the whole catalog in one request',
-      },
-    },
+    expect: ['enum', 'minItems', 'maxItems'],
   },
   ...analyticsFilters('GET /analytics/summary', 'get_analytics'),
   ...analyticsFilters('GET /analytics/leaderboards', 'get_analytics_rankings'),
@@ -375,16 +371,24 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     wire: 'type',
     expect: ['enum'],
   },
-  ...['POST /tracks/{track}/licenses', 'POST /tracks/{track}/licenses/{trackLicense}'].map(
-    (op): ConstraintBinding => ({
-      op,
-      input: 'body(multipart/form-data):license_provider',
-      tool: 'manage_track_license',
-      field: 'license_provider',
-      wire: 'license_provider',
-      expect: ['enum'],
-    }),
-  ),
+  {
+    op: 'POST /tracks/{track}/licenses',
+    input: 'body(multipart/form-data):license_provider',
+    tool: 'manage_track_license',
+    field: 'license_provider',
+    wire: 'license_provider',
+    expect: ['enum'],
+    apiNull: 'on create, null stores the same as leaving the field out',
+  },
+  {
+    op: 'POST /tracks/{track}/licenses/{trackLicense}',
+    input: 'body(multipart/form-data):license_provider',
+    tool: 'manage_track_license',
+    field: 'license_provider',
+    wire: 'license_provider',
+    expect: ['enum'],
+    apiNull: 'on update, null keeps the stored value, the same as leaving the field out',
+  },
   {
     op: 'POST /labels/{label}/enable-beatport',
     input: 'body(application/json):beatport_genres',
@@ -443,6 +447,7 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     field: 'committed_status',
     wire: 'filter[committed_status]',
     expect: ['enum'],
+    apiNull: 'null applies no filter, the same as leaving it out',
   },
   {
     op: 'POST /artist-royalties/expenses',
@@ -474,7 +479,9 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
 
 /**
  * API inputs with a constraint that no tool field pins, keyed `<op> <input>`.
- * `reviewed` is a digest of the API constraint as last reviewed. `reviewedTool`
+ * `reviewed` is a digest of the API constraint as last reviewed. An input that is
+ * a union with an enum in it (known values or any text) takes `reviewedShape`
+ * instead: a digest of every branch, its types and its values. `reviewedTool`
  * is a digest of the tool side: the forwarded field's whole schema shape, or,
  * for a `not-sent` input, the tool's sorted field paths at every depth (a new
  * field may start sending it). A change on either side fails the check, which prints
@@ -488,7 +495,8 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: string;
     field?: string;
     mode: 'forwarded' | 'not-sent';
-    reviewed: string;
+    reviewed?: string;
+    reviewedShape?: string;
     reviewedTool: string;
     reason: string;
   }
@@ -511,7 +519,7 @@ export const CONSTRAINT_UNPINNED: Record<
   'GET /artist-royalties/statements query:filter[type]': {
     tool: 'query_artist_royalties',
     mode: 'not-sent',
-    reviewed: 'sha256:84a904652c8f11af',
+    reviewed: 'sha256:fa8bce027408cb1f',
     reviewedTool: 'sha256:a9b93e3fdd559acc',
     reason:
       'no caller field sends it: the statements view sends month or quarter from the period, both reviewed values; a change to the enum reopens this entry',
@@ -552,7 +560,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'query_financials',
     field: 'group_by',
     mode: 'forwarded',
-    reviewed: 'sha256:bbeaf472470c53fa',
+    reviewed: 'sha256:b24ff2c4ce6f2727',
     reviewedTool: 'sha256:00404e686415370f',
     reason: 'forwarded as given; the API validates it',
   },
@@ -560,7 +568,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'query_financials',
     field: 'group_by',
     mode: 'forwarded',
-    reviewed: 'sha256:bbeaf472470c53fa',
+    reviewed: 'sha256:b24ff2c4ce6f2727',
     reviewedTool: 'sha256:00404e686415370f',
     reason: 'forwarded as given; the API validates it',
   },
@@ -576,7 +584,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'query_artificial_streaming',
     field: 'filters',
     mode: 'forwarded',
-    reviewed: 'sha256:f55d7629cf316f71',
+    reviewed: 'sha256:9cc28366ec4ec94c',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `filters`; the API validates it',
   },
@@ -656,7 +664,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:3064ad7d2bb4934b',
+    reviewedShape: 'sha256:fa7807b4adbf32ad',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -704,7 +712,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:c303457edd096c3a',
+    reviewed: 'sha256:de582c568c67d45b',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -712,7 +720,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:7778f344456edb06',
+    reviewed: 'sha256:8f1094be46153134',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -728,7 +736,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:3064ad7d2bb4934b',
+    reviewedShape: 'sha256:fa7807b4adbf32ad',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -776,7 +784,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:c303457edd096c3a',
+    reviewed: 'sha256:de582c568c67d45b',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -784,7 +792,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:7778f344456edb06',
+    reviewed: 'sha256:8f1094be46153134',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -888,7 +896,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewed: 'sha256:292fb305d77a2325',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -968,7 +976,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:a1d9d2b84b2ad781',
+    reviewed: 'sha256:6a47419da59c926d',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -1008,7 +1016,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:0d638d3a4cff18ce',
+    reviewed: 'sha256:3c06af64cb6a0b08',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -1040,7 +1048,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewed: 'sha256:292fb305d77a2325',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
