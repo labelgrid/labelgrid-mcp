@@ -393,8 +393,13 @@ const ZIP = Buffer.concat([
 ]);
 const ZIP_END = ZIP.subarray(ZIP.length - 22);
 const LINK = 'https://files.example.test/export.zip?signature=signed-value';
+const PENDING_MESSAGE = 'The statement export is not ready yet; nothing was written.';
 const PENDING_SUGGESTION =
-  'Run the same command again in a few minutes. If it is still pending after three runs a few minutes apart, stop and contact support.';
+  'An export can take more than 15 minutes. Run the same command again every few minutes. If it is still pending 30 minutes after the first run, or after the last reported failure, stop and contact support.';
+const FAILED_MESSAGE =
+  'The previous statement export failed and produced no file. A new export is queued; nothing was written.';
+const FAILED_SUGGESTION =
+  'If an earlier run already reported a failure for this export, stop and contact support. Otherwise run the same command again every few minutes, and if it reports a failure again or is still pending 30 minutes from now, stop and contact support.';
 
 /** The API's answer once an export is finished. */
 function ready(uri: string = LINK): Response {
@@ -630,6 +635,90 @@ describe('download --statement', () => {
       expect(error.suggestion).toBe(PENDING_SUGGESTION);
     },
   );
+
+  const afterFailure = () =>
+    typed(
+      '{"message":"server text","lockname":"lock-value","context":"previous_export_failed"}',
+      'application/json',
+      202,
+    );
+
+  it('a csv export queued after a failed one says so and keeps the file', async () => {
+    const { r, out, fetches } = await csvOver(afterFailure);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(`EXPORT_PENDING: ${FAILED_MESSAGE}`);
+    expect(r.stderr).toContain(FAILED_SUGGESTION);
+    for (const text of [r.stdout, r.stderr]) {
+      expect(text).not.toContain('server text');
+      expect(text).not.toContain('lock-value');
+      expect(text).not.toContain('previous_export_failed');
+    }
+    expect(fetches).toHaveLength(1);
+    expect(readFileSync(out, 'utf8')).toBe('old statement');
+  });
+
+  it('under --json a csv export queued after a failed one carries the failure in details', async () => {
+    const { r, out, fetches } = await csvOver(afterFailure, undefined, ['--json']);
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.stdout)).toEqual({
+      error: {
+        code: 'EXPORT_PENDING',
+        message: FAILED_MESSAGE,
+        status: 202,
+        suggestion: FAILED_SUGGESTION,
+        details: { previous_export_failed: true },
+      },
+    });
+    expect(fetches).toHaveLength(1);
+    expect(readFileSync(out, 'utf8')).toBe('old statement');
+  });
+
+  it.each<[string, number, string, string]>([
+    ['another context', 202, '{"context":"cached"}', 'application/json'],
+    ['a different case', 202, '{"context":"PREVIOUS_EXPORT_FAILED"}', 'application/json'],
+    ['a trailing space', 202, '{"context":"previous_export_failed "}', 'application/json'],
+    ['a context of true', 202, '{"context":true}', 'application/json'],
+    ['a context of null', 202, '{"context":null}', 'application/json'],
+    ['a list with the value', 202, '{"context":["previous_export_failed"]}', 'application/json'],
+    ['a nested value', 202, '{"data":{"context":"previous_export_failed"}}', 'application/json'],
+    ['only the message', 202, '{"message":"previous_export_failed"}', 'application/json'],
+    ['a JSON string', 202, '"previous_export_failed"', 'application/json'],
+    ['a JSON list', 202, '[{"context":"previous_export_failed"}]', 'application/json'],
+    ['a text body', 202, 'previous_export_failed', 'text/plain'],
+    ['an empty body', 202, '', 'application/json'],
+    ['a JSON null', 202, 'null', 'application/json'],
+    ['a running export', 409, '{"context":"previous_export_failed"}', 'application/json'],
+  ])(
+    'a csv export is plainly pending unless a 202 reports the failure: %s',
+    async (_what, status, body, type) => {
+      const { r, out, fetches } = await csvOver(() => typed(body, type, status), undefined, [
+        '--json',
+      ]);
+      expect(r.code).toBe(1);
+      expect(JSON.parse(r.stdout)).toEqual({
+        error: {
+          code: 'EXPORT_PENDING',
+          message: PENDING_MESSAGE,
+          status,
+          suggestion: PENDING_SUGGESTION,
+        },
+      });
+      expect(fetches).toHaveLength(1);
+      expect(readFileSync(out, 'utf8')).toBe('old statement');
+    },
+  );
+
+  it('a finished csv export is saved whatever its context says', async () => {
+    const { r, out } = await csvOver(
+      () =>
+        typed(JSON.stringify({ uri: LINK, context: 'previous_export_failed' }), 'application/json'),
+      undefined,
+      ['--json'],
+    );
+    expect(r.code).toBe(0);
+    expect(readFileSync(out).equals(ZIP)).toBe(true);
+    expect(r.stdout + r.stderr).not.toContain('previous_export_failed');
+  });
 
   it.each<[string, () => Response]>([
     ['no fields', () => typed('{}', 'application/json')],
