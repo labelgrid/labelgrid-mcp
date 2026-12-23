@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --out must end in .zip. While the export is being built the command exits 1
   with EXPORT_PENDING and writes nothing; run it again every few minutes, for
   up to 30 minutes. When the previous export failed, the error says so and has
-  `details.previous_export_failed: true` under --json; a new export is then
+  details.previous_export_failed: true under --json; a new export is then
   queued. The file must start and end as a ZIP does; anything else fails and an
   existing file is kept.
 - review upload-document sends nothing unless its idempotency key line was shown
