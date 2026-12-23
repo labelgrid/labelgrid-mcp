@@ -7,49 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- A program built with buildProgram() masks the environment token as it is
-  when a parse starts and when an error is masked, and the token a command
-  resolved, also when the environment changed after the program was built.
-- The review upload-document prompt masks a token held in the --tracks value or
-  in the track list it shows.
-- auth login refuses a --token that is blank after trimming (NO_TOKEN); the
-  stored token is kept.
-- download --statement --type invoice checks the answer before writing: it must
-  be a status 200 application/pdf answer whose bytes start with %PDF- and hold
-  %%EOF in their last 1024 bytes; anything else fails and an existing file is
-  kept.
-- download --statement --type csv saves the export of the statement's whole
-  calendar month as a ZIP, which can hold several CSV files or a no-data note.
-  --out must end in .zip. While the export is being built the command exits 1
-  with EXPORT_PENDING and writes nothing; run it again every few minutes, for
-  up to 30 minutes. When the previous export failed, the error says so and has
-  details.previous_export_failed: true under --json; a new export is then
-  queued. The file must start and end as a ZIP does; anything else fails and an
-  existing file is kept.
-- review upload-document sends nothing unless its idempotency key line was shown
-  unmasked and stderr confirmed it (KEY_NOT_SHOWN); under --json the error
-  reaches stdout even when stderr cannot be written.
-- A timeout above 2147483647 ms is ignored with a warning instead of making
-  every request fail.
-- artist-royalties commit-expense commits nothing when a term of its preview
-  would be masked or stderr does not confirm the preview (PREVIEW_INCOMPLETE);
-  an account expense's preview names its release.
-- review upload-document says when the answer comes from an earlier upload with
-  the same idempotency key and this one stored nothing new: `replayed: true` and
-  a note come with the record, which stays under `data`; when the record is not
-  returned they come with the `--json` receipt, and the plain-text receipt line
-  carries the note.
-- `release distribute` and release/track `catalog create` now say when the API
-  answered from an earlier successful call with the same idempotency key: the
-  output is `{ replayed: true, note, data }`, with the earlier response under
-  `data` (a created record's `id` is at `data.id`), instead of looking like a
-  new success.
-- A blank `--idempotency-key` is refused on these commands; it used to turn off
-  the retry protection.
-
-## [0.6.0] - 2026-12-20
+## [0.6.0] - 2026-12-23
 
 ### Added
 
@@ -107,6 +65,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back. On a filesystem without hardlinks, a download never removes a file
   that was already there and never writes through a path swapped in during
   the copy.
+- A program built with buildProgram() masks the environment token as it is
+  when a parse starts and when an error is masked, and the token a command
+  resolved, also when the environment changed after the program was built.
+- The review upload-document prompt masks a token held in the --tracks value or
+  in the track list it shows.
+- auth login refuses a --token that is blank after trimming (NO_TOKEN); the
+  stored token is kept.
+- download --statement --type invoice checks the answer before writing: it must
+  be a status 200 application/pdf answer whose bytes start with %PDF- and hold
+  %%EOF in their last 1024 bytes; anything else fails and an existing file is
+  kept.
+- download --statement --type csv saves the export of the statement's whole
+  calendar month as a ZIP, which can hold several CSV files or a no-data note.
+  --out must end in .zip. While the export is being built the command exits 1
+  with EXPORT_PENDING and writes nothing; run it again every few minutes, for
+  up to 30 minutes. When the previous export failed, the error says so and has
+  details.previous_export_failed: true under --json; a new export is then
+  queued. The file must start and end as a ZIP does; anything else fails and an
+  existing file is kept.
+- review upload-document sends nothing unless its idempotency key line was shown
+  unmasked and stderr confirmed it (KEY_NOT_SHOWN); under --json the error
+  reaches stdout even when stderr cannot be written.
+- A timeout above 2147483647 ms is ignored with a warning instead of making
+  every request fail.
+- artist-royalties commit-expense commits nothing when a term of its preview
+  would be masked or stderr does not confirm the preview (PREVIEW_INCOMPLETE);
+  an account expense's preview names its release.
+- review upload-document says when the answer comes from an earlier upload with
+  the same idempotency key and this one stored nothing new: `replayed: true` and
+  a note come with the record, which stays under `data`; when the record is not
+  returned they come with the `--json` receipt, and the plain-text receipt line
+  carries the note.
+- `release distribute` and release/track `catalog create` now say when the API
+  answered from an earlier successful call with the same idempotency key: the
+  output is `{ replayed: true, note, data }`, with the earlier response under
+  `data` (a created record's `id` is at `data.id`), instead of looking like a
+  new success.
+- A blank `--idempotency-key` is refused on these commands; it used to turn off
+  the retry protection.
+- A download checks, publishes or removes its temporary file only while the
+  path still names the file it created. When the save directory is replaced
+  during a download, it removes and publishes nothing there, fails with
+  `INVALID_PATH` and says that a partial file may remain in the original
+  directory; before, it could delete another download's partial file.
 
 ## [0.5.0] - 2026-12-01
 

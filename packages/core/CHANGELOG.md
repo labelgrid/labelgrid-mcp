@@ -10,15 +10,7 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
-### Fixed
-
-- parseTimeoutMs rejects a value above 2147483647 ms, the largest delay Node's
-  timers accept.
-- `postMultipart` marks a success the API returned again for the same
-  idempotency key with `replayed: true` (type `MultipartResult`). Other results
-  are unchanged.
-
-## [0.5.0] - 2026-12-20
+## [0.5.0] - 2026-12-23
 
 ### Added
 
@@ -55,6 +47,14 @@ server and CLI — there are no API-stability promises before 1.0.
   the API sends them, passed through verbatim.
 - A failed upload to storage logs a fixed reason (a known network code,
   `timeout`, `aborted` or `network error`), never text from the error.
+
+### Fixed
+
+- parseTimeoutMs rejects a value above 2147483647 ms, the largest delay Node's
+  timers accept.
+- `postMultipart` marks a success the API returned again for the same
+  idempotency key with `replayed: true` (type `MultipartResult`). Other results
+  are unchanged.
 
 ## [0.4.1] - 2026-12-01
 
