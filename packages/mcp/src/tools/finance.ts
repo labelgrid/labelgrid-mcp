@@ -63,7 +63,7 @@ function isWithin(root: string, child: string): boolean {
 function validateSavePath(
   p: string,
   allowedRoot: string | undefined,
-): { canonicalPath: string; dev: number; ino: number } | ApiError {
+): { canonicalPath: string; dev: bigint; ino: bigint } | ApiError {
   if (!isAbsolute(p)) {
     return {
       code: 'INVALID_PATH',
@@ -83,10 +83,10 @@ function validateSavePath(
     };
   }
   let isDir = false;
-  let dev = 0;
-  let ino = 0;
+  let dev = 0n;
+  let ino = 0n;
   try {
-    const stat = statSync(realDir);
+    const stat = statSync(realDir, { bigint: true });
     isDir = stat.isDirectory();
     dev = stat.dev;
     ino = stat.ino;
@@ -122,43 +122,161 @@ function unlinkSafe(p: string): void {
   }
 }
 
-/** Whether `path` still names the file open on `fd` (same device and inode, not a symlink). */
-function sameFile(fd: number, path: string): boolean {
+/** A file's device and inode, as bigint so a large inode is never rounded. */
+type FileId = { dev: bigint; ino: bigint };
+
+function sameId(a: FileId, b: FileId): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Whether `path` still names the file `id` (same device and inode, not a symlink). */
+function namesFile(path: string, id: FileId): boolean {
   try {
-    const open = fstatSync(fd);
-    const named = lstatSync(path);
-    return named.isFile() && open.dev === named.dev && open.ino === named.ino;
+    const named = lstatSync(path, { bigint: true });
+    return named.isFile() && sameId(named, id);
   } catch {
     return false;
   }
 }
 
-/**
- * Copies `tmp` into the destination open on `out`, then closes it. Returns
- * the failure, or undefined. On a failure the destination is removed only
- * while `path` still names the file this process created.
- */
-function copyIntoOwned(tmp: string, out: number, path: string): unknown {
-  let failure: unknown;
-  let src: number | undefined;
+/** Whether `path` still names the file open on `fd`. */
+function sameFile(fd: number, path: string): boolean {
   try {
-    src = openSync(tmp, 'r');
+    return namesFile(path, fstatSync(fd, { bigint: true }));
+  } catch {
+    return false;
+  }
+}
+
+/** The temp file this process created: its path, its identity and its directory's. */
+type Temp = FileId & { path: string; dir: FileId | undefined };
+
+/** The identity of the directory holding `path`; undefined when it cannot be read. */
+function directoryId(path: string): FileId | undefined {
+  try {
+    const { dev, ino } = statSync(dirname(path), { bigint: true });
+    return { dev, ino };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads the identity of the temp just created on `fd`; throws when it cannot. */
+function identifyTemp(fd: number, path: string, dir: FileId | undefined): Temp {
+  try {
+    const { dev, ino } = fstatSync(fd, { bigint: true });
+    return { path, dev, ino, dir };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'unknown error';
+    throw new Error(`${reason}; a partial file may remain`);
+  }
+}
+
+/**
+ * What the temp's path names now: `ours`, the file this process created;
+ * `changed`, another file, or nothing because the directory itself changed; or
+ * the error when neither is shown (the temp alone is gone, or cannot be read).
+ */
+function tempState(temp: Temp): 'ours' | 'changed' | { unsure: unknown } {
+  try {
+    const named = lstatSync(temp.path, { bigint: true });
+    return named.isFile() && sameId(named, temp) ? 'ours' : 'changed';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if ((code !== 'ENOENT' && code !== 'ENOTDIR') || temp.dir === undefined) return { unsure: err };
+    const dir = directoryId(temp.path);
+    return dir !== undefined && sameId(dir, temp.dir) ? { unsure: err } : 'changed';
+  }
+}
+
+/** Why the temp must not be read or published under its path; null when it may. */
+function tempProblem(temp: Temp, path: string): ApiError | null {
+  const state = tempState(temp);
+  if (state === 'ours') return null;
+  return state === 'changed' ? saveDirChanged(path) : writeFailed(path, state.unsure);
+}
+
+/**
+ * Removes the temp only while its path still names it, and returns `error`; or,
+ * when the path names something else, removes nothing and says so instead.
+ * Node cannot unlink by descriptor, so a swap between this check and the
+ * unlink is not detected.
+ */
+function discardTemp(temp: Temp, path: string, error: ApiError): ApiError {
+  const state = tempState(temp);
+  if (state === 'changed') return saveDirChanged(path);
+  if (state === 'ours') unlinkSafe(temp.path);
+  return error;
+}
+
+/**
+ * Drops the temp after `published` was put at `path`. An error only when the
+ * temp's path no longer names it and `path` no longer names the published file.
+ */
+function dropPublishedTemp(temp: Temp, path: string, published: FileId): ApiError | null {
+  if (tempState(temp) === 'ours') {
+    unlinkSafe(temp.path);
+    return null;
+  }
+  if (namesFile(path, published)) return null;
+  return {
+    code: 'INVALID_PATH',
+    message: `The save directory changed while the download was being saved; the file may be in the original directory instead of at ${path}.`,
+    status: 0,
+  };
+}
+
+function saveDirChanged(path: string): ApiError {
+  return {
+    code: 'INVALID_PATH',
+    message: `The save directory changed during the download; nothing was saved to ${path}, and a partial file may remain in the original directory.`,
+    status: 0,
+  };
+}
+
+/** Closes a descriptor whose close error does not matter. */
+function closeSafe(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // only read from, or its file is being dropped
+  }
+}
+
+/**
+ * Copies the temp, read through `src`, into the destination open on `out`, then
+ * closes `out`. Returns the destination's identity, or the failure. On a
+ * failure the destination is removed only while `path` still names the file
+ * this process created.
+ */
+function copyIntoOwned(
+  temp: Temp,
+  src: number,
+  out: number,
+  path: string,
+): FileId | { failure: unknown } {
+  try {
+    // A directory swapped just before the destination was created gets no bytes.
+    if (tempState(temp) !== 'ours') throw new Error('the temporary file changed before the copy');
     const chunk = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const read = readSync(src, chunk, 0, chunk.length, null);
+    for (let position = 0; ; ) {
+      const read = readSync(src, chunk, 0, chunk.length, position);
       if (read === 0) break;
+      position += read;
       let written = 0;
       while (written < read) written += writeSync(out, chunk, written, read - written);
     }
-    if (!sameFile(out, path)) failure = new Error('the destination changed during the copy');
-  } catch (err) {
-    failure = err;
+    const { dev, ino } = fstatSync(out, { bigint: true });
+    if (!namesFile(path, { dev, ino })) {
+      return { failure: new Error('the destination changed during the copy') };
+    }
+    return { dev, ino };
+  } catch (failure) {
     if (sameFile(out, path)) unlinkSafe(path);
+    return { failure };
   } finally {
-    if (src !== undefined) closeSync(src);
     closeSync(out);
   }
-  return failure;
 }
 
 /**
@@ -170,6 +288,8 @@ function copyIntoOwned(tmp: string, out: number, path: string): unknown {
  * `path` and NO temp sibling behind. On a filesystem without hardlinks
  * (EPERM/ENOTSUP/EXDEV/…) it falls back to a copy into a destination it creates exclusively.
  * A null body or zero bytes is EMPTY_DOWNLOAD. Never buffers the whole body in memory.
+ * The temp is removed or published only while its path still names the file
+ * created here; otherwise INVALID_PATH, and the partial file may remain.
  */
 async function streamNewFile(
   path: string,
@@ -182,12 +302,15 @@ async function streamNewFile(
   if ('error' in tmpResult) {
     return tmpResult.sourceFailed ? (opts.sourceError ?? tmpResult.error) : tmpResult.error;
   }
-  const checked = checkTemp(tmpResult.tmp, path, opts) ?? opts.recheck?.() ?? null;
-  if (checked !== null) {
-    unlinkSafe(tmpResult.tmp);
-    return checked;
+  const { temp, fd } = tmpResult;
+  try {
+    const checked =
+      tempProblem(temp, path) ?? checkTemp(fd, path, opts) ?? opts.recheck?.() ?? null;
+    if (checked !== null) return discardTemp(temp, path, checked);
+    return finalizeNewFile(temp, fd, path);
+  } finally {
+    closeSafe(fd);
   }
-  return finalizeNewFile(tmpResult.tmp, path);
 }
 
 /** What a finished transfer must show before it is moved into place. */
@@ -213,59 +336,38 @@ function emptyDownload(path: string): ApiError {
   };
 }
 
-/** Checks the temp file against the stream options; null when it passes. */
-function checkTemp(tmp: string, path: string, opts: StreamOptions): ApiError | null {
-  let size: number;
+/** Checks the temp file open on `fd` against the stream options; null when it passes. */
+function checkTemp(fd: number, path: string, opts: StreamOptions): ApiError | null {
   try {
-    size = statSync(tmp).size;
+    const size = fstatSync(fd).size;
+    if (size === 0) return emptyDownload(path);
+    if (opts.signature !== undefined) {
+      const head = Buffer.alloc(opts.signature.length);
+      const read = readSync(fd, head, 0, head.length, 0);
+      if (read !== head.length || !head.equals(opts.signature)) {
+        return {
+          code: 'DOWNLOAD_FAILED',
+          message: `The download is not the expected file type; nothing was written to ${path}.`,
+          status: 0,
+        };
+      }
+    }
+    if (opts.trailer !== undefined) {
+      const length = Math.min(size, TRAILER_WINDOW);
+      const tail = Buffer.alloc(length);
+      const read = readSync(fd, tail, 0, length, size - length);
+      if (read !== length || !tail.includes(opts.trailer)) {
+        return {
+          code: 'DOWNLOAD_FAILED',
+          message: `The download is not a complete file; nothing was written to ${path}.`,
+          status: 0,
+        };
+      }
+    }
+    return null;
   } catch (err) {
     return writeFailed(path, err);
   }
-  if (size === 0) return emptyDownload(path);
-  if (opts.signature !== undefined) {
-    const head = Buffer.alloc(opts.signature.length);
-    let read = 0;
-    try {
-      const fd = openSync(tmp, 'r');
-      try {
-        read = readSync(fd, head, 0, head.length, 0);
-      } finally {
-        closeSync(fd);
-      }
-    } catch (err) {
-      return writeFailed(path, err);
-    }
-    if (read !== head.length || !head.equals(opts.signature)) {
-      return {
-        code: 'DOWNLOAD_FAILED',
-        message: `The download is not the expected file type; nothing was written to ${path}.`,
-        status: 0,
-      };
-    }
-  }
-  if (opts.trailer !== undefined) {
-    const length = Math.min(size, TRAILER_WINDOW);
-    const tail = Buffer.alloc(length);
-    let read = 0;
-    try {
-      const fd = openSync(tmp, 'r');
-      try {
-        read = readSync(fd, tail, 0, length, size - length);
-      } finally {
-        closeSync(fd);
-      }
-    } catch (err) {
-      return writeFailed(path, err);
-    }
-    if (read !== length || !tail.includes(opts.trailer)) {
-      return {
-        code: 'DOWNLOAD_FAILED',
-        message: `The download is not a complete file; nothing was written to ${path}.`,
-        status: 0,
-      };
-    }
-  }
-  return null;
 }
 
 /**
@@ -273,12 +375,13 @@ function checkTemp(tmp: string, path: string, opts: StreamOptions): ApiError | n
  * ('wx'). A collision with a stale temp (a dead process) is retried once with a
  * random suffix. On a mid-stream failure the partial temp is removed, and
  * `sourceFailed` says whether the source stream failed first (rather than the
- * write). Returns the temp path, or a structured error.
+ * write). Returns the temp and a read descriptor on it, which the caller
+ * closes, or a structured error.
  */
 async function streamToTempSibling(
   finalPath: string,
   source: Readable,
-): Promise<{ tmp: string } | { error: ApiError; sourceFailed: boolean }> {
+): Promise<{ temp: Temp; fd: number } | { error: ApiError; sourceFailed: boolean }> {
   const candidates = [
     `${finalPath}.partial-${process.pid}`,
     `${finalPath}.partial-${process.pid}-${randomBytes(6).toString('hex')}`,
@@ -286,12 +389,13 @@ async function streamToTempSibling(
   // Secure the temp fd BEFORE attaching the pipeline: pipeline() destroys its
   // streams on failure, so an open-time EEXIST (stale temp) must be resolved
   // without touching the source, or the retry would pipe a destroyed body.
+  const dir = directoryId(finalPath);
   let tmp: string | undefined;
-  let fd: number | undefined;
+  let out: number | undefined;
   let lastErr: unknown;
   for (const candidate of candidates) {
     try {
-      fd = openSync(candidate, 'wx', 0o600);
+      out = openSync(candidate, 'wx', 0o600);
       tmp = candidate;
       break;
     } catch (err) {
@@ -301,10 +405,29 @@ async function streamToTempSibling(
       }
     }
   }
-  if (tmp === undefined || fd === undefined) {
+  if (tmp === undefined || out === undefined) {
     return { error: writeFailed(finalPath, lastErr), sourceFailed: false };
   }
-  const ws = createWriteStream(tmp, { fd }); // autoClose closes the fd either way
+  // A read descriptor held until the download ends: the checks and the copy read
+  // the file itself, and its inode cannot be reused while it is open.
+  let temp: Temp | undefined;
+  let fd: number | undefined;
+  try {
+    temp = identifyTemp(out, tmp, dir);
+    fd = openSync(tmp, 'r');
+    if (!sameId(fstatSync(fd, { bigint: true }), temp)) {
+      throw new Error('the temporary file changed after it was created');
+    }
+  } catch (err) {
+    closeSafe(out);
+    if (fd !== undefined) closeSafe(fd);
+    const error = writeFailed(finalPath, err);
+    return {
+      error: temp === undefined ? error : discardTemp(temp, finalPath, error),
+      sourceFailed: false,
+    };
+  }
+  const ws = createWriteStream(tmp, { fd: out }); // autoClose closes it either way
   // pipeline() destroys every stream with the first error, so both streams emit
   // 'error' whichever failed; the one that emits first is the origin.
   let firstFailure: 'source' | 'write' | undefined;
@@ -316,60 +439,60 @@ async function streamToTempSibling(
   });
   try {
     await pipeline(source, ws);
-    return { tmp };
+    return { temp, fd };
   } catch (err) {
-    unlinkSafe(tmp); // we created it, then the transfer failed — drop the partial
-    return { error: writeFailed(finalPath, err), sourceFailed: firstFailure === 'source' };
+    // We created it, then the transfer failed: drop the partial. A changed
+    // directory is reported instead of the failure, whichever side failed.
+    const error = writeFailed(finalPath, err);
+    const reported = discardTemp(temp, finalPath, error);
+    closeSafe(fd);
+    return { error: reported, sourceFailed: reported === error && firstFailure === 'source' };
   }
 }
 
 /**
- * Moves a finished temp file into `path` exclusively: a hard link (atomic +
- * exclusive) with an exclusive-copy fallback where hardlinks are unavailable.
- * The temp is always removed. Returns the byte count or a structured error.
+ * Moves a finished temp file, open for reading on `fd`, into `path` exclusively:
+ * a hard link (atomic + exclusive) with an exclusive-copy fallback where
+ * hardlinks are unavailable. The temp is removed while its path still names it.
+ * Returns the byte count or a structured error.
  */
-function finalizeNewFile(tmp: string, path: string): { bytes: number } | ApiError {
+function finalizeNewFile(temp: Temp, fd: number, path: string): { bytes: number } | ApiError {
   let bytes: number;
+  let published: FileId = temp;
   try {
-    bytes = statSync(tmp).size;
+    bytes = fstatSync(fd).size;
   } catch (err) {
-    unlinkSafe(tmp);
-    return writeFailed(path, err);
+    return discardTemp(temp, path, writeFailed(path, err));
   }
+  const problem = tempProblem(temp, path);
+  if (problem !== null) return problem;
   try {
-    linkSync(tmp, path);
+    linkSync(temp.path, path);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'EEXIST') {
-      unlinkSafe(tmp);
-      return fileExists(path);
+    if (code === 'EEXIST') return discardTemp(temp, path, fileExists(path));
+    if (code === undefined || !HARDLINK_UNSUPPORTED.has(code)) {
+      return discardTemp(temp, path, writeFailed(path, err));
     }
-    if (code !== undefined && HARDLINK_UNSUPPORTED.has(code)) {
-      // Non-atomic fallback for filesystems without hardlinks: a reader can see
-      // the destination mid-copy (accepted for these rare filesystems). The
-      // destination is first created exclusively and the bytes go through that
-      // one descriptor, so a path swapped after the create is never written
-      // through; only the file this process created is removed when the copy fails.
-      let out: number;
-      try {
-        out = openSync(path, 'wx', 0o600);
-      } catch (createErr) {
-        unlinkSafe(tmp);
-        if ((createErr as NodeJS.ErrnoException).code === 'EEXIST') return fileExists(path);
-        return writeFailed(path, createErr);
-      }
-      const failure = copyIntoOwned(tmp, out, path);
-      if (failure !== undefined) {
-        unlinkSafe(tmp);
-        return writeFailed(path, failure);
-      }
-    } else {
-      unlinkSafe(tmp);
-      return writeFailed(path, err);
+    // Non-atomic fallback for filesystems without hardlinks: a reader can see
+    // the destination mid-copy (accepted for these rare filesystems). The
+    // destination is first created exclusively and the bytes go through that
+    // one descriptor, so a path swapped after the create is never written
+    // through; only the file this process created is removed when the copy fails.
+    const moved = tempProblem(temp, path);
+    if (moved !== null) return moved;
+    let out: number;
+    try {
+      out = openSync(path, 'wx', 0o600);
+    } catch (createErr) {
+      const exists = (createErr as NodeJS.ErrnoException).code === 'EEXIST';
+      return discardTemp(temp, path, exists ? fileExists(path) : writeFailed(path, createErr));
     }
+    const copied = copyIntoOwned(temp, fd, out, path);
+    if ('failure' in copied) return discardTemp(temp, path, writeFailed(path, copied.failure));
+    published = copied;
   }
-  unlinkSafe(tmp);
-  return { bytes };
+  return dropPublishedTemp(temp, path, published) ?? { bytes };
 }
 
 function fileExists(path: string): ApiError {

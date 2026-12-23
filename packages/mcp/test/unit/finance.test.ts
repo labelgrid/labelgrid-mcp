@@ -687,6 +687,83 @@ describe('download_statement format=csv', () => {
     expect(readdirSync(saveDir)).toEqual([]);
   });
 
+  /**
+   * Calls for a csv whose body delivers `first`, waits until those bytes are in
+   * the temp file, swaps the save directory (its replacement holds `decoy` under
+   * the temp file's name), then ends with `last` or fails.
+   */
+  async function swappedMidTransfer(first: Buffer, last: Buffer | Error, decoy?: Buffer) {
+    const { root, inside, outside, swap } = swappableDir(dir);
+    const partial = `statement.zip.partial-${process.pid}`;
+    if (decoy !== undefined) writeFileSync(join(outside, partial), decoy);
+    let sawBytes = false;
+    let pulls = 0;
+    const swapping = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            pulls += 1;
+            if (pulls === 1) {
+              controller.enqueue(new Uint8Array(first));
+              return;
+            }
+            sawBytes = await partialHasBytes(inside);
+            swap();
+            if (last instanceof Error) {
+              controller.error(last);
+              return;
+            }
+            controller.enqueue(new Uint8Array(last));
+            controller.close();
+          },
+        }),
+      );
+    const result = await callDownload(
+      { format: 'csv', ...byInvoice, save_to_path: join(inside, 'statement.zip') },
+      route(() => ready(), swapping),
+      root,
+    );
+    expect(sawBytes).toBe(true);
+    return { ...result, outside, moved: join(root, 'moved'), partial };
+  }
+
+  const DECOY = Buffer.concat([ZIP.subarray(0, 4), Buffer.from('another download'), ZIP_END]);
+
+  it.each<[string, Buffer, Buffer | Error]>([
+    ['the transfer completes', ZIP.subarray(0, 8), ZIP.subarray(8)],
+    ['the file fails its check', Buffer.from('not a zip'), Buffer.from(' at all')],
+    ['the stream fails', ZIP.subarray(0, 8), new Error(`connection reset for ${LINK}`)],
+  ])(
+    'a save directory swapped after bytes were written: when %s, the other partial file is kept and nothing is published',
+    async (_what, first, last) => {
+      const { isError, body, text, outside, moved, partial } = await swappedMidTransfer(
+        first,
+        last,
+        DECOY,
+      );
+      expect(isError).toBe(true);
+      expect(body.error?.code).toBe('INVALID_PATH');
+      expect(body.error?.message).toContain('save directory changed');
+      expect(body.error?.message).toContain('partial file may remain');
+      expect(text).not.toContain('signed-value');
+      expect(readdirSync(outside)).toEqual([partial]);
+      expect(readFileSync(join(outside, partial)).equals(DECOY)).toBe(true);
+      expect(readdirSync(moved)).toEqual([partial]);
+    },
+  );
+
+  it('a stream that fails after the save directory was swapped reports the partial file it leaves', async () => {
+    const { body, text, outside, moved, partial } = await swappedMidTransfer(
+      ZIP.subarray(0, 8),
+      new Error(`connection reset for ${LINK}`),
+    );
+    expect(body.error?.code).toBe('INVALID_PATH');
+    expect(body.error?.message).toContain('partial file may remain');
+    expect(text).not.toContain('signed-value');
+    expect(readdirSync(outside)).toEqual([]);
+    expect(readdirSync(moved)).toEqual([partial]);
+  });
+
   it('a second csv save to the same path is refused without a request', async () => {
     const saveDir = emptyDir(dir);
     const first = await csvCall(csvResponder, byInvoice, saveDir);

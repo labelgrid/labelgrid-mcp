@@ -13,6 +13,9 @@ const faults = vi.hoisted(() => ({
   write: undefined as string | undefined,
   swapAt: undefined as string | undefined,
   swapTo: undefined as string | undefined,
+  beforeLink: undefined as (() => void) | undefined,
+  afterLink: undefined as (() => void) | undefined,
+  beforeCreate: undefined as { path: string; run: () => void } | undefined,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -22,8 +25,10 @@ vi.mock('node:fs', async (importOriginal) => {
   return {
     ...actual,
     linkSync: (...args: Parameters<typeof actual.linkSync>) => {
+      faults.beforeLink?.();
       if (faults.link !== undefined) throw fail(faults.link);
-      return actual.linkSync(...args);
+      actual.linkSync(...args);
+      faults.afterLink?.();
     },
     copyFileSync: (...args: Parameters<typeof actual.copyFileSync>) => {
       if (faults.copy !== undefined) throw fail(faults.copy);
@@ -48,6 +53,7 @@ vi.mock('node:fs', async (importOriginal) => {
     },
     // Swaps the freshly created destination for a symlink, as a racing process could.
     openSync: (p: fs.PathLike, flags?: unknown, mode?: unknown) => {
+      if (flags === 'wx' && String(p) === faults.beforeCreate?.path) faults.beforeCreate.run();
       const fd = (actual.openSync as (...a: unknown[]) => number)(p, flags, mode);
       if (faults.swapTo !== undefined && flags === 'wx' && String(p) === faults.swapAt) {
         actual.unlinkSync(p);
@@ -94,6 +100,93 @@ describe('publishing a downloaded file without hardlinks', () => {
     faults.write = undefined;
     faults.swapAt = undefined;
     faults.swapTo = undefined;
+    faults.beforeLink = undefined;
+    faults.afterLink = undefined;
+    faults.beforeCreate = undefined;
+  });
+
+  /**
+   * A PDF call whose save directory `swap` replaces with a symlink to another
+   * directory, which holds a file of the same name as the download's temp.
+   */
+  function swappablePdf() {
+    const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'lgmcp-swap-')));
+    const inside = join(root, 'inside');
+    const moved = join(root, 'moved');
+    const outside = join(root, 'outside');
+    fs.mkdirSync(inside);
+    fs.mkdirSync(outside);
+    const partial = `statement.pdf.partial-${process.pid}`;
+    const decoy = join(outside, partial);
+    fs.writeFileSync(decoy, 'another download');
+    const savePath = join(inside, 'statement.pdf');
+    return {
+      root,
+      moved,
+      outside,
+      partial,
+      decoy,
+      savePath,
+      swap: () => {
+        fs.renameSync(inside, moved);
+        fs.symlinkSync(outside, inside);
+      },
+      call: () =>
+        download?.handler(
+          {
+            format: 'artist_statement_pdf',
+            account_id: ACCOUNT,
+            period: '2026-03',
+            save_to_path: savePath,
+          },
+          context(root),
+        ),
+    };
+  }
+
+  it.each(['at the failed link', 'just before the destination is created'])(
+    'the copy fallback publishes nothing when the save directory is swapped %s',
+    async (when) => {
+      const t = swappablePdf();
+      faults.link = 'EXDEV';
+      if (when === 'at the failed link') faults.beforeLink = t.swap;
+      else faults.beforeCreate = { path: t.savePath, run: t.swap };
+      const r = await t.call();
+      expect(r).toMatchObject({
+        error: {
+          code: 'INVALID_PATH',
+          message: expect.stringContaining('partial file may remain'),
+        },
+      });
+      expect(fs.readdirSync(t.outside)).toEqual([t.partial]);
+      expect(fs.readFileSync(t.decoy, 'utf8')).toBe('another download');
+      expect(fs.readdirSync(t.moved)).toEqual([t.partial]);
+      fs.rmSync(t.root, { recursive: true, force: true });
+    },
+  );
+
+  it('a save directory swapped right after the link keeps the other partial file and is reported', async () => {
+    const t = swappablePdf();
+    faults.afterLink = t.swap;
+    const r = await t.call();
+    expect(r).toMatchObject({
+      error: {
+        code: 'INVALID_PATH',
+        message: expect.stringContaining('may be in the original directory'),
+      },
+    });
+    expect(fs.readdirSync(t.outside)).toEqual([t.partial]);
+    expect(fs.readFileSync(t.decoy, 'utf8')).toBe('another download');
+    expect(fs.readFileSync(join(t.moved, 'statement.pdf')).equals(PDF)).toBe(true);
+    fs.rmSync(t.root, { recursive: true, force: true });
+  });
+
+  it('a temp removed by someone else after the link is still a saved file', async () => {
+    const t = swappablePdf();
+    faults.afterLink = () => fs.unlinkSync(`${t.savePath}.partial-${process.pid}`);
+    const r = await t.call();
+    expect(r).toEqual({ data: { saved_to: t.savePath, bytes: PDF.length } });
+    fs.rmSync(t.root, { recursive: true, force: true });
   });
 
   it('the copy fallback never writes through a symlink swapped in after the create', async () => {
