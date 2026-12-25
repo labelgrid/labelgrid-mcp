@@ -168,6 +168,8 @@ export const EXCLUDED: Record<string, string> = {
   'GET /analytics/landing-pages/labels/{label}': 'landing-page analytics — not exposed in v1',
   'GET /queues/distro':
     'raw queue history — use the canonical release delivery status projection instead',
+  'PATCH /releases/{release}/landing-config':
+    'the same operation as PUT, served by manage_release_links (action update_landing_config)',
   'POST /releases/{release}/withdraw-review': 'withdraw-review flow — not exposed in v1',
   'GET /resolve/label/{labelSlug}': 'label-website resolution — not exposed in v1',
   'GET /site-settings/{label}': 'label-website settings — not exposed in v1',
@@ -199,7 +201,7 @@ export const SERVED_BY: Record<
   'GET /artist-royalties/transactions': {
     op: 'GET /artist-royalties/accounts/{account}/transactions',
     selectors: { 'query:account_id': 'path:account' },
-    reviewed: 'sha256:626d270bc440c66b',
+    reviewed: 'sha256:2362b49424c21d37',
   },
 };
 
