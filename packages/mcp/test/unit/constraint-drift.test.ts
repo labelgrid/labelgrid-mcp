@@ -1697,7 +1697,12 @@ describe('check-api-coverage exit status (built catalog)', () => {
         '/artist-royalties/transactions': {
           get: {
             parameters: [
-              uuid('account_id'),
+              {
+                name: 'account_id',
+                in: 'query',
+                required: true,
+                schema: { type: 'string', format: 'uuid' },
+              },
               date('filter[start_date]'),
               date('filter[end_date]'),
               page(),
@@ -1710,7 +1715,6 @@ describe('check-api-coverage exit status (built catalog)', () => {
           get: {
             parameters: [
               path('account'),
-              uuid('account_id'),
               date('filter[start_date]'),
               date('filter[end_date]'),
               page(),
