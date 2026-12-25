@@ -168,6 +168,8 @@ export const EXCLUDED: Record<string, string> = {
   'GET /analytics/landing-pages/labels/{label}': 'landing-page analytics — not exposed in v1',
   'GET /queues/distro':
     'raw queue history — use the canonical release delivery status projection instead',
+  'PATCH /releases/{release}/landing-config':
+    'the same operation as PUT, served by manage_release_links (action update_landing_config)',
   'POST /releases/{release}/withdraw-review': 'withdraw-review flow — not exposed in v1',
   'GET /resolve/label/{labelSlug}': 'label-website resolution — not exposed in v1',
   'GET /site-settings/{label}': 'label-website settings — not exposed in v1',
@@ -709,7 +711,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:de582c568c67d45b',
+    reviewed: 'sha256:835fde78eebc7a6b',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -781,7 +783,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:de582c568c67d45b',
+    reviewed: 'sha256:835fde78eebc7a6b',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
