@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 // @ts-expect-error — plain ESM script without type declarations.
 import * as drift from '../../../../scripts/lib/constraint-drift.mjs';
+import * as coverage from '../../src/coverage.js';
 import { CONSTRAINT_BINDINGS } from '../../src/coverage.js';
 
 const { compareConstraints, constraintDigest, constraintsOf } = drift as {
@@ -36,10 +37,11 @@ const { compareConstraints, constraintDigest, constraintsOf } = drift as {
     node: unknown,
   ) => { constraints: Record<string, unknown>; problems: string[] };
 };
-const { operationInputs, toolShapeDigest, toolPropertiesDigest } = drift as {
+const { operationInputs, toolShapeDigest, toolPropertiesDigest, unionShape } = drift as {
   operationInputs: (spec: unknown, found: unknown) => Map<string, unknown>;
   toolShapeDigest: (inputSchema: unknown, field: string) => string;
   toolPropertiesDigest: (inputSchema: unknown) => string;
+  unionShape: (root: unknown, schema: unknown) => { digest: string } | undefined;
 };
 
 // ── fixtures shaped like the generated API document ─────────────────────────
@@ -414,6 +416,228 @@ describe('constraint drift: exemptions', () => {
     const props = { ...TOOL_PROPS, label_id: { type: 'integer', exclusiveMinimum: 0, maximum: 9 } };
     const changed = run({ spec: s, props, unpinned: forwarded });
     expect(changed.failures.join('\n')).toContain('the tool field changed since it was reviewed');
+  });
+});
+
+describe('constraint drift: null the API accepts and the tool does not offer', () => {
+  const platform = (schema: unknown) => withSpecParam('filter[platform]', schema);
+  const NULLABLE = { type: ['string', 'null'], enum: [...PLATFORMS, null] };
+  const declare = (apiNull: unknown, extra: Record<string, unknown> = {}) =>
+    BINDINGS.map((b) => (b.input === 'query:filter[platform]' ? { ...b, ...extra, apiNull } : b));
+  const bindings = declare('the same as leaving the filter out');
+  const text = (r: { failures: string[] }) => r.failures.join('\n');
+
+  it('accepts a declared null, and fails an undeclared one', () => {
+    expect(run({ spec: platform(NULLABLE), bindings }).failures).toEqual([]);
+    expect(text(run({ spec: platform(NULLABLE) }))).toContain(
+      'the API accepts values the tool does not: null',
+    );
+  });
+
+  it.each([
+    ['TIDAL', 'TIDAL'],
+    ['the text "null"', 'null'],
+  ])('still fails %s when the API adds it, and names only that value', (_label, value) => {
+    const s = platform({ ...NULLABLE, enum: [...PLATFORMS, value, null] });
+    const r = run({ spec: s, bindings });
+    expect(r.failures).toHaveLength(1);
+    expect(r.failures[0].endsWith(`the API accepts values the tool does not: ${value}`)).toBe(true);
+  });
+
+  it.each([
+    ['left the enum', { type: ['string', 'null'], enum: PLATFORMS }],
+    ['left the type but not the enum', { type: 'string', enum: [...PLATFORMS, null] }],
+    ['is refused by an allOf branch', { ...NULLABLE, allOf: [{ type: 'string' }] }],
+  ])('fails once null %s', (_label, schema) => {
+    expect(text(run({ spec: platform(schema), bindings }))).toContain(
+      'apiNull: the API no longer accepts null',
+    );
+  });
+
+  const offered = [...PLATFORMS, 'APPLE_MUSIC'];
+  it.each([
+    ['in its enum', { type: ['string', 'null'], enum: [...offered, null] }],
+    ['as a union branch', { anyOf: [{ type: 'string', enum: offered }, { type: 'null' }] }],
+  ])('fails once the tool offers null %s', (_label, field) => {
+    const r = run({
+      spec: platform(NULLABLE),
+      props: { ...TOOL_PROPS, platform: field },
+      bindings,
+    });
+    expect(text(r)).toContain('apiNull: the tool now offers null');
+  });
+
+  it.each([[''], ['  '], [true], [null]])('fails the reason %j', (reason) => {
+    expect(text(run({ spec: platform(NULLABLE), bindings: declare(reason) }))).toContain(
+      'apiNull has no reason',
+    );
+  });
+
+  it('fails on a binding that does not compare the enum', () => {
+    const r = run({ spec: platform(NULLABLE), bindings: declare('x', { expect: ['minimum'] }) });
+    expect(text(r)).toContain('apiNull needs a binding that expects enum');
+  });
+
+  it.each([
+    ['refuses', { type: 'string', enum: SECTIONS }],
+    ['offers', { type: ['string', 'null'], enum: [...SECTIONS, null] }],
+  ])('never covers a null array item, when the tool %s it', (_label, items) => {
+    const r = run({
+      spec: withSpecParam('metrics[]', {
+        type: ['array', 'null'],
+        items: { type: ['string', 'null'], enum: [...SECTIONS, null] },
+      }),
+      props: { ...TOOL_PROPS, metrics: { ...TOOL_PROPS.metrics, items } },
+      bindings: BINDINGS.map((b) => (b.input === 'query:metrics[]' ? { ...b, apiNull: 'x' } : b)),
+    });
+    expect(text(r)).toContain('apiNull covers a null value, not a null array item');
+  });
+});
+
+describe('constraint drift: exemptions on an input that is a union with an enum', () => {
+  const KEY = 'GET /analytics/summary query:kind';
+  const EMPTY = constraintDigest({});
+  const doc = (schema: unknown, kinds: unknown[] = ['Single', 'Album']) => ({
+    ...spec(summaryOp({ extraParams: [{ name: 'kind', in: 'query', schema }] })),
+    components: { schemas: { Kind: { type: 'string', enum: kinds } } },
+  });
+  const REF = { $ref: '#/components/schemas/Kind' };
+  const union = { anyOf: [REF, { type: 'string' }] };
+  const entry = (pins: Record<string, unknown>) => ({
+    [KEY]: {
+      tool: 'get_analytics',
+      mode: 'not-sent',
+      reviewedTool: toolPropertiesDigest(tool(TOOL_PROPS).inputSchema),
+      reason: 'not sent',
+      ...pins,
+    },
+  });
+  const digest = (d: unknown, schema: unknown) => {
+    const shape = unionShape(d, schema);
+    if (!shape) throw new Error('not a supported union');
+    return shape.digest;
+  };
+  const pinned = () => entry({ reviewedShape: digest(doc(union), union) });
+  const text = (r: { failures: string[] }) => r.failures.join('\n');
+
+  it('accepts the reviewed shape, in any branch or value order, and counts it', () => {
+    const reordered = { anyOf: [{ type: 'string', description: 'free text' }, REF] };
+    for (const d of [doc(union), doc(reordered, ['Album', 'Single'])]) {
+      const r = run({ spec: d, unpinned: pinned() });
+      expect(r.failures).toEqual([]);
+      expect(r.exempted).toBe(1);
+    }
+  });
+
+  it('fails a value added behind a reference, and prints the new digest and values', () => {
+    const changed = doc(union, ['Single', 'Album', 'Mixtape']);
+    const r = run({ spec: changed, unpinned: pinned() });
+    expect(r.exempted).toBe(0);
+    expect(text(r)).toContain('the API schema changed since it was reviewed');
+    expect(text(r)).toContain(digest(changed, union));
+    expect(text(r)).toContain('Mixtape');
+  });
+
+  it.each([
+    ['another free type', { anyOf: [REF, { type: 'integer' }] }],
+    ['a null branch', { anyOf: [REF, { type: 'string' }, { type: 'null' }] }],
+    ['a nullable branch', { anyOf: [REF, { type: ['string', 'null'] }] }],
+  ])('fails %s', (_label, schema) => {
+    expect(text(run({ spec: doc(schema), unpinned: pinned() }))).toContain(
+      'the API schema changed since it was reviewed',
+    );
+  });
+
+  // Each of these can read the same as the reviewed union once resolved, or
+  // hides a part that cannot be read: none of them may be pinned.
+  it.each([
+    ['a union inside the union', { anyOf: [union, { type: 'null' }] }],
+    ['an allOf around the union', { allOf: [union, false] }],
+    ['a conflicting allOf in a branch', { anyOf: [REF, { allOf: [{ type: 'integer' }, REF] }] }],
+    ['a keyword beside the union', { ...union, minItems: 2 }],
+    ['a keyword beside a reference', { anyOf: [{ ...REF, maxLength: 3 }, { type: 'string' }] }],
+    ['a length limit in a branch', { anyOf: [REF, { type: 'string', maxLength: 9 }] }],
+    ['an object value', { anyOf: [{ enum: [{ title: 'A' }] }, { type: 'string' }] }],
+    ['oneOf', { oneOf: union.anyOf }],
+  ])('refuses %s', (_label, schema) => {
+    const d = doc(schema);
+    expect(unionShape(d, schema)).toBeUndefined();
+    const r = run({ spec: d, unpinned: pinned() });
+    expect(text(r)).toContain('reviewedShape does not cover this form');
+    expect(r.exempted).toBe(0);
+  });
+
+  it('fails with both digests, and with neither', () => {
+    const reviewedShape = digest(doc(union), union);
+    for (const pins of [{ reviewed: EMPTY, reviewedShape }, {}]) {
+      expect(text(run({ spec: doc(union), unpinned: entry(pins) }))).toContain(
+        'takes exactly one of reviewed and reviewedShape',
+      );
+    }
+  });
+
+  it('fails once the input can be compared again', () => {
+    const r = run({ spec: doc(REF), unpinned: pinned() });
+    expect(text(r)).toContain('can be compared again; pin it with reviewed');
+  });
+
+  it('never suggests or accepts a constraint digest for a union, the empty one included', () => {
+    for (const reviewed of [EMPTY, 'sha256:0000000000000000']) {
+      const r = run({ spec: doc(union), unpinned: entry({ reviewed }) });
+      expect(text(r)).toContain('a constraint inside a multi-branch anyOf');
+      expect(text(r)).toContain(`reviewedShape would be ${digest(doc(union), union)}`);
+      expect(text(r)).not.toContain(`reviewed is now ${EMPTY}`);
+      expect(r.exempted).toBe(0);
+    }
+  });
+
+  it('fails an exemption that pins no constraint, on an input without one', () => {
+    const r = run({ spec: doc({ type: 'string' }), unpinned: entry({ reviewed: EMPTY }) });
+    expect(text(r)).toContain('pins nothing');
+  });
+
+  it('still watches the tool field of a forwarded exemption', () => {
+    const props = { ...TOOL_PROPS, fields: { type: 'object' } };
+    const forwarded = (field: string) => ({
+      [KEY]: {
+        ...pinned()[KEY],
+        mode: 'forwarded',
+        field,
+        reviewedTool: toolShapeDigest(tool(props).inputSchema, 'fields'),
+      },
+    });
+    const s = doc(union);
+    expect(run({ spec: s, props, unpinned: forwarded('fields') }).failures).toEqual([]);
+    const changed = { ...TOOL_PROPS, fields: { type: 'object', required: ['kind'] } };
+    expect(text(run({ spec: s, props: changed, unpinned: forwarded('fields') }))).toContain(
+      'the tool field changed since it was reviewed',
+    );
+    expect(text(run({ spec: s, props, unpinned: forwarded('gone') }))).toContain('does not exist');
+  });
+});
+
+describe('constraint drift: the shipped manifest', () => {
+  const rows = CONSTRAINT_BINDINGS as unknown as Array<Record<string, unknown>>;
+
+  it('compares the metrics item bounds instead of declaring them', () => {
+    const row = rows.find((b) => b.input === 'query:metrics[]');
+    expect(row?.expect).toEqual(['enum', 'minItems', 'maxItems']);
+    expect(row?.toolLimits).toBeUndefined();
+  });
+
+  it('declares null on exactly the three inputs whose tool does not offer it', () => {
+    const declaring = rows.filter((b) => b.apiNull !== undefined);
+    expect(declaring.map((b) => `${b.op} ${b.input}`).sort()).toEqual([
+      'GET /artist-royalties/expenses query:filter[committed_status]',
+      'POST /tracks/{track}/licenses body(multipart/form-data):license_provider',
+      'POST /tracks/{track}/licenses/{trackLicense} body(multipart/form-data):license_provider',
+    ]);
+  });
+
+  it('never pins the digest of an empty constraint set', () => {
+    for (const e of Object.values(coverage.CONSTRAINT_UNPINNED)) {
+      expect((e as { reviewed?: string }).reviewed).not.toBe(constraintDigest({}));
+    }
   });
 });
 
@@ -1338,6 +1562,8 @@ describe('check-api-coverage exit status (built catalog)', () => {
         CONSTRAINT_BINDINGS: [binding],
         CONSTRAINT_UNPINNED: {},
         TOOL_LOCAL_FIELDS: toolLocal,
+        SERVED_BY: {},
+        FIXED_PAYLOADS: [],
       };
       source = Object.entries(manifest)
         .map(([k, v]) => `export const ${k} = ${JSON.stringify(v)};`)
@@ -1369,6 +1595,586 @@ describe('check-api-coverage exit status (built catalog)', () => {
       const r = cli(doc(apiPlatforms), fixtureTree(source, { brokenLib: true }));
       expect(r.stderr).toContain('check-api-coverage: error');
       expect(r.status).toBe(3);
+    });
+  });
+
+  describe('artist royalties manifest against the published operation shapes', () => {
+    const FLAT = 'GET /artist-royalties/transactions';
+    const AR_TOOLS = new Set([
+      'query_artist_royalties',
+      'manage_artist_expense',
+      'commit_artist_expense',
+      'download_statement',
+    ]);
+    const isArtist = (s: string) => s.includes('/artist-royalties/');
+    const pick = <T>(rec: Record<string, T>, keep: (k: string, v: T) => boolean) =>
+      Object.fromEntries(Object.entries(rec).filter(([k, v]) => keep(k, v)));
+    type Doc = {
+      paths: Record<string, Record<string, { parameters?: Array<Record<string, unknown>> }>>;
+      components: { schemas: Record<string, Record<string, unknown>> };
+    } & Record<string, unknown>;
+    type Manifest = Record<string, unknown> & {
+      EXCLUDED: Record<string, string>;
+      TOOL_LOCAL_FIELDS: Record<string, unknown>;
+      SERVED_BY: Record<string, { op: string; reviewed: string }>;
+    };
+
+    const nullable = (type: string, extra: Record<string, unknown> = {}) => ({
+      type: [type, 'null'],
+      ...extra,
+    });
+    const query = (name: string, schema: Record<string, unknown>) => ({
+      name,
+      in: 'query',
+      schema,
+    });
+    const path = (name: string) => ({
+      name,
+      in: 'path',
+      required: true,
+      schema: { type: 'string' },
+    });
+    const page = () => query('page', nullable('integer', { minimum: 1 }));
+    const perPage = () => query('per_page', nullable('integer', { minimum: 1, maximum: 1000 }));
+    const search = () => query('filter[search]', nullable('string', { maxLength: 255 }));
+    const uuid = (name: string) => query(name, nullable('string', { format: 'uuid' }));
+    const date = (name: string) => query(name, nullable('string', { format: 'date' }));
+    const json = (schema: unknown) => ({
+      description: '',
+      content: { 'application/json': { schema } },
+    });
+    const body = (ref: string) => ({
+      content: { 'application/json': { schema: { $ref: `#/components/schemas/${ref}` } } },
+    });
+    const TX_PAGE = { $ref: '#/components/schemas/ArtistTransactionPage' };
+
+    /** The twelve operations as published: parameters, request bodies, and the two list responses. */
+    const arDoc = (): Doc => ({
+      openapi: '3.1.0',
+      paths: {
+        '/artist-royalties/accounts': { get: { parameters: [search(), page(), perPage()] } },
+        '/artist-royalties/accounts/{account}': { get: { parameters: [path('account')] } },
+        '/artist-royalties/expenses': {
+          get: {
+            parameters: [
+              uuid('filter[account_id]'),
+              search(),
+              date('filter[start_date]'),
+              date('filter[end_date]'),
+              query(
+                'filter[committed_status]',
+                nullable('string', { enum: ['committed', 'uncommitted', null] }),
+              ),
+              page(),
+              perPage(),
+            ],
+          },
+          post: { requestBody: { required: true, ...body('StoreArtistExpenseRequest') } },
+        },
+        '/artist-royalties/expenses/{expense}': {
+          get: { parameters: [path('expense')] },
+          patch: { parameters: [path('expense')], requestBody: body('UpdateArtistExpenseRequest') },
+          delete: { parameters: [path('expense')] },
+        },
+        '/artist-royalties/statements': {
+          get: {
+            parameters: [
+              uuid('filter[account_id]'),
+              query('filter[type]', nullable('string', { enum: ['month', 'quarter', null] })),
+              query('filter[period]', nullable('string')),
+              search(),
+              page(),
+              perPage(),
+            ],
+          },
+        },
+        '/artist-royalties/accounts/{account}/statements/{period}': {
+          get: { parameters: [path('account'), path('period')] },
+        },
+        '/artist-royalties/accounts/{account}/statements/{period}/pdf': {
+          get: { parameters: [path('account'), path('period')] },
+        },
+        '/artist-royalties/transactions': {
+          get: {
+            parameters: [
+              {
+                name: 'account_id',
+                in: 'query',
+                required: true,
+                schema: { type: 'string', format: 'uuid' },
+              },
+              date('filter[start_date]'),
+              date('filter[end_date]'),
+              page(),
+              perPage(),
+            ],
+            responses: { '200': json(TX_PAGE) },
+          },
+        },
+        '/artist-royalties/accounts/{account}/transactions': {
+          get: {
+            parameters: [
+              path('account'),
+              date('filter[start_date]'),
+              date('filter[end_date]'),
+              page(),
+              perPage(),
+            ],
+            responses: { '200': json(TX_PAGE) },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          StoreArtistExpenseRequest: {
+            type: 'object',
+            properties: {
+              date: { type: 'string', format: 'date-time' },
+              category: {
+                type: 'string',
+                enum: [
+                  'Royalty Payment',
+                  'Expense',
+                  'Adjustment',
+                  'Advance',
+                  'Mastering',
+                  'Marketing',
+                ],
+              },
+              amount: { type: 'number', minimum: -99999999.99, maximum: 99999999.99 },
+              account_id: nullable('string', { format: 'uuid' }),
+              release_id: nullable('string', { maxLength: 64 }),
+              artist_split_percentage: nullable('number', { minimum: 0, maximum: 100 }),
+              description: nullable('string', { maxLength: 16000 }),
+            },
+            required: ['date', 'category', 'amount'],
+          },
+          UpdateArtistExpenseRequest: {
+            type: 'object',
+            properties: {
+              commit: { type: 'boolean' },
+              date: { type: 'string', format: 'date-time' },
+              category: { type: 'string' },
+              amount: { type: 'number' },
+              description: nullable('string', { maxLength: 16000 }),
+              artist_split_percentage: nullable('number', { minimum: 0, maximum: 100 }),
+              account_id: nullable('string', { format: 'uuid' }),
+              release_id: nullable('string', { maxLength: 64 }),
+            },
+          },
+          ArtistTransactionPage: {
+            type: 'object',
+            properties: { data: { type: 'array', items: { type: 'object' } } },
+            required: ['data'],
+          },
+        },
+      },
+    });
+
+    const params = (doc: Doc, p: string) =>
+      doc.paths[p].get.parameters as Array<Record<string, unknown>>;
+    const param = (doc: Doc, p: string, name: string) => {
+      const found = params(doc, p).find((x) => x.name === name);
+      if (!found) throw new Error(`fixture has no ${name} on ${p}`);
+      return found as { schema: Record<string, unknown> };
+    };
+
+    let manifest: Manifest;
+    const source = (m: Manifest) =>
+      Object.entries(m)
+        .map(([k, v]) => `export const ${k} = ${JSON.stringify(v)};`)
+        .join('\n');
+    const real = coverage as unknown as Record<string, unknown>;
+
+    beforeAll(() => {
+      const { fields } = catalogFields();
+      const toolLocal: Record<string, unknown> = pick(
+        real.TOOL_LOCAL_FIELDS as Record<string, unknown>,
+        (k) => AR_TOOLS.has(k.slice(0, k.indexOf('.'))),
+      );
+      for (const f of fields) {
+        if (AR_TOOLS.has(f.key.slice(0, f.key.indexOf('.')))) continue;
+        toolLocal[f.key] = f.problems.length
+          ? { reason: 'fixture', reviewedTool: f.digest }
+          : 'fixture';
+      }
+      manifest = {
+        COVERAGE: pick(real.COVERAGE as Record<string, string>, (k) => isArtist(k)),
+        EXCLUDED: pick(real.EXCLUDED as Record<string, string>, (k) => isArtist(k)),
+        PENDING_DOCS: {},
+        CONSTRAINT_BINDINGS: (real.CONSTRAINT_BINDINGS as Array<{ op: string }>).filter((b) =>
+          isArtist(b.op),
+        ),
+        CONSTRAINT_UNPINNED: pick(real.CONSTRAINT_UNPINNED as Record<string, unknown>, (k) =>
+          isArtist(k),
+        ),
+        TOOL_LOCAL_FIELDS: toolLocal,
+        SERVED_BY: (real.SERVED_BY ?? {}) as Manifest['SERVED_BY'],
+        FIXED_PAYLOADS: real.FIXED_PAYLOADS,
+      };
+    });
+
+    const FIXED_ENTRY = {
+      op: 'PATCH /artist-royalties/expenses/{expense}',
+      tool: 'commit_artist_expense',
+      input: 'body(application/json):commit',
+      type: 'boolean',
+    };
+    const DATE_ENTRY = { ...FIXED_ENTRY, input: 'body(application/json):date', type: 'string' };
+    const TOOL_LIST = [...AR_TOOLS].map((name) => ({ name }));
+    const updateBody = (doc: Doc) =>
+      doc.components.schemas.UpdateArtistExpenseRequest as {
+        properties: Record<string, Record<string, unknown>>;
+      };
+
+    it('a parameter required on the served route but optional on the flat one fails and changes the digest', () => {
+      const before = drift.compareServedBy(arDoc(), real.SERVED_BY, real);
+      expect(before.failures).toEqual([]);
+      const doc = arDoc();
+      (
+        param(doc, '/artist-royalties/accounts/{account}/transactions', 'filter[start_date]') as {
+          required?: boolean;
+        }
+      ).required = true;
+      const after = drift.compareServedBy(doc, real.SERVED_BY, real);
+      expect(after.failures).toContainEqual(
+        `served-by ${FLAT}: query:filter[start_date] is optional here and required on GET /artist-royalties/accounts/{account}/transactions`,
+      );
+      expect(after.digests[FLAT]).not.toBe(before.digests[FLAT]);
+    });
+
+    it('a missing SERVED_BY export is a failure', () => {
+      expect(drift.compareServedBy(arDoc(), undefined, real).failures).toHaveLength(1);
+      expect(drift.compareServedBy(arDoc(), [], real).failures).toHaveLength(1);
+    });
+
+    it('the commit payload is drift-checked', () => {
+      expect(real.FIXED_PAYLOADS).toEqual([FIXED_ENTRY]);
+      expect(drift.compareFixedPayloads(arDoc(), [FIXED_ENTRY], TOOL_LIST).failures).toEqual([]);
+
+      const removed = arDoc();
+      const { commit: _commit, ...rest } = updateBody(removed).properties;
+      updateBody(removed).properties = rest;
+      const r1 = drift.compareFixedPayloads(removed, [FIXED_ENTRY], TOOL_LIST).failures;
+      expect(r1).toHaveLength(1);
+      expect(r1[0]).toContain('commit');
+
+      const retyped = arDoc();
+      updateBody(retyped).properties.commit = { type: 'string' };
+      const r2 = drift.compareFixedPayloads(retyped, [FIXED_ENTRY], TOOL_LIST).failures;
+      expect(r2).toHaveLength(1);
+      expect(r2[0]).toContain('string');
+
+      const r3 = check(removed);
+      expect(r3.status).toBe(1);
+      expect(r3.stderr).toContain('body(application/json):commit');
+    });
+
+    it('a fixed payload entry without a type is a failure', () => {
+      const untyped = arDoc();
+      updateBody(untyped).properties.commit = {};
+      const noType = { op: FIXED_ENTRY.op, tool: FIXED_ENTRY.tool, input: FIXED_ENTRY.input };
+      const r1 = drift.compareFixedPayloads(untyped, [noType], TOOL_LIST).failures;
+      expect(r1).toHaveLength(1);
+      expect(r1[0]).toContain('input and type');
+
+      const noInput = { op: FIXED_ENTRY.op, tool: FIXED_ENTRY.tool, type: FIXED_ENTRY.type };
+      const r2 = drift.compareFixedPayloads(arDoc(), [noInput], TOOL_LIST).failures;
+      expect(r2).toHaveLength(1);
+      expect(r2[0]).toContain('input and type');
+    });
+
+    it('the commit payload fails when the body requires a field the tool does not send', () => {
+      const doc = arDoc();
+      (updateBody(doc) as { required?: string[] }).required = ['commit', 'date'];
+      const failures = drift.compareFixedPayloads(doc, [FIXED_ENTRY], TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain('the API requires date, which the tool does not send');
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('the API requires date, which the tool does not send');
+
+      const commitOnly = arDoc();
+      (updateBody(commitOnly) as { required?: string[] }).required = ['commit'];
+      expect(drift.compareFixedPayloads(commitOnly, [FIXED_ENTRY], TOOL_LIST).failures).toEqual([]);
+    });
+
+    const requireOf = (doc: Doc, required: string[]) => {
+      (updateBody(doc) as { required?: string[] }).required = required;
+    };
+
+    it('a body is checked against every entry its tool has for it', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, DATE_ENTRY];
+      expect(drift.compareFixedPayloads(doc, list, TOOL_LIST).failures).toEqual([]);
+    });
+
+    it('a body with two entries is reported once', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date', 'amount']);
+      const list = [FIXED_ENTRY, DATE_ENTRY];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain('the API requires amount, which the tool does not send');
+    });
+
+    it.each([
+      {
+        name: 'an object property',
+        top: 'meta',
+        schema: { type: 'object', properties: { note: { type: 'string' } } },
+        input: 'body(application/json):meta.note',
+      },
+      {
+        name: "a property of an array's items",
+        top: 'lines',
+        schema: {
+          type: 'array',
+          items: { type: 'object', properties: { note: { type: 'string' } } },
+        },
+        input: 'body(application/json):lines[].note',
+      },
+    ])(
+      'an entry for a nested input sends its top-level property: $name',
+      ({ top, schema, input }) => {
+        const doc = arDoc();
+        updateBody(doc).properties[top] = schema;
+        requireOf(doc, ['commit', top]);
+        const list = [FIXED_ENTRY, { ...FIXED_ENTRY, input, type: 'string' }];
+        expect(drift.compareFixedPayloads(doc, list, TOOL_LIST).failures).toEqual([]);
+      },
+    );
+
+    it('each tool is held to the body it sends on its own', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, { ...DATE_ENTRY, tool: 'manage_artist_expense' }];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(2);
+      expect(failures[0]).toContain(
+        '(commit_artist_expense): the API requires date, which the tool does not send',
+      );
+      expect(failures[1]).toContain(
+        '(manage_artist_expense): the API requires commit, which the tool does not send',
+      );
+    });
+
+    it('each operation is held to the body its tool sends to it', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, { ...DATE_ENTRY, op: 'POST /artist-royalties/expenses' }];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(2);
+      expect(failures[0]).toContain(
+        'PATCH /artist-royalties/expenses/{expense} body(application/json) (commit_artist_expense): the API requires date, which the tool does not send',
+      );
+      expect(failures[1]).toContain(
+        'POST /artist-royalties/expenses body(application/json) (commit_artist_expense): the API requires category, amount, which the tool does not send',
+      );
+    });
+
+    it('a later entry for the same body still has its own type checked', () => {
+      const doc = arDoc();
+      requireOf(doc, ['commit', 'date']);
+      const list = [FIXED_ENTRY, { ...DATE_ENTRY, type: 'boolean' }];
+      const failures = drift.compareFixedPayloads(doc, list, TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain(
+        'body(application/json):date (commit_artist_expense): the API types it "string", not boolean',
+      );
+    });
+
+    it('a fixed payload entry must name a registered tool', () => {
+      const unknown = drift.compareFixedPayloads(
+        arDoc(),
+        [{ ...FIXED_ENTRY, tool: 'no_such_tool' }],
+        TOOL_LIST,
+      ).failures;
+      expect(unknown).toHaveLength(1);
+      expect(unknown[0]).toContain('the tool is not registered');
+
+      const noList = drift.compareFixedPayloads(arDoc(), [FIXED_ENTRY]).failures;
+      expect(noList).toHaveLength(1);
+      expect(noList[0]).toContain('the tool list is not an array');
+    });
+
+    it('a parameter of a served-by pair moved from schema to content fails and changes the digest', () => {
+      const before = drift.compareServedBy(arDoc(), real.SERVED_BY, real);
+      const toContent = (doc: Doc, route: string) => {
+        const p = param(doc, route, 'filter[start_date]') as Record<string, unknown>;
+        p.content = { 'application/json': { schema: p.schema } };
+        Reflect.deleteProperty(p, 'schema');
+      };
+
+      const one = arDoc();
+      toContent(one, '/artist-royalties/transactions');
+      const after = drift.compareServedBy(one, real.SERVED_BY, real);
+      expect(
+        after.failures.some((f: string) =>
+          f.startsWith(
+            `served-by ${FLAT}: query:filter[start_date] is sent differently: content ["application/json"] here, null on`,
+          ),
+        ),
+      ).toBe(true);
+      expect(after.digests[FLAT]).not.toBe(before.digests[FLAT]);
+
+      const both = arDoc();
+      toContent(both, '/artist-royalties/transactions');
+      toContent(both, '/artist-royalties/accounts/{account}/transactions');
+      const moved = drift.compareServedBy(both, real.SERVED_BY, real);
+      expect(moved.failures).toContainEqual(
+        `served-by ${FLAT}: the inputs changed since they were reviewed (now ${moved.digests[FLAT]})`,
+      );
+      expect(moved.digests[FLAT]).not.toBe(before.digests[FLAT]);
+      expect(moved.failures.some((f: string) => f.includes('is sent differently'))).toBe(false);
+    });
+
+    it('the commit payload fails when the body carries a rule the check does not read', () => {
+      const doc = arDoc();
+      (updateBody(doc) as { anyOf?: unknown[] }).anyOf = [
+        { required: ['amount'] },
+        { required: ['date'] },
+      ];
+      const failures = drift.compareFixedPayloads(doc, [FIXED_ENTRY], TOOL_LIST).failures;
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toContain('the request body has anyOf, which this check does not read');
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('the request body has anyOf, which this check does not read');
+    });
+
+    it.each([
+      { keyword: 'oneOf', value: [{ required: ['amount'] }, { required: ['date'] }] },
+      { keyword: 'minProperties', value: 2 },
+    ])(
+      'the commit payload fails when the body carries $keyword, which the check does not read',
+      ({ keyword, value }) => {
+        const doc = arDoc();
+        (updateBody(doc) as Record<string, unknown>)[keyword] = value;
+        const failures = drift.compareFixedPayloads(doc, [FIXED_ENTRY], TOOL_LIST).failures;
+        expect(failures).toHaveLength(1);
+        expect(failures[0]).toContain(
+          `the request body has ${keyword}, which this check does not read`,
+        );
+      },
+    );
+
+    const check = (doc: Doc, m: Manifest = manifest) => cli(doc, fixtureTree(source(m)));
+
+    it('exits 0 and reports 12 endpoints', () => {
+      const r = check(arDoc());
+      expect(r.stderr).not.toContain('not covered by a tool');
+      expect(r.stderr).toContain('check-api-coverage: clean — 12 endpoints');
+      expect(r.status).toBe(0);
+    });
+
+    it("fails, naming both values, when a list's per_page maximum changes", () => {
+      const doc = arDoc();
+      param(doc, '/artist-royalties/accounts', 'per_page').schema.maximum = 500;
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        'GET /artist-royalties/accounts query:per_page → query_artist_royalties.per_page: maximum: API 500, tool 1000',
+      );
+    });
+
+    it('fails, naming the value, when the API gains an expense category', () => {
+      const doc = arDoc();
+      const store = doc.components.schemas.StoreArtistExpenseRequest as {
+        properties: { category: { enum: string[] } };
+      };
+      store.properties.category.enum.push('Touring');
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('the API accepts values the tool does not: Touring');
+    });
+
+    it('reopens the filter[type] exemption when its enum changes', () => {
+      const doc = arDoc();
+      (param(doc, '/artist-royalties/statements', 'filter[type]').schema.enum as string[]).push(
+        'year',
+      );
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        'exemption GET /artist-royalties/statements query:filter[type]: the API constraint changed since it was reviewed',
+      );
+    });
+
+    it('fails when a required artist tool-local entry is missing', () => {
+      const { 'query_artist_royalties.view': _, ...rest } = manifest.TOOL_LOCAL_FIELDS;
+      const r = check(arDoc(), { ...manifest, TOOL_LOCAL_FIELDS: rest });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        'query_artist_royalties.view: constrained tool field has no binding, exemption or tool-local entry',
+      );
+    });
+
+    it('fails when the flat transactions route gains an input the served route does not take', () => {
+      const doc = arDoc();
+      params(doc, '/artist-royalties/transactions').push(
+        query('filter[category]', nullable('string')),
+      );
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        `served-by ${FLAT}: query:filter[category] is an input of ${FLAT} that GET /artist-royalties/accounts/{account}/transactions does not take`,
+      );
+    });
+
+    it("fails when the flat route's per_page limit or its response schema differs", () => {
+      const limit = arDoc();
+      param(limit, '/artist-royalties/transactions', 'per_page').schema.maximum = 100;
+      const r1 = check(limit);
+      expect(r1.status).toBe(1);
+      expect(r1.stderr).toContain(`served-by ${FLAT}: query:per_page differs`);
+
+      const response = arDoc();
+      (response.paths['/artist-royalties/transactions'].get as Record<string, unknown>).responses =
+        { '200': json({ type: 'object', properties: { data: { type: 'array' } } }) };
+      const r2 = check(response);
+      expect(r2.status).toBe(1);
+      expect(r2.stderr).toContain(
+        `served-by ${FLAT}: the 200 application/json response schemas differ`,
+      );
+    });
+
+    it('fails when BOTH routes gain the same filter', () => {
+      const doc = arDoc();
+      for (const p of [
+        '/artist-royalties/transactions',
+        '/artist-royalties/accounts/{account}/transactions',
+      ]) {
+        params(doc, p).push(query('filter[type]', { type: 'string' }));
+      }
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`served-by ${FLAT}: the inputs changed since they were reviewed`);
+    });
+
+    it("fails when the flat route's account_id changes type", () => {
+      const doc = arDoc();
+      param(doc, '/artist-royalties/transactions', 'account_id').schema = { type: 'integer' };
+      const r = check(doc);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`served-by ${FLAT}: the inputs changed since they were reviewed`);
+    });
+
+    it('fails when a SERVED_BY key is not excluded or its target is not covered', () => {
+      const { [FLAT]: _, ...excluded } = manifest.EXCLUDED;
+      const r1 = check(arDoc(), { ...manifest, EXCLUDED: excluded });
+      expect(r1.status).toBe(1);
+      expect(r1.stderr).toContain(`served-by ${FLAT}: is not in EXCLUDED`);
+
+      const elsewhere = {
+        [FLAT]: { ...manifest.SERVED_BY[FLAT], op: 'GET /artist-royalties/elsewhere' },
+      };
+      const r2 = check(arDoc(), { ...manifest, SERVED_BY: elsewhere });
+      expect(r2.status).toBe(1);
+      expect(r2.stderr).toContain(
+        `served-by ${FLAT}: its target GET /artist-royalties/elsewhere is not in COVERAGE`,
+      );
     });
   });
 });

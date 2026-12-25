@@ -41,7 +41,7 @@ const TOOLSET_TITLES = {
   catalog: 'Catalog (labels, artists, writers, publishers, releases, tracks)',
   releases: 'Releases (review, delivery, links, licenses, checks)',
   insights: 'Insights (analytics & artificial streaming)',
-  finance: 'Finance (statements, transactions, royalties)',
+  finance: 'Finance (statements, transactions, royalties, artist royalties)',
   webhooks: 'Webhooks (off by default — enable via LABELGRID_TOOLSETS)',
   distribution: 'Distribution (full writes)',
 };
@@ -50,6 +50,7 @@ const GATE_LABEL = {
   read: 'read',
   safe_write: 'write',
   full_write: 'full-write',
+  expense_commit: 'full-write + opt-in',
 };
 
 const DIST = '../packages/mcp/dist';
@@ -60,6 +61,7 @@ const DIST_MODULES = [
   [`${DIST}/tools/releases.js`, 'releaseTools'],
   [`${DIST}/tools/insights.js`, 'insightsTools'],
   [`${DIST}/tools/finance.js`, 'financeTools'],
+  [`${DIST}/tools/artist-royalties.js`, 'artistRoyaltyTools'],
   [`${DIST}/tools/webhooks.js`, 'webhookTools'],
   [`${DIST}/tools/distribution.js`, 'distributionTools'],
 ];
@@ -79,7 +81,53 @@ async function loadTools() {
     }
     all.push(...mod[exportName]);
   }
+  await checkAgainstCatalog(all);
   return all;
+}
+
+/**
+ * Refuses a module list that has drifted from the catalog: a tool family missing
+ * from DIST_MODULES would otherwise be left out of the table while `--check` passes.
+ */
+async function checkAgainstCatalog(listed) {
+  const rel = `${DIST}/tools/all.js`;
+  const url = pathToFileURL(resolve(new URL('.', import.meta.url).pathname, rel)).href;
+  let mod;
+  try {
+    mod = await import(url);
+  } catch {
+    console.error(`gen-tool-docs: could not import ${rel} — run \`npm run build\` first.`);
+    process.exit(1);
+  }
+  const listedNames = new Set(listed.map((t) => t.name));
+  if (listed.length !== listedNames.size) {
+    const seen = new Set();
+    const repeated = new Set();
+    for (const t of listed) {
+      if (seen.has(t.name)) repeated.add(t.name);
+      seen.add(t.name);
+    }
+    console.error(
+      `gen-tool-docs: tools listed more than once in DIST_MODULES: ${[...repeated].join(', ')}`,
+    );
+    process.exit(1);
+  }
+  const catalogNames = new Set(mod.allTools().map((t) => t.name));
+  const missing = [...catalogNames].filter((name) => !listedNames.has(name));
+  const extra = [...listedNames].filter((name) => !catalogNames.has(name));
+  if (missing.length > 0 || extra.length > 0) {
+    if (missing.length > 0) {
+      console.error(
+        `gen-tool-docs: tools in the catalog but not in DIST_MODULES: ${missing.join(', ')}`,
+      );
+    }
+    if (extra.length > 0) {
+      console.error(
+        `gen-tool-docs: tools in DIST_MODULES but not in the catalog: ${extra.join(', ')}`,
+      );
+    }
+    process.exit(1);
+  }
 }
 
 function escapeCell(text) {

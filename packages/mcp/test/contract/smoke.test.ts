@@ -8,11 +8,13 @@
  * the production base URL. Point them at the sandbox, never production.
  */
 
+import { randomUUID } from 'node:crypto';
 import { LabelGridClient } from '@labelgrid/core';
 import type { ApiResult } from '@labelgrid/core';
 import { describe, expect, it } from 'vitest';
 import type { Config } from '../../src/config.js';
 import { accountTools } from '../../src/tools/account.js';
+import { artistRoyaltyTools } from '../../src/tools/artist-royalties.js';
 import { catalogTools } from '../../src/tools/catalog.js';
 import { insightsTools } from '../../src/tools/insights.js';
 import { referenceTools } from '../../src/tools/reference.js';
@@ -28,6 +30,7 @@ function context(): ToolContext {
     setupMode: false,
     writes: true,
     fullWrites: false,
+    expenseCommits: false,
     toolsets: null,
   };
   const client = new LabelGridClient({
@@ -49,14 +52,19 @@ function data(r: ApiResult<unknown>): Record<string, unknown> {
   return (r.data ?? {}) as Record<string, unknown>;
 }
 
-/** A collection response may be a bare array or a `{ data: [...] }` envelope. */
+/**
+ * A collection response may be a bare array or a `{ data: [...] }` envelope.
+ * Anything else throws, so an assertion over the rows cannot pass on no rows.
+ */
 function collection(r: ApiResult<unknown>): unknown[] {
   const d = 'error' in r ? undefined : r.data;
   if (Array.isArray(d)) return d;
   if (d && typeof d === 'object' && Array.isArray((d as { data?: unknown }).data)) {
     return (d as { data: unknown[] }).data;
   }
-  return [];
+  throw new Error(
+    `not a collection: ${String(JSON.stringify('error' in r ? r : d)).slice(0, 200)}`,
+  );
 }
 
 describe.skipIf(!TOKEN || !BASE_URL)('sandbox smoke', () => {
@@ -101,6 +109,32 @@ describe.skipIf(!TOKEN || !BASE_URL)('sandbox smoke', () => {
   it('a missing release normalizes to NOT_FOUND', async () => {
     const r = await tool(catalogTools, 'get_catalog_item').handler(
       { entity: 'release', id: 999999999 },
+      context(),
+    );
+    expect('error' in r && r.error.code).toBe('NOT_FOUND');
+  });
+
+  it('query_artist_royalties (view accounts) returns a paginated collection', async () => {
+    const r = await tool(artistRoyaltyTools, 'query_artist_royalties').handler(
+      { view: 'accounts', per_page: 1 },
+      context(),
+    );
+    expect('error' in r, JSON.stringify(r)).toBe(false);
+    expect(Array.isArray(collection(r))).toBe(true);
+  });
+
+  it('query_artist_royalties (view expenses) returns a paginated collection', async () => {
+    const r = await tool(artistRoyaltyTools, 'query_artist_royalties').handler(
+      { view: 'expenses', per_page: 1 },
+      context(),
+    );
+    expect('error' in r, JSON.stringify(r)).toBe(false);
+    expect(Array.isArray(collection(r))).toBe(true);
+  });
+
+  it('an unknown account normalizes to NOT_FOUND', async () => {
+    const r = await tool(artistRoyaltyTools, 'query_artist_royalties').handler(
+      { view: 'account', account_id: randomUUID() },
       context(),
     );
     expect('error' in r && r.error.code).toBe('NOT_FOUND');

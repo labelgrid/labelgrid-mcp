@@ -10,7 +10,7 @@
  */
 
 import { statSync } from 'node:fs';
-import { type ApiResult, assertAllowedExtension } from '@labelgrid/core';
+import { type ApiResult, type MultipartResult, assertAllowedExtension } from '@labelgrid/core';
 import { z } from 'zod';
 import { applyProjection } from '../projection.js';
 import type { ToolDef } from './types.js';
@@ -85,7 +85,7 @@ const getReleaseReview: ToolDef = {
   title: 'Get release review results',
   description:
     "Read a release's review. Pick ONE `view`: " +
-    '`issues`: review issues, each with a code (see list_reference_data issue_definitions), severity and whether it blocks distribution. ' +
+    '`issues`: review issues, each with a code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (answer it; a note only when `allow_user_note` is true), informational. ' +
     '`quality_report`: the Preflight QC report to check before confirming distribution (an optional add-on; 403 without it). ' +
     '`documents`: review documents and the requests an upload can answer. ' +
     '`document_download`: a temporary link for `review_document_id`, fetched without the LabelGrid token. ' +
@@ -228,8 +228,8 @@ const manageReleaseLinks: ToolDef = {
   gate: 'safe_write',
   title: 'Manage a release smart link',
   description:
-    "Manage a release's smart-link landing page. Pick ONE action with `action`: " +
-    '`update_landing_config` replaces the configuration with `config` (required for this action) — `config.actions` uses the v2 action-list contract (one entry per call-to-action); other keys: links_page_enabled, config_mode, page_style, custom_cta_text, custom_description, pre_order_links. ' +
+    "Manage a release's smart-link landing page. Pick ONE `action`: " +
+    '`update_landing_config` replaces the configuration with `config` (required) — `config.actions` uses the v2 action-list contract (one entry per call-to-action); other keys: links_page_enabled, config_mode, page_style, custom_cta_text, custom_description, pre_order_links. ' +
     '`create_short_url` creates (or returns the existing) short URL for the landing page — safe to repeat.',
   inputShape: {
     release_id: releaseId,
@@ -264,10 +264,10 @@ const addReviewIssueNote: ToolDef = {
   gate: 'safe_write',
   title: 'Add a note to a review issue',
   description:
-    'Add a note to a release review issue — to explain a fix or add reviewer context. `review_issue_id` comes from get_release_review view issues.',
+    'Add a note to a release review issue — to explain a fix, add reviewer context, or give a written answer (code metadata.ai-disclosure-understated takes a note, never a document). Only if `allow_user_note` is true; else 422 ISSUE_NOTES_NOT_ALLOWED. Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues (response_format detailed) with the notes seen before it, and do not resend if unsure. During a hold no read lists notes: the note is in only if the issue level changed to answered after the call. `review_issue_id` comes from get_release_review view issues (view quality_report during a hold).',
   inputShape: {
-    review_issue_id: z.number().int().positive(),
-    note: z.string().describe('The note text to attach to the issue.'),
+    review_issue_id: decimalId,
+    note: z.string().describe('The note text, 10 to 2,000 characters.'),
   },
   annotations: {},
   handler: (args, { client }) =>
@@ -283,7 +283,7 @@ const uploadReviewDocument: ToolDef = {
   gate: 'full_write',
   title: 'Upload a review document',
   description:
-    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass review_issue_id from get_release_review view documents (answerable_issues: accepted types, scope; track scope needs track_ids). Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first.',
+    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass its review_issue_id: get_release_review view documents lists answerable_issues (accepted types, scope), and a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit. track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; a request with scope track is refused without them; otherwise omit only when the file covers the whole release. Never drop review_issue_id to get an upload through. Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first. A changed file needs a new key.',
   inputShape: {
     release_id: z.number().int().positive(),
     file_path: z.string(),
@@ -340,6 +340,15 @@ const uploadReviewDocument: ToolDef = {
 };
 
 const DOCUMENT_LIST = 'get_release_review view documents';
+const REVIEW_ISSUES = 'get_release_review view issues';
+
+/** What an upload answered from an earlier one with the same key did, and what to read next. */
+function replayNote(recordReturned: boolean): string {
+  const opening = recordReturned
+    ? 'The API returned the response it stored for an earlier upload with this idempotency_key: that upload was stored, and this one stored nothing new.'
+    : 'An earlier upload with this idempotency_key was stored, but the API did not return its record; this upload stored nothing new.';
+  return `${opening} The document may have changed or been removed since; look for it with ${DOCUMENT_LIST}. If it was sent to answer a request, read the request's state with ${REVIEW_ISSUES}: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new idempotency_key.`;
+}
 
 /** Whether an upload's response body is `{ data: { id } }`, a stored document's record. */
 function hasDocumentId(body: unknown): boolean {
@@ -352,18 +361,32 @@ function hasDocumentId(body: unknown): boolean {
 
 /**
  * An upload succeeds only with a document id. A replay the API marks as stored
- * without its record becomes a receipt; any other success is an error.
+ * without its record becomes a receipt; any other success is an error. A success
+ * answered from an earlier upload also says that this one stored nothing new.
  */
-function receiptOrOutcome(result: ApiResult<unknown>, releaseId: number): ApiResult<unknown> {
+function receiptOrOutcome(result: MultipartResult<unknown>, releaseId: number): ApiResult<unknown> {
   if (!('data' in result)) return result;
-  if (result.replayUnavailable !== true && hasDocumentId(result.data)) return result;
+  if (result.replayUnavailable !== true && hasDocumentId(result.data)) {
+    if (result.replayed !== true) return result;
+    return {
+      data: {
+        replayed: true,
+        note: replayNote(true),
+        data: (result.data as { data: unknown }).data,
+      },
+    };
+  }
   if (result.replayUnavailable === true) {
     return {
       data: {
         stored: true,
         record_unavailable: true,
         release_id: releaseId,
-        note: `The upload was stored; the API did not return its record. List the release's documents with ${DOCUMENT_LIST}, and check the request's state before treating it as answered.`,
+        ...(result.replayed === true
+          ? { replayed: true, note: replayNote(false) }
+          : {
+              note: `The upload was stored; the API did not return its record. List the release's documents with ${DOCUMENT_LIST}, and check the request's state before treating it as answered.`,
+            }),
       },
     };
   }

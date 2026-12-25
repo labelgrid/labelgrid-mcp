@@ -4,17 +4,22 @@
  * Only tools that pass {@link isToolEnabled} are registered. Each handler is
  * wrapped so it: (1) re-checks its gate at call time (defense in depth — the
  * registration filter is the first line), (2) runs the one-call handler, (3)
- * logs the tool name, redacted args and duration to stderr, and (4) shapes the
- * result via {@link toToolResult} (API errors become isError results, never
- * protocol errors).
+ * logs the tool name, redacted args (or the subset a tool names) and duration to stderr, with the
+ * configured token masked in every logged key, value and error message, and (4) masks the
+ * token in the result's data or error, then shapes it via {@link toToolResult} (API errors
+ * become isError results, never protocol errors). Text the SDK builds itself is masked as it
+ * is sent (see `maskOutgoing`).
  */
 
 import { type ApiResult, type LabelGridClient, log } from '@labelgrid/core';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
 import { type Config, defaultExcludedToolsets } from './config.js';
 import { isToolEnabled } from './gating.js';
 import { DATA_HANDLING_NOTE, FULL_WRITES_NOTICE, LEGAL_SUMMARY } from './legal.js';
+import { logMeta, maskOutgoing, maskResult, maskText, tokenSpellings } from './mask.js';
 import { registerReferenceResources } from './resources.js';
 import { setupTools } from './tools/setup.js';
 import { type ToolDef, toToolResult } from './tools/types.js';
@@ -46,11 +51,45 @@ function buildInstructions(config: Config): string {
   return parts.join('\n\n');
 }
 
+/**
+ * The message of a thrown `Error`, read once, when it is text; for any other
+ * thrown value, a message that is not text, or a read that throws, a fixed text.
+ */
+function thrownMessage(err: unknown): string {
+  try {
+    if (err instanceof Error) {
+      const message: unknown = err.message;
+      if (typeof message === 'string') return message;
+    }
+  } catch {
+    // A getter or a proxy trap that throws gives the fixed text below.
+  }
+  return 'An unexpected error occurred.';
+}
+
 export function buildServer(config: Config, client: LabelGridClient, tools: ToolDef[]): McpServer {
   const server = new McpServer(
     { name: 'labelgrid-mcp', version: VERSION },
     { instructions: buildInstructions(config) },
   );
+  const secrets = tokenSpellings(config.token);
+
+  // Every connect (through this server or its inner one) first patches the
+  // transport so text the SDK builds has the token masked as it is sent; a
+  // refused connect puts that transport's earlier send back.
+  if (secrets.length > 0) {
+    const inner = server.server;
+    const connect = inner.connect.bind(inner);
+    inner.connect = async (transport: Transport) => {
+      const restore = maskOutgoing(transport, secrets);
+      try {
+        return await connect(transport);
+      } catch (err) {
+        restore();
+        throw err;
+      }
+    };
+  }
 
   // In setup mode the setup helper leads, and the full catalog stays LISTED so
   // introspection shows what the server offers — but every catalog tool is
@@ -77,7 +116,8 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
       {
         title: tool.title,
         description: tool.description,
-        inputSchema: tool.inputShape,
+        // A strict tool refuses an unknown key instead of dropping it.
+        inputSchema: tool.strictInput ? z.object(tool.inputShape).strict() : tool.inputShape,
         annotations: { title: tool.title, ...tool.annotations },
       },
       async (args: Record<string, unknown>): Promise<CallToolResult> => {
@@ -108,14 +148,19 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         try {
           result = await tool.handler(args ?? {}, { client, config });
         } catch (err) {
-          const message = err instanceof Error ? err.message : 'An unexpected error occurred.';
-          log('error', `tool ${tool.name} threw`, { message });
+          const raw = thrownMessage(err);
+          log('error', `tool ${tool.name} threw`, logMeta({ message: raw }, secrets));
           return toToolResult({
-            error: { code: 'UNEXPECTED_ERROR', message, status: 0 },
+            error: { code: 'UNEXPECTED_ERROR', message: maskText(raw, secrets), status: 0 },
           }) as CallToolResult;
         }
-        log('info', `tool ${tool.name}`, { args: args ?? {}, duration_ms: Date.now() - startedAt });
-        return toToolResult(result) as CallToolResult;
+        const logged = tool.logArgs ? tool.logArgs(args ?? {}) : (args ?? {});
+        log(
+          'info',
+          `tool ${tool.name}`,
+          logMeta({ args: logged, duration_ms: Date.now() - startedAt }, secrets),
+        );
+        return toToolResult(maskResult(result, secrets)) as CallToolResult;
       },
     );
   }

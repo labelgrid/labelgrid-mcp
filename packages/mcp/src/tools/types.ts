@@ -29,6 +29,10 @@ export type ToolDef = {
   description: string;
   inputShape: z.ZodRawShape;
   annotations: ToolAnnotations;
+  /** Register the input as a strict object: an unknown key is refused before the handler. */
+  strictInput?: boolean;
+  /** The arguments written to the call log; the default logs them all (redacted). */
+  logArgs?: (args: Record<string, unknown>) => Record<string, unknown>;
   handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<ApiResult<unknown>>;
 };
 
@@ -37,8 +41,32 @@ export type ToolResult = {
   isError?: true;
 };
 
+/**
+ * Sends a POST that supports an idempotency key. A success the API marks as an
+ * earlier request's response is returned as `{ replayed, note, data }`.
+ */
+export async function keyedPost(
+  client: LabelGridClient,
+  path: string,
+  body: unknown,
+  idempotencyKey: string | undefined,
+  note: string,
+): Promise<ApiResult<unknown>> {
+  const { result, replayed } = await client.exchange<unknown>('POST', path, {
+    body,
+    idempotency: true,
+    idempotencyKey,
+  });
+  const earlier = 'data' in result && (replayed || result.replayUnavailable === true);
+  return earlier ? { data: { replayed: true, note, data: result.data } } : result;
+}
+
 /** Hard ceiling on the serialized text of a single tool result, in characters. */
-const MAX_TOOL_TEXT = 400_000;
+export const MAX_TOOL_TEXT = 400_000;
+
+/** Set on a refusal whose open requests were too large to return, when it has no suggestion. */
+const REQUIREMENTS_TRUNCATED_SUGGESTION =
+  'The open requests were too large to return. Read them with get_release_review (view issues and view documents); do not repeat this call to retrieve them.';
 
 /** Maps an {@link ApiResult} to an MCP tool result: pretty JSON, error flagged. */
 export function toToolResult(r: ApiResult<unknown>): ToolResult {
@@ -92,7 +120,7 @@ export function toToolResult(r: ApiResult<unknown>): ToolResult {
       return { content: [{ type: 'text', text: withoutIssuesText }], isError: true };
     }
   }
-  // Bound raw fields before encoding. Four string prefixes of at most 8,000 code units
+  // Bound raw fields before encoding. Five string prefixes of at most 8,000 code units
   // leave room even when JSON escaping expands each code unit to six characters.
   const compact: ApiError = {
     code: boundDiagnostic(bounded.code),
@@ -105,7 +133,26 @@ export function toToolResult(r: ApiResult<unknown>): ToolResult {
     errors_structured: bounded.errors_structured,
     details: bounded.details,
     blocking_issues: bounded.blocking_issues,
+    sendback_at:
+      bounded.sendback_at === undefined
+        ? undefined
+        : typeof bounded.sendback_at === 'string'
+          ? boundDiagnostic(bounded.sendback_at)
+          : '[truncated]',
   };
+  // The open requests are what a caller needs to recover: kept whole whenever they fit.
+  if (bounded.requirements !== undefined) {
+    const withRequirementsText = JSON.stringify(
+      { error: { ...compact, requirements: bounded.requirements } },
+      null,
+      2,
+    );
+    if (withRequirementsText.length <= MAX_TOOL_TEXT) {
+      return { content: [{ type: 'text', text: withRequirementsText }], isError: true };
+    }
+    compact.requirements = '[truncated]';
+    if (compact.suggestion === undefined) compact.suggestion = REQUIREMENTS_TRUNCATED_SUGGESTION;
+  }
   return {
     content: [{ type: 'text', text: JSON.stringify({ error: compact }, null, 2) }],
     isError: true,

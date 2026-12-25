@@ -19,6 +19,7 @@ function harness() {
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: false,
     toolsets: null,
   };
   return { fetchFn, ctx: { client, config } as ToolContext };
@@ -48,6 +49,15 @@ describe('webhook toolset shape', () => {
     expect(byName('manage_webhook').gate).toBe('safe_write');
     // Coarse hint: the worst action (delete / rotate_secret) sets the tone.
     expect(byName('manage_webhook').annotations.destructiveHint).toBe(true);
+  });
+
+  it('keeps the required ids, HTTPS, secret-once and permanent-delete rules in the descriptions', () => {
+    expect(byName('list_webhooks').description).toContain('(`webhook_id` required)');
+    const desc = byName('manage_webhook').description;
+    expect(desc).toContain('HTTPS');
+    expect(desc).toContain('returned ONCE on creation');
+    expect(desc).toContain('permanently removes');
+    expect(desc).toContain('`webhook_id` is required for every action except create');
   });
 });
 

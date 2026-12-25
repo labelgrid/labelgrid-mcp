@@ -22,6 +22,7 @@ function harness(
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: false,
     toolsets: null,
   };
   return { fetchFn, ctx: { client, config } as ToolContext };
@@ -56,6 +57,13 @@ describe('account toolset shape', () => {
     expect(revoke.gate).toBe('safe_write');
     expect(revoke.annotations.destructiveHint).toBe(true);
     expect(revoke.annotations.idempotentHint).toBe(true);
+  });
+
+  it('get_account keeps the confirm-the-account instruction and the profile contents', () => {
+    const desc = byName('get_account').description;
+    expect(desc).toContain('confirm which account your API token belongs to');
+    expect(desc).toContain('submission limit/quota');
+    expect(desc).toContain('terms-acceptance');
   });
 });
 

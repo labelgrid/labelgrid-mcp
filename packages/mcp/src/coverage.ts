@@ -72,6 +72,20 @@ export const COVERAGE: Record<string, string> = {
   'GET /royalties/breakdown': 'query_financials',
   'GET /royalties/artificial-streams': 'query_artificial_streaming',
   'GET /artificial-streaming-fee/{period}': 'query_artificial_streaming',
+  // artist royalties
+  'GET /artist-royalties/accounts': 'query_artist_royalties',
+  'GET /artist-royalties/accounts/{account}': 'query_artist_royalties',
+  'GET /artist-royalties/statements': 'query_artist_royalties',
+  'GET /artist-royalties/accounts/{account}/statements/{period}': 'query_artist_royalties',
+  'GET /artist-royalties/accounts/{account}/statements/{period}/pdf': 'download_statement',
+  'GET /artist-royalties/accounts/{account}/transactions': 'query_artist_royalties',
+  'GET /artist-royalties/expenses': 'query_artist_royalties',
+  'GET /artist-royalties/expenses/{expense}': 'query_artist_royalties',
+  'POST /artist-royalties/expenses': 'manage_artist_expense',
+  // One tool per operation: the PATCH is listed under the tool that edits;
+  // commit_artist_expense sends it with `commit` alone, checked through FIXED_PAYLOADS.
+  'PATCH /artist-royalties/expenses/{expense}': 'manage_artist_expense',
+  'DELETE /artist-royalties/expenses/{expense}': 'manage_artist_expense',
   // webhooks
   'GET /webhooks': 'list_webhooks',
   'POST /webhooks': 'manage_webhook',
@@ -147,11 +161,15 @@ export const EXCLUDED: Record<string, string> = {
   'GET /analytics/streams-by-gender': 'served by get_analytics (summary)',
   'GET /analytics/streams-by-age': 'served by get_analytics (summary)',
   'GET /analytics/shares-by-country': 'served by get_analytics (summary)',
+  // The same rows as the per-account list; compared through SERVED_BY.
+  'GET /artist-royalties/transactions': 'served by query_artist_royalties (view transactions)',
   // Alternate/adjacent surfaces intentionally not exposed in v1.
   'GET /analytics/landing-pages/releases/{release}': 'landing-page analytics — not exposed in v1',
   'GET /analytics/landing-pages/labels/{label}': 'landing-page analytics — not exposed in v1',
   'GET /queues/distro':
     'raw queue history — use the canonical release delivery status projection instead',
+  'PATCH /releases/{release}/landing-config':
+    'the same operation as PUT, served by manage_release_links (action update_landing_config)',
   'POST /releases/{release}/withdraw-review': 'withdraw-review flow — not exposed in v1',
   'GET /resolve/label/{labelSlug}': 'label-website resolution — not exposed in v1',
   'GET /site-settings/{label}': 'label-website settings — not exposed in v1',
@@ -162,6 +180,45 @@ export const EXCLUDED: Record<string, string> = {
     'license file download — not exposed in v1',
   'GET /transactions/csv': 'transaction CSV export — not exposed in v1',
 };
+
+/**
+ * Excluded endpoints served by a covered one, keyed by the excluded endpoint.
+ * The drift check compares the two: every input of the excluded endpoint must
+ * be an input of `op` with the same constraints (a `selectors` input is taken
+ * by `op` under the mapped name), their `200` JSON response schemas must be
+ * equal, each parameter both take must be sent the same way (`required`,
+ * `style`, `explode`, and `content` when a parameter is given as one), and
+ * `reviewed` pins a digest of both input lists with
+ * those, so any change to either, the same change to both included, reopens
+ * the entry.
+ */
+export const SERVED_BY: Record<
+  string,
+  { op: string; selectors?: Record<string, string>; reviewed: string }
+> = {
+  // Reviewed: the transactions view sends `filter[start_date]`,
+  // `filter[end_date]`, `page` and `per_page`, and selects the account by path.
+  'GET /artist-royalties/transactions': {
+    op: 'GET /artist-royalties/accounts/{account}/transactions',
+    selectors: { 'query:account_id': 'path:account' },
+    reviewed: 'sha256:2362b49424c21d37',
+  },
+};
+
+/**
+ * Values a tool always sends as is. The drift check fails when the operation
+ * no longer takes the input, or no longer types it as stated, or the request
+ * body requires a property the tool's entries do not send, or carries a rule
+ * the check does not read, or the tool is not registered.
+ */
+export const FIXED_PAYLOADS: Array<{ op: string; tool: string; input: string; type: string }> = [
+  {
+    op: 'PATCH /artist-royalties/expenses/{expense}',
+    tool: 'commit_artist_expense',
+    input: 'body(application/json):commit',
+    type: 'boolean',
+  },
+];
 
 export const PENDING_DOCS: Record<string, string> = {
   'GET /account': 'get_account',
@@ -180,7 +237,9 @@ export const PENDING_DOCS: Record<string, string> = {
  * agree on. An input is `<in>:<name>` (`query:metrics[]`) or
  * `body(<media type>):<property path>`; `wire` repeats the API input name the
  * tool's handler sends. `toolOnly` lists values the tool accepts that the API
- * normalises before validating. `toolLimits` declares a tool-side bound the API
+ * normalises before validating. `apiNull` says why a tool does not offer the null
+ * its API input accepts; it covers null alone, and fails once the API refuses
+ * null or the tool offers it. `toolLimits` declares a tool-side bound the API
  * document does not carry, with the value it was reviewed at: the check lists
  * it while the tool still sets that value and fails when the value changes. For
  * `items`, the value is the constraint set of the array items
@@ -207,6 +266,7 @@ export interface ConstraintBinding {
     | 'maxItems'
   >;
   toolOnly?: string[];
+  apiNull?: string;
   toolLimits?: Record<string, ToolLimit>;
 }
 
@@ -240,14 +300,7 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     tool: 'get_analytics',
     field: 'metrics',
     wire: 'metrics[]',
-    expect: ['enum'],
-    toolLimits: {
-      minItems: { value: 1, reason: 'at least one section is required' },
-      maxItems: {
-        value: 49,
-        reason: 'one entry per section key, the whole catalog in one request',
-      },
-    },
+    expect: ['enum', 'minItems', 'maxItems'],
   },
   ...analyticsFilters('GET /analytics/summary', 'get_analytics'),
   ...analyticsFilters('GET /analytics/leaderboards', 'get_analytics_rankings'),
@@ -320,16 +373,24 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
     wire: 'type',
     expect: ['enum'],
   },
-  ...['POST /tracks/{track}/licenses', 'POST /tracks/{track}/licenses/{trackLicense}'].map(
-    (op): ConstraintBinding => ({
-      op,
-      input: 'body(multipart/form-data):license_provider',
-      tool: 'manage_track_license',
-      field: 'license_provider',
-      wire: 'license_provider',
-      expect: ['enum'],
-    }),
-  ),
+  {
+    op: 'POST /tracks/{track}/licenses',
+    input: 'body(multipart/form-data):license_provider',
+    tool: 'manage_track_license',
+    field: 'license_provider',
+    wire: 'license_provider',
+    expect: ['enum'],
+    apiNull: 'on create, null stores the same as leaving the field out',
+  },
+  {
+    op: 'POST /tracks/{track}/licenses/{trackLicense}',
+    input: 'body(multipart/form-data):license_provider',
+    tool: 'manage_track_license',
+    field: 'license_provider',
+    wire: 'license_provider',
+    expect: ['enum'],
+    apiNull: 'on update, null keeps the stored value, the same as leaving the field out',
+  },
   {
     op: 'POST /labels/{label}/enable-beatport',
     input: 'body(application/json):beatport_genres',
@@ -358,11 +419,71 @@ export const CONSTRAINT_BINDINGS: ConstraintBinding[] = [
       items: { value: { minimum: 1 }, reason: 'track ids are positive integers' },
     },
   },
+  ...[
+    'GET /artist-royalties/accounts',
+    'GET /artist-royalties/expenses',
+    'GET /artist-royalties/statements',
+    'GET /artist-royalties/accounts/{account}/transactions',
+  ].flatMap((op): ConstraintBinding[] => [
+    {
+      op,
+      input: 'query:page',
+      tool: 'query_artist_royalties',
+      field: 'page',
+      wire: 'page',
+      expect: ['minimum'],
+    },
+    {
+      op,
+      input: 'query:per_page',
+      tool: 'query_artist_royalties',
+      field: 'per_page',
+      wire: 'per_page',
+      expect: ['minimum', 'maximum'],
+    },
+  ]),
+  {
+    op: 'GET /artist-royalties/expenses',
+    input: 'query:filter[committed_status]',
+    tool: 'query_artist_royalties',
+    field: 'committed_status',
+    wire: 'filter[committed_status]',
+    expect: ['enum'],
+    apiNull: 'null applies no filter, the same as leaving it out',
+  },
+  {
+    op: 'POST /artist-royalties/expenses',
+    input: 'body(application/json):category',
+    tool: 'manage_artist_expense',
+    field: 'category',
+    wire: 'category',
+    expect: ['enum'],
+  },
+  {
+    op: 'POST /artist-royalties/expenses',
+    input: 'body(application/json):amount',
+    tool: 'manage_artist_expense',
+    field: 'amount',
+    wire: 'amount',
+    expect: ['minimum', 'maximum'],
+  },
+  ...['POST /artist-royalties/expenses', 'PATCH /artist-royalties/expenses/{expense}'].map(
+    (op): ConstraintBinding => ({
+      op,
+      input: 'body(application/json):artist_split_percentage',
+      tool: 'manage_artist_expense',
+      field: 'artist_split_percentage',
+      wire: 'artist_split_percentage',
+      expect: ['minimum', 'maximum'],
+    }),
+  ),
 ];
 
 /**
  * API inputs with a constraint that no tool field pins, keyed `<op> <input>`.
- * `reviewed` is a digest of the API constraint as last reviewed. `reviewedTool`
+ * `reviewed` is a digest of the API constraint as last reviewed. An input that is
+ * a union with an enum in it (known values or any text) takes `reviewedShape`
+ * instead: a digest of every branch, its types and its values. `reviewedTool`
  * is a digest of the tool side: the forwarded field's whole schema shape, or,
  * for a `not-sent` input, the tool's sorted field paths at every depth (a new
  * field may start sending it). A change on either side fails the check, which prints
@@ -376,7 +497,8 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: string;
     field?: string;
     mode: 'forwarded' | 'not-sent';
-    reviewed: string;
+    reviewed?: string;
+    reviewedShape?: string;
     reviewedTool: string;
     reason: string;
   }
@@ -395,6 +517,14 @@ export const CONSTRAINT_UNPINNED: Record<
     reviewed: 'sha256:2eef2910a3ce1244',
     reviewedTool: 'sha256:ec639a773fb855e8',
     reason: 'the summary tool sends no label filter',
+  },
+  'GET /artist-royalties/statements query:filter[type]': {
+    tool: 'query_artist_royalties',
+    mode: 'not-sent',
+    reviewed: 'sha256:fa8bce027408cb1f',
+    reviewedTool: 'sha256:a9b93e3fdd559acc',
+    reason:
+      'no caller field sends it: the statements view sends month or quarter from the period, both reviewed values; a change to the enum reopens this entry',
   },
   'GET /releases/{release}/review-documents query:view': {
     tool: 'get_release_review',
@@ -432,7 +562,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'query_financials',
     field: 'group_by',
     mode: 'forwarded',
-    reviewed: 'sha256:bbeaf472470c53fa',
+    reviewed: 'sha256:b24ff2c4ce6f2727',
     reviewedTool: 'sha256:00404e686415370f',
     reason: 'forwarded as given; the API validates it',
   },
@@ -440,7 +570,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'query_financials',
     field: 'group_by',
     mode: 'forwarded',
-    reviewed: 'sha256:bbeaf472470c53fa',
+    reviewed: 'sha256:b24ff2c4ce6f2727',
     reviewedTool: 'sha256:00404e686415370f',
     reason: 'forwarded as given; the API validates it',
   },
@@ -456,7 +586,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'query_artificial_streaming',
     field: 'filters',
     mode: 'forwarded',
-    reviewed: 'sha256:f55d7629cf316f71',
+    reviewed: 'sha256:9cc28366ec4ec94c',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `filters`; the API validates it',
   },
@@ -536,7 +666,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:3064ad7d2bb4934b',
+    reviewedShape: 'sha256:fa7807b4adbf32ad',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -584,7 +714,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:c303457edd096c3a',
+    reviewed: 'sha256:de582c568c67d45b',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -592,7 +722,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:7778f344456edb06',
+    reviewed: 'sha256:8f1094be46153134',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -608,7 +738,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:3064ad7d2bb4934b',
+    reviewedShape: 'sha256:fa7807b4adbf32ad',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -656,7 +786,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:c303457edd096c3a',
+    reviewed: 'sha256:de582c568c67d45b',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -664,7 +794,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:7778f344456edb06',
+    reviewed: 'sha256:8f1094be46153134',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -768,7 +898,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'create_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewed: 'sha256:292fb305d77a2325',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -848,7 +978,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:a1d9d2b84b2ad781',
+    reviewed: 'sha256:6a47419da59c926d',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -888,7 +1018,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:0d638d3a4cff18ce',
+    reviewed: 'sha256:3c06af64cb6a0b08',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -920,7 +1050,7 @@ export const CONSTRAINT_UNPINNED: Record<
     tool: 'update_catalog_item',
     field: 'fields',
     mode: 'forwarded',
-    reviewed: 'sha256:a6da8161afeaacf0',
+    reviewed: 'sha256:292fb305d77a2325',
     reviewedTool: 'sha256:31b84d65b2ac1f54',
     reason: 'forwarded as given in `fields`; the API validates it',
   },
@@ -1092,10 +1222,16 @@ export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'query_artificial_streaming.response_format': 'output projection',
   'query_financials.view': 'selects the endpoint',
   'query_financials.response_format': 'output projection',
+  'query_artist_royalties.view': 'selects the endpoint',
+  'manage_artist_expense.action': 'selects the request method',
   'download_statement.format': 'selects the download endpoint',
   'list_webhooks.view': 'selects which webhook read to run',
   'manage_webhook.action': 'selects the request method',
   'manage_track_license.action': 'selects the request method',
+  'add_review_issue_note.review_issue_id': {
+    reason: 'a decimal string or a safe integer, sent in the path; the API sets no range on it',
+    reviewedTool: 'sha256:c1c42907a6704a30',
+  },
   'upload_review_document.review_issue_id': {
     reason: 'a decimal string or a safe integer, sent as a string; the API sets no range on it',
     reviewedTool: 'sha256:c1c42907a6704a30',

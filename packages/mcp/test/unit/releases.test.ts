@@ -32,6 +32,7 @@ function harness(payload: unknown = { ok: true }, status = 200) {
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: false,
     toolsets: null,
   };
   return { fetchFn, ctx: { client, config } as ToolContext };
@@ -130,6 +131,116 @@ describe('get_release_review', () => {
     expect(data.data).toEqual([{ id: 4, code: 'artwork_low_res', severity: 'error' }]);
   });
 
+  it("keeps level, the request text and each note's verdict fields in the concise issues view", async () => {
+    const reason =
+      'The uploaded document could not be read. Please re-upload it as a PDF or a high-resolution image.';
+    const note = (id: number, extra: Record<string, unknown>) => ({
+      id,
+      author_role: 'customer',
+      text: 'See the attached licence.',
+      submitted_at: '2026-12-05T09:00:00+00:00',
+      ...extra,
+    });
+    const payload = {
+      data: [
+        {
+          id: '4',
+          code: 'artwork_low_res',
+          level: 'blocking',
+          requires_feedback: true,
+          custom_description: 'Please send the licence for track 2.',
+          internal_blob: 'x',
+          affected_tracks: [{ id: 501, title: 'T', mix_version: 'Original' }],
+          notes: [],
+        },
+        {
+          id: '5',
+          code: 'artwork_low_res',
+          level: 'answered',
+          requires_feedback: true,
+          custom_description: null,
+          notes: [
+            note(1, { verdict: 'rejected', awaiting_explanation: false, customer_reason: reason }),
+            note(2, { verdict: null, awaiting_explanation: true, customer_reason: reason }),
+            note(3, { verdict: null, awaiting_explanation: false, customer_reason: null }),
+          ],
+        },
+      ],
+    };
+    const { ctx } = harness(payload);
+    const r = await byName('get_release_review').handler({ release_id: 77, view: 'issues' }, ctx);
+    const data = ('data' in r ? r.data : null) as Record<string, unknown>;
+    expect(data.data).toEqual([
+      {
+        id: '4',
+        code: 'artwork_low_res',
+        level: 'blocking',
+        requires_feedback: true,
+        custom_description: 'Please send the licence for track 2.',
+        affected_tracks: [{ id: 501, title: 'T' }],
+        notes: [],
+      },
+      {
+        id: '5',
+        code: 'artwork_low_res',
+        level: 'answered',
+        requires_feedback: true,
+        custom_description: null,
+        notes: [
+          { id: 1, verdict: 'rejected', awaiting_explanation: false, customer_reason: reason },
+          { id: 2, verdict: null, awaiting_explanation: true, customer_reason: reason },
+          { id: 3, verdict: null, awaiting_explanation: false, customer_reason: null },
+        ],
+      },
+    ]);
+  });
+
+  it('keeps allow_user_note on every issue in the concise issues and quality_report views', async () => {
+    const issues = () => [
+      {
+        id: '4',
+        code: 'metadata.ai-disclosure-understated',
+        level: 'blocking',
+        requires_feedback: false,
+        allow_user_note: true,
+      },
+      {
+        id: '5',
+        code: 'artwork.low-resolution',
+        level: 'blocking',
+        requires_feedback: true,
+        allow_user_note: false,
+      },
+    ];
+    const issuesView = await byName('get_release_review').handler(
+      { release_id: 77, view: 'issues' },
+      harness({ data: issues() }).ctx,
+    );
+    const list = ('data' in issuesView ? issuesView.data : null) as {
+      data: Record<string, unknown>[];
+    };
+    expect(list.data[0]).toHaveProperty('allow_user_note', true);
+    expect(list.data[1]).toHaveProperty('allow_user_note', false);
+
+    const reportView = await byName('get_release_review').handler(
+      { release_id: 77, view: 'quality_report' },
+      harness({ data: { issues: issues() } }).ctx,
+    );
+    const report = ('data' in reportView ? reportView.data : null) as {
+      data: { issues: Record<string, unknown>[] };
+    };
+    expect(report.data.issues[0]).toHaveProperty('allow_user_note', true);
+    expect(report.data.issues[1]).toHaveProperty('allow_user_note', false);
+  });
+
+  it('get_release_review explains level', () => {
+    const desc = byName('get_release_review').description;
+    expect(desc).toMatch(
+      /`level`: blocking \(fix or answer it\), answered \(waiting on LabelGrid; do not answer again\), requires_feedback \(answer it; a note only when `allow_user_note` is true\), informational/,
+    );
+    expect(desc).not.toContain('reply with a note');
+  });
+
   it("response_format='detailed' returns the verbatim response", async () => {
     const payload = { data: [{ id: 4, internal_blob: 'kept' }] };
     const { ctx } = harness(payload);
@@ -138,6 +249,44 @@ describe('get_release_review', () => {
       ctx,
     );
     expect('data' in r && r.data).toEqual(payload);
+  });
+
+  it('the detailed quality report keeps checks_in_progress, stale and hold; the concise one does not', async () => {
+    const body = () => ({
+      data: {
+        issues: [{ id: '4', code: 'artwork.low-resolution', level: 'blocking' }],
+        report: { checks_in_progress: false, stale: false, hold: true },
+      },
+    });
+    const detailed = await byName('get_release_review').handler(
+      { release_id: 77, view: 'quality_report', response_format: 'detailed' },
+      harness(body()).ctx,
+    );
+    const full = ('data' in detailed ? detailed.data : null) as {
+      data: { issues: Record<string, unknown>[]; report: Record<string, unknown> };
+    };
+    expect(full.data.report).toEqual(body().data.report);
+    expect(full.data.issues[0]).toMatchObject({
+      id: '4',
+      code: 'artwork.low-resolution',
+      level: 'blocking',
+    });
+
+    const concise = await byName('get_release_review').handler(
+      { release_id: 77, view: 'quality_report' },
+      harness(body()).ctx,
+    );
+    const short = ('data' in concise ? concise.data : null) as {
+      data: { issues: Record<string, unknown>[]; report?: Record<string, unknown> };
+    };
+    expect(short.data.issues[0]).toMatchObject({
+      id: '4',
+      code: 'artwork.low-resolution',
+      level: 'blocking',
+    });
+    for (const key of ['checks_in_progress', 'stale', 'hold']) {
+      expect(short.data.report ?? {}).not.toHaveProperty(key);
+    }
   });
 });
 
@@ -200,6 +349,42 @@ describe('get_release_review view documents', () => {
     );
     const data = ('data' in r ? r.data : null) as Record<string, unknown>;
     expect(data.data).toEqual([row]);
+  });
+
+  it('the documents view keeps verdict, verdict_reason and track_ids of each document', async () => {
+    const { tracks: _tracks, ...rest } = doc(9, 0);
+    const row = {
+      ...rest,
+      track_ids: [1000],
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
+    };
+    const wholeRelease = {
+      ...rest,
+      id: 10,
+      whole_release: true,
+      track_ids: [],
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
+    };
+    const { ctx } = harness({ data: [row, wholeRelease], upload });
+    const r = await byName('get_release_review').handler(
+      { release_id: 55, view: 'documents' },
+      ctx,
+    );
+    const data = ('data' in r ? r.data : null) as { data: Record<string, unknown>[] };
+    expect(data.data[0]).toMatchObject({
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
+      track_ids: [1000],
+    });
+    expect(data.data[1]).toMatchObject({
+      id: 10,
+      whole_release: true,
+      track_ids: [],
+      verdict: 'insufficient',
+      verdict_reason: 'unsigned',
+    });
   });
 
   it('keeps 20 summary documents of 200 track ids each under the result limit', async () => {
@@ -611,11 +796,76 @@ describe('upload_review_document', () => {
     }
   });
 
+  it('a replay whose record was not kept says that nothing new was stored', async () => {
+    const ctx = rawCtx(
+      () =>
+        new Response(null, {
+          status: 201,
+          headers: { 'Idempotency-Response-Unavailable': 'true', 'Idempotency-Replayed': 'true' },
+        }),
+    );
+    const r = await tool().handler(
+      { release_id: 55, file_path: pdf, type: 'rights_proof', idempotency_key: KEY },
+      ctx,
+    );
+    expect(r).toStrictEqual({
+      data: {
+        stored: true,
+        record_unavailable: true,
+        release_id: 55,
+        replayed: true,
+        note: "An earlier upload with this idempotency_key was stored, but the API did not return its record; this upload stored nothing new. The document may have changed or been removed since; look for it with get_release_review view documents. If it was sent to answer a request, read the request's state with get_release_review view issues: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new idempotency_key.",
+      },
+    });
+    expect(toToolResult(r).isError).toBeUndefined();
+  });
+
+  it('a replay without a document id is UNKNOWN_OUTCOME', async () => {
+    const ctx = rawCtx(
+      () => new Response('{}', { status: 201, headers: { 'Idempotency-Replayed': 'true' } }),
+    );
+    const r = await tool().handler(
+      { release_id: 55, file_path: pdf, type: 'rights_proof', idempotency_key: KEY },
+      ctx,
+    );
+    expect('error' in r && r.error.code).toBe('UNKNOWN_OUTCOME');
+    expect(toToolResult(r).isError).toBe(true);
+  });
+
   it('describes the retry rule, a 409 idempotency_key_processing and the 30-minute check', () => {
     const desc = tool().description;
     expect(desc).toContain('Retry with the same token, key, file and arguments;');
     expect(desc).toContain('on 409 idempotency_key_processing, wait and retry (can take 15+ min).');
     expect(desc).toContain('After 30 min, check view documents first.');
+  });
+
+  it('a changed file needs a new key', () => {
+    expect(tool().description).toContain(
+      'After 30 min, check view documents first. A changed file needs a new key.',
+    );
+  });
+
+  it('a document refusal reaches the result as error.code, whatever its message', async () => {
+    const { ctx } = harness(
+      { message: 'Something unrelated went wrong.', error_code: 'DOCUMENT_ISSUE_NOT_ACCEPTING' },
+      422,
+    );
+    const r = await tool().handler(
+      {
+        release_id: 55,
+        file_path: pdf,
+        type: 'rights_proof',
+        review_issue_id: '901',
+        idempotency_key: KEY,
+      },
+      ctx,
+    );
+    const out = toToolResult(r);
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.content[0].text);
+    expect(body.error.code).toBe('DOCUMENT_ISSUE_NOT_ACCEPTING');
+    expect(body.error.message).toBe('Something unrelated went wrong.');
+    expect(body.error).not.toHaveProperty('error_code');
   });
 
   it('describes answering a request, a general upload, the retry rule and the limits', () => {
@@ -627,6 +877,17 @@ describe('upload_review_document', () => {
     expect(desc.toLowerCase()).toContain('same token, key, file and arguments');
     expect(desc).toMatch(/PDF/);
     expect(desc).toContain('20 MB');
+  });
+
+  it('upload_review_document names the source of each argument', () => {
+    const desc = tool().description;
+    expect(desc).toMatch(
+      /track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; a request with scope track is refused without them; otherwise omit only when the file covers the whole release/,
+    );
+    expect(desc).toMatch(
+      /a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit/,
+    );
+    expect(desc).toMatch(/Never drop review_issue_id to get an upload through/);
   });
 });
 
@@ -825,5 +1086,71 @@ describe('add_review_issue_note', () => {
     expect(lastInit(fetchFn).method).toBe('POST');
     expect(lastUrl(fetchFn)).toContain('/review-issues/12/notes');
     expect(lastBody(fetchFn)).toEqual({ note: 'fixed it' });
+  });
+
+  it('routes the understated AI disclosure issue to a note', () => {
+    const desc = byName('add_review_issue_note').description;
+    expect(desc).toMatch(/code metadata\.ai-disclosure-understated takes a note, never a document/);
+    expect(desc).not.toContain('DOCUMENT_ISSUE_NOT_ACCEPTING');
+  });
+
+  it('takes a note only for an issue whose allow_user_note is true, and names the id source during a hold', () => {
+    const desc = byName('add_review_issue_note').description;
+    expect(desc).toMatch(/Only if `allow_user_note` is true; else 422 ISSUE_NOTES_NOT_ALLOWED/);
+    expect(desc).toContain(
+      'comes from get_release_review view issues (view quality_report during a hold).',
+    );
+  });
+
+  it('a note refusal reaches the result as error.code, whatever its message', async () => {
+    const { ctx } = harness(
+      { message: 'Something unrelated went wrong.', error_code: 'ISSUE_NOTES_NOT_ALLOWED' },
+      422,
+    );
+    const r = await byName('add_review_issue_note').handler(
+      { review_issue_id: '5', note: 'explaining the fix here' },
+      ctx,
+    );
+    const out = toToolResult(r);
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.content[0].text);
+    expect(body.error.code).toBe('ISSUE_NOTES_NOT_ALLOWED');
+    expect(body.error.message).toBe('Something unrelated went wrong.');
+    expect(body.error).not.toHaveProperty('error_code');
+  });
+
+  it('accepts the decimal-string id the reads return, through validation and into the URL', async () => {
+    const schema = z.object(byName('add_review_issue_note').inputShape);
+    const note = 'The sample is cleared for this release.';
+    const parsed = schema.safeParse({ review_issue_id: '9007199254740993', note });
+    expect(parsed.success).toBe(true);
+    const { fetchFn, ctx } = harness();
+    await byName('add_review_issue_note').handler(
+      (parsed.data ?? {}) as Record<string, unknown>,
+      ctx,
+    );
+    const path = new URL(lastUrl(fetchFn)).pathname;
+    expect(path.endsWith('/review-issues/9007199254740993/notes')).toBe(true);
+    expect(lastBody(fetchFn)).toEqual({ note });
+    expect(schema.safeParse({ review_issue_id: 12, note }).success).toBe(true);
+    for (const bad of ['012', '1.5', '', '9012/notes', 0, -1, 1.5]) {
+      expect(schema.safeParse({ review_issue_id: bad, note }).success).toBe(false);
+    }
+  });
+
+  it('says a note call appends and how to reconcile an unobserved one', () => {
+    const tool = byName('add_review_issue_note');
+    expect(tool.description).toMatch(
+      /Each call appends a note and cannot be deduplicated: after an unobserved call, compare get_release_review view issues \(response_format detailed\) with the notes seen before it, and do not resend if unsure/,
+    );
+    expect(tool.inputShape.note.description).toBe('The note text, 10 to 2,000 characters.');
+  });
+
+  it('during a hold counts an unobserved note as in only when the issue level changed to answered', () => {
+    const desc = byName('add_review_issue_note').description;
+    expect(desc).toContain(
+      'During a hold no read lists notes: the note is in only if the issue level changed to answered after the call.',
+    );
+    expect(desc).toMatch(/do not resend if unsure\. During a hold no read lists notes/);
   });
 });

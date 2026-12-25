@@ -30,6 +30,10 @@ export type ApiError = {
   blocking_issues?: unknown;
   /** Structured validation detail passed through verbatim from the API (422). */
   errors_structured?: unknown;
+  /** The latest send-back of a refused resubmission, passed through verbatim. */
+  sendback_at?: unknown;
+  /** What each open review request still needs, passed through verbatim. */
+  requirements?: unknown;
 };
 
 /**
@@ -56,6 +60,22 @@ type RequestOpts = {
   /** A caller-supplied idempotency key; when absent a fresh UUID is generated. */
   idempotencyKey?: string;
 };
+
+type SendOpts = RequestOpts & { headers?: Record<string, string>; rawBody?: BodyInit };
+
+/**
+ * One request's result with the HTTP status (0 when no response arrived) and
+ * whether the response, success or error, was marked as a replay
+ * (`Idempotency-Replayed: true`; false when no response arrived).
+ */
+export type Exchange<T = unknown> = { result: ApiResult<T>; status: number; replayed: boolean };
+
+/**
+ * A multipart POST's result. `replayed` is present, and true, only on a success
+ * the API marked `Idempotency-Replayed: true`: an earlier request with the same
+ * key succeeded, and this one ran nothing.
+ */
+export type MultipartResult<T = unknown> = ApiResult<T> & { replayed?: true };
 
 const TOKEN_SUGGESTION =
   'Check LABELGRID_API_TOKEN — create a new token in your dashboard under Profile → API Tokens.';
@@ -102,6 +122,8 @@ type ServerErrorParts = {
   errors_structured?: unknown;
   details?: unknown;
   blocking_issues?: unknown;
+  sendback_at?: unknown;
+  requirements?: unknown;
 };
 
 /**
@@ -120,6 +142,8 @@ function extractServerError(body: unknown): ServerErrorParts {
   const errorsStructured = record.errors_structured;
   const details = record.details;
   const blockingIssues = record.blocking_issues;
+  const sentBackAt = record.sendback_at;
+  const requirements = record.requirements;
   const topLevelCode =
     typeof record.error_code === 'string'
       ? record.error_code
@@ -147,6 +171,8 @@ function extractServerError(body: unknown): ServerErrorParts {
       errors_structured: errorsStructured,
       details,
       blocking_issues: blockingIssues,
+      sendback_at: sentBackAt,
+      requirements,
     };
   }
   // Shape: { error: 'string' }
@@ -158,6 +184,8 @@ function extractServerError(body: unknown): ServerErrorParts {
       errors_structured: errorsStructured,
       details,
       blocking_issues: blockingIssues,
+      sendback_at: sentBackAt,
+      requirements,
     };
   }
   // Shapes: { message } and/or { errors } and/or top-level { code }
@@ -169,6 +197,8 @@ function extractServerError(body: unknown): ServerErrorParts {
     errors_structured: errorsStructured,
     details,
     blocking_issues: blockingIssues,
+    sendback_at: sentBackAt,
+    requirements,
   };
   // Derive a message from the first validation error when none was given.
   if (parts.message === undefined && errors !== null && typeof errors === 'object') {
@@ -201,6 +231,8 @@ function normalizeError(res: Response, body: unknown): ApiError {
     ...(server.errors !== undefined ? { errors: server.errors } : {}),
     ...(server.details !== undefined ? { details: server.details } : {}),
     ...(server.blocking_issues !== undefined ? { blocking_issues: server.blocking_issues } : {}),
+    ...(server.sendback_at !== undefined ? { sendback_at: server.sendback_at } : {}),
+    ...(server.requirements !== undefined ? { requirements: server.requirements } : {}),
     ...extra,
   });
 
@@ -390,14 +422,35 @@ export class LabelGridClient {
     };
   }
 
-  private async send<T>(
+  private async send<T>(method: string, path: string, opts: SendOpts = {}): Promise<ApiResult<T>> {
+    return (await this.exchange<T>(method, path, opts)).result;
+  }
+
+  /**
+   * Sends one request and returns its result together with the HTTP status (0
+   * when no response arrived) and whether the response, success or error,
+   * carried `Idempotency-Replayed: true`. For callers that must prove a write from its
+   * response; the verbs below return the result alone.
+   */
+  async exchange<T>(method: string, path: string, opts: SendOpts = {}): Promise<Exchange<T>> {
+    let status = 0;
+    let replayed = false;
+    const result = await this.dispatch<T>(method, path, opts, (res) => {
+      status = res.status;
+      replayed = res.headers.get('Idempotency-Replayed')?.trim().toLowerCase() === 'true';
+    });
+    return { result, status, replayed };
+  }
+
+  private async dispatch<T>(
     method: string,
     path: string,
-    opts: RequestOpts & { headers?: Record<string, string>; rawBody?: BodyInit } = {},
+    opts: SendOpts,
+    onResponse: (res: Response) => void,
   ): Promise<ApiResult<T>> {
     const url = `${this.baseUrl}${path}${buildQuery(opts.query)}`;
     const headers: Record<string, string> = { ...this.authHeaders(), ...opts.headers };
-    if (opts.idempotency) {
+    if (opts.idempotency || opts.idempotencyKey !== undefined) {
       // A caller-supplied key is used verbatim (so a caller can dedupe a retry
       // across separate tool calls); otherwise a fresh UUID is generated.
       headers['Idempotency-Key'] = opts.idempotencyKey ?? randomUUID();
@@ -438,6 +491,7 @@ export class LabelGridClient {
         },
       };
     }
+    onResponse(res);
 
     // Cheap pre-check: bound the response before reading when the length is known.
     const declaredLength = Number.parseInt(res.headers.get('Content-Length') ?? '', 10);
@@ -620,6 +674,9 @@ export class LabelGridClient {
    * symlink: a non-regular file or symlink returns FILE_NOT_FOUND, a different
    * file FILE_CHANGED, a file over the limit FILE_TOO_LARGE, all without
    * sending anything.
+   *
+   * A success the API returned again for the same idempotency key carries
+   * `replayed: true`; no other result has the field.
    */
   async postMultipart<T>(
     path: string,
@@ -632,7 +689,7 @@ export class LabelGridClient {
       maxBytes?: number;
       expectIdentity?: FileIdentity;
     },
-  ): Promise<ApiResult<T>> {
+  ): Promise<MultipartResult<T>> {
     const maxBytes = opts?.maxBytes;
     if (maxBytes !== undefined && !(Number.isSafeInteger(maxBytes) && maxBytes >= 0)) {
       return {
@@ -688,11 +745,12 @@ export class LabelGridClient {
       }
     }
     // Let fetch set the multipart Content-Type boundary; do not override it.
-    return this.send<T>('POST', path, {
+    const { result, replayed } = await this.exchange<T>('POST', path, {
       rawBody: form,
       idempotency: opts?.idempotency === true || opts?.idempotencyKey !== undefined,
       idempotencyKey: opts?.idempotencyKey,
     });
+    return replayed && 'data' in result ? { ...result, replayed: true } : result;
   }
 
   /**

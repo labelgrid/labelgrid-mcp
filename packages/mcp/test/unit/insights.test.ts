@@ -20,6 +20,7 @@ function harness(payload: unknown = { ok: true }) {
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: false,
     toolsets: null,
   };
   return { fetchFn, ctx: { client, config } as ToolContext };
@@ -289,6 +290,12 @@ describe('get_analytics_availability', () => {
     expect(desc).toContain('platform_cadence');
     expect(desc).toContain('availability');
   });
+
+  it('points get_analytics callers to it first', () => {
+    expect(byName('get_analytics_availability').description).toContain(
+      'Read it before get_analytics so an unreported section',
+    );
+  });
 });
 
 describe('get_analytics_rankings', () => {
@@ -403,6 +410,7 @@ describe('get_analytics_rankings', () => {
       setupMode: false,
       writes: true,
       fullWrites: true,
+      expenseCommits: false,
       toolsets: null,
     };
     const r = await byName('get_analytics_rankings').handler(

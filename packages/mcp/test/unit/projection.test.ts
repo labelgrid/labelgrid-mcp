@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { CONCISE_ALLOWLISTS, applyProjection, projectConcise } from '../../src/projection.js';
+import {
+  CONCISE_ALLOWLISTS,
+  RELEASE_REVIEW_FIELDS,
+  applyCatalogProjection,
+  applyProjection,
+  projectConcise,
+} from '../../src/projection.js';
 
 describe('projectConcise', () => {
   it('keeps allowlisted keys and drops everything else', () => {
@@ -223,6 +229,13 @@ describe('per-tool allowlists', () => {
     expect([...CONCISE_ALLOWLISTS.get_catalog_item]).toEqual(expected);
   });
 
+  it('declares the release review fields', () => {
+    expect(RELEASE_REVIEW_FIELDS).toEqual({
+      customer_review: ['state', 'attention_owner', 'post_approval_ask'],
+      post_approval_ask: ['issue_id', 'due_at', 'answered', 'message', 'revision', 'opened_at'],
+    });
+  });
+
   it('declares the other [proj] tool allowlists from the build contract', () => {
     expect([...CONCISE_ALLOWLISTS.get_release_review]).toEqual([
       'code',
@@ -232,6 +245,12 @@ describe('per-tool allowlists', () => {
       'requires_feedback',
       'message',
       'created_at',
+      'level',
+      'custom_description',
+      'verdict',
+      'awaiting_explanation',
+      'customer_reason',
+      'allow_user_note',
     ]);
     expect([...CONCISE_ALLOWLISTS.get_delivery_queue]).toEqual([
       'state',
@@ -344,5 +363,556 @@ describe('applyProjection', () => {
     const error = { code: 'NOT_FOUND', message: 'nope', status: 404 };
     const r = applyProjection({ error }, 'search_catalog', undefined);
     expect('error' in r && r.error).toBe(error);
+  });
+});
+
+describe('applyCatalogProjection', () => {
+  const unanswered = () => ({
+    id: 7,
+    title: 'R',
+    review_status: 'approved',
+    customer_review: {
+      state: 'approved',
+      attention_owner: 'none',
+      internal_flag: true,
+      post_approval_ask: {
+        issue_id: '9012',
+        due_at: '2026-12-28T00:00:00+00:00',
+        answered: false,
+        message: null,
+        revision: 1,
+        opened_at: '2026-12-21T00:00:00+00:00',
+        internal_ref: 'x',
+      },
+    },
+    internal_note: 'drop',
+  });
+  const unansweredProjected = {
+    id: 7,
+    title: 'R',
+    review_status: 'approved',
+    customer_review: {
+      state: 'approved',
+      attention_owner: 'none',
+      post_approval_ask: {
+        issue_id: '9012',
+        due_at: '2026-12-28T00:00:00+00:00',
+        answered: false,
+        message: null,
+        revision: 1,
+        opened_at: '2026-12-21T00:00:00+00:00',
+      },
+    },
+  };
+
+  it("keeps the documented fields of a release's customer_review on a concise get_catalog_item", () => {
+    const r = applyCatalogProjection(
+      { data: unanswered() },
+      'get_catalog_item',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({ ...unansweredProjected, _projection: 'concise' });
+  });
+
+  it('adds no keys to a request the API sends without revision and opened_at', () => {
+    const row = {
+      id: 7,
+      customer_review: {
+        state: 'approved',
+        attention_owner: 'none',
+        post_approval_ask: {
+          issue_id: '9012',
+          due_at: '2026-12-28T00:00:00+00:00',
+          answered: false,
+          message: null,
+          internal_ref: 'x',
+        },
+      },
+    };
+    const r = applyCatalogProjection({ data: row }, 'get_catalog_item', 'release', undefined);
+    const data = ('data' in r ? r.data : null) as typeof row;
+    expect(Object.keys(data.customer_review.post_approval_ask)).toEqual([
+      'issue_id',
+      'due_at',
+      'answered',
+      'message',
+    ]);
+  });
+
+  it('keeps an explicit null post_approval_ask', () => {
+    const review = { state: 'in_review', attention_owner: 'labelgrid', post_approval_ask: null };
+    const r = applyCatalogProjection(
+      { data: { id: 8, customer_review: review } },
+      'get_catalog_item',
+      'release',
+      'concise',
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 8,
+      customer_review: review,
+      _projection: 'concise',
+    });
+  });
+
+  it('keeps customer_review on every concise search_catalog release row', () => {
+    const answered = {
+      id: 9,
+      customer_review: {
+        state: 'approved',
+        attention_owner: 'none',
+        post_approval_ask: {
+          issue_id: '9013',
+          due_at: '2026-12-28T00:00:00+00:00',
+          answered: true,
+          message: 'Thank you. We are reviewing your answer.',
+        },
+      },
+    };
+    const answeredAtOpen = {
+      id: 11,
+      customer_review: {
+        state: 'approved',
+        attention_owner: 'none',
+        post_approval_ask: {
+          issue_id: '9014',
+          due_at: '2026-12-28T00:00:00+00:00',
+          answered: true,
+          message: 'Thank you. We are reviewing your answer.',
+          revision: 0,
+          opened_at: '2026-12-21T00:00:00+00:00',
+        },
+      },
+    };
+    const none = {
+      id: 10,
+      customer_review: { state: 'approved', attention_owner: 'none', post_approval_ask: null },
+    };
+    const meta = { current_page: 1, total: 4, per_page: 25 };
+    const r = applyCatalogProjection(
+      { data: { data: [unanswered(), answered, answeredAtOpen, none], meta } },
+      'search_catalog',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      data: [unansweredProjected, answered, answeredAtOpen, none],
+      meta,
+      _projection: 'concise',
+    });
+  });
+
+  it("does not print a writer's address state in the concise view", () => {
+    const r = applyCatalogProjection(
+      { data: { id: 3, ipi: '00000000000', pro: 'ASCAP', state: 'CA', city: 'Los Angeles' } },
+      'get_catalog_item',
+      'writer',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 3,
+      ipi: '00000000000',
+      pro: 'ASCAP',
+      _projection: 'concise',
+    });
+  });
+
+  it('does not treat a same-named object outside a release row as review status', () => {
+    const r = applyCatalogProjection(
+      {
+        data: {
+          id: 5,
+          title: 'T',
+          customer_review: { state: 'x' },
+          release: {
+            id: 7,
+            title: 'R',
+            customer_review: {
+              state: 'approved',
+              attention_owner: 'none',
+              post_approval_ask: null,
+            },
+          },
+        },
+      },
+      'get_catalog_item',
+      'track',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 5,
+      title: 'T',
+      customer_review: {},
+      release: { id: 7, title: 'R', customer_review: {} },
+      _projection: 'concise',
+    });
+  });
+
+  it('does not pick a customer_review nested below a release row', () => {
+    const r = applyCatalogProjection(
+      { data: { id: 7, tracks: [{ id: 5, customer_review: { state: 'x' } }] } },
+      'get_catalog_item',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      id: 7,
+      tracks: [{ id: 5, customer_review: {} }],
+      _projection: 'concise',
+    });
+  });
+
+  it('leaves a non-object customer_review to the generic walk', () => {
+    const r = applyCatalogProjection(
+      { data: { id: 7, title: 'R', customer_review: 'approved' } },
+      'get_catalog_item',
+      'release',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({ id: 7, title: 'R', _projection: 'concise' });
+  });
+
+  it('returns the verbatim response in detailed mode', () => {
+    const data = unanswered();
+    const r = applyCatalogProjection({ data }, 'get_catalog_item', 'release', 'detailed');
+    expect('data' in r && r.data).toBe(data);
+  });
+
+  it('passes errors through', () => {
+    const error = { code: 'NOT_FOUND', message: 'nope', status: 404 };
+    const r = applyCatalogProjection({ error }, 'get_catalog_item', 'release', undefined);
+    expect('error' in r && r.error).toBe(error);
+  });
+
+  describe('store rows in a concise release read', () => {
+    const meta = { current_page: 1, per_page: 2, total: 2 };
+    const offByGenre = () => ({
+      distro_outlet_id: 'store-a',
+      enabled: false,
+      rights_claim_behavior: 0,
+      exclusive_period: null,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: {
+        genre_id: 12,
+        genre_name: 'Comedy',
+        suggested_genres: [
+          { id: 3, name: 'Pop', parent: 'x' },
+          { id: 4, name: 'Dance' },
+        ],
+        internal_ref: 'drop',
+      },
+    });
+    const on = () => ({
+      distro_outlet_id: 'store-b',
+      enabled: true,
+      exclusive_period: '4',
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    });
+    const onWithReason = () => ({
+      distro_outlet_id: 'store-c',
+      enabled: true,
+      last_ineligibility_reason_code: 'spoken_word_duration_unavailable',
+      ineligibility_detail: null,
+    });
+    const offNoReason = () => ({
+      distro_outlet_id: 'store-d',
+      enabled: false,
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    });
+    const notMapped = () => ({
+      distro_outlet_id: 'store-e',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_mapped',
+      ineligibility_detail: {
+        genre_id: 31,
+        genre_name: 'Audiobook',
+        suggested_genres: [{ id: 5, name: 'Spoken' }],
+      },
+    });
+    const nullGenre = () => ({
+      distro_outlet_id: 'store-f',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: { genre_id: null, genre_name: null, suggested_genres: [] },
+    });
+
+    const offProjected = {
+      distro_outlet_id: 'store-a',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: {
+        genre_id: 12,
+        genre_name: 'Comedy',
+        suggested_genres: [
+          { id: 3, name: 'Pop' },
+          { id: 4, name: 'Dance' },
+        ],
+      },
+    };
+    const onProjected = {
+      distro_outlet_id: 'store-b',
+      enabled: true,
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    };
+    const onWithReasonProjected = {
+      distro_outlet_id: 'store-c',
+      enabled: true,
+      last_ineligibility_reason_code: 'spoken_word_duration_unavailable',
+      ineligibility_detail: null,
+    };
+    const offNoReasonProjected = {
+      distro_outlet_id: 'store-d',
+      enabled: false,
+      last_ineligibility_reason_code: null,
+      ineligibility_detail: null,
+    };
+    const notMappedProjected = {
+      distro_outlet_id: 'store-e',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_mapped',
+      ineligibility_detail: {
+        genre_id: 31,
+        genre_name: 'Audiobook',
+        suggested_genres: [{ id: 5, name: 'Spoken' }],
+      },
+    };
+    const nullGenreProjected = {
+      distro_outlet_id: 'store-f',
+      enabled: false,
+      last_ineligibility_reason_code: 'genre_not_allowed',
+      ineligibility_detail: { genre_id: null, genre_name: null, suggested_genres: [] },
+    };
+
+    /** What the generic walk alone leaves of the first two store rows. */
+    const offWalked = {
+      distro_outlet_id: 'store-a',
+      ineligibility_detail: {
+        genre_id: 12,
+        suggested_genres: [
+          { id: 3, name: 'Pop' },
+          { id: 4, name: 'Dance' },
+        ],
+      },
+    };
+    const onWalked = { distro_outlet_id: 'store-b' };
+
+    it("keeps each store row's switch, reason and genre detail on a concise get_catalog_item", () => {
+      const r = applyCatalogProjection(
+        {
+          data: {
+            id: 7,
+            title: 'R',
+            dsp_configs: [
+              offByGenre(),
+              on(),
+              onWithReason(),
+              offNoReason(),
+              notMapped(),
+              nullGenre(),
+            ],
+          },
+        },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        id: 7,
+        title: 'R',
+        dsp_configs: [
+          offProjected,
+          onProjected,
+          onWithReasonProjected,
+          offNoReasonProjected,
+          notMappedProjected,
+          nullGenreProjected,
+        ],
+        _projection: 'concise',
+      });
+    });
+
+    it("leaves each concise search_catalog release row's store rows as the generic walk leaves them", () => {
+      const r = applyCatalogProjection(
+        {
+          data: {
+            data: [
+              { id: 7, dsp_configs: [offByGenre()] },
+              { id: 8, dsp_configs: [on()] },
+            ],
+            meta,
+          },
+        },
+        'search_catalog',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        data: [
+          { id: 7, dsp_configs: [offWalked] },
+          { id: 8, dsp_configs: [onWalked] },
+        ],
+        meta,
+        _projection: 'concise',
+      });
+    });
+
+    it('keeps the store rows and the review status of one release row together', () => {
+      const r = applyCatalogProjection(
+        { data: { ...unanswered(), dsp_configs: [offByGenre()] } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        ...unansweredProjected,
+        dsp_configs: [offProjected],
+        _projection: 'concise',
+      });
+    });
+
+    it('does not pick dsp_configs nested under another row', () => {
+      const onTrack = applyCatalogProjection(
+        { data: { id: 5, title: 'T', release: { id: 7, dsp_configs: [offByGenre()] } } },
+        'get_catalog_item',
+        'track',
+        undefined,
+      );
+      expect('data' in onTrack && onTrack.data).toEqual({
+        id: 5,
+        title: 'T',
+        release: { id: 7, dsp_configs: [offWalked] },
+        _projection: 'concise',
+      });
+      const underTracks = applyCatalogProjection(
+        { data: { id: 7, tracks: [{ id: 5, dsp_configs: [offByGenre()] }] } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in underTracks && underTracks.data).toEqual({
+        id: 7,
+        tracks: [{ id: 5, dsp_configs: [offWalked] }],
+        _projection: 'concise',
+      });
+    });
+
+    it("a non-release entity's own top-level dsp_configs keeps the generic projection", () => {
+      for (const entity of ['track', 'label']) {
+        const r = applyCatalogProjection(
+          { data: { id: 5, title: 'T', dsp_configs: [offByGenre(), on()] } },
+          'get_catalog_item',
+          entity,
+          undefined,
+        );
+        expect('data' in r && r.data).toEqual({
+          id: 5,
+          title: 'T',
+          dsp_configs: [offWalked, onWalked],
+          _projection: 'concise',
+        });
+      }
+    });
+
+    it('a non-object store row stays as it is and a non-object detail is dropped', () => {
+      const r = applyCatalogProjection(
+        {
+          data: {
+            id: 7,
+            dsp_configs: [
+              'store-x',
+              { distro_outlet_id: 'store-y', enabled: false, ineligibility_detail: 'x' },
+            ],
+          },
+        },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        id: 7,
+        dsp_configs: ['store-x', { distro_outlet_id: 'store-y', enabled: false }],
+        _projection: 'concise',
+      });
+    });
+
+    it('keeps only the object items of suggested_genres and drops a suggested_genres that is not a list', () => {
+      const row = (id: string, suggested: unknown) => ({
+        distro_outlet_id: id,
+        enabled: false,
+        last_ineligibility_reason_code: 'genre_not_allowed',
+        ineligibility_detail: { genre_id: 1, genre_name: 'Comedy', suggested_genres: suggested },
+      });
+      const r = applyCatalogProjection(
+        {
+          data: {
+            id: 7,
+            dsp_configs: [
+              row('store-a', [null, 'x', 7, { id: 2, name: 'Pop', extra: 1 }]),
+              row('store-b', 'x'),
+            ],
+          },
+        },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in r && r.data).toEqual({
+        id: 7,
+        dsp_configs: [
+          {
+            distro_outlet_id: 'store-a',
+            enabled: false,
+            last_ineligibility_reason_code: 'genre_not_allowed',
+            ineligibility_detail: {
+              genre_id: 1,
+              genre_name: 'Comedy',
+              suggested_genres: [{ id: 2, name: 'Pop' }],
+            },
+          },
+          {
+            distro_outlet_id: 'store-b',
+            enabled: false,
+            last_ineligibility_reason_code: 'genre_not_allowed',
+            ineligibility_detail: { genre_id: 1, genre_name: 'Comedy' },
+          },
+        ],
+        _projection: 'concise',
+      });
+    });
+
+    it('detailed mode returns the store rows verbatim', () => {
+      const data = { id: 7, title: 'R', dsp_configs: [offByGenre(), on()] };
+      const r = applyCatalogProjection({ data }, 'get_catalog_item', 'release', 'detailed');
+      expect('data' in r && r.data).toBe(data);
+    });
+
+    it('an empty or absent dsp_configs stays as it is', () => {
+      const empty = applyCatalogProjection(
+        { data: { id: 7, dsp_configs: [] } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in empty && empty.data).toEqual({
+        id: 7,
+        dsp_configs: [],
+        _projection: 'concise',
+      });
+      const absent = applyCatalogProjection(
+        { data: { id: 7, title: 'R' } },
+        'get_catalog_item',
+        'release',
+        undefined,
+      );
+      expect('data' in absent && absent.data).toEqual({
+        id: 7,
+        title: 'R',
+        _projection: 'concise',
+      });
+      expect('data' in absent && absent.data).not.toHaveProperty('dsp_configs');
+    });
   });
 });

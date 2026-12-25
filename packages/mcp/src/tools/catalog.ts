@@ -18,12 +18,13 @@ import {
   ENTITIES,
   ENTITY_NAMES,
   type EntityName,
+  IDEMPOTENCY_KEY_PATTERN,
   REPLACEMENT_ENTITIES,
   assertAllowedExtension,
 } from '@labelgrid/core';
 import { z } from 'zod';
-import { applyProjection } from '../projection.js';
-import type { ToolDef } from './types.js';
+import { applyCatalogProjection } from '../projection.js';
+import { type ToolDef, keyedPost } from './types.js';
 
 /** Accepted image extensions for the catalog image uploads. */
 const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff'];
@@ -47,8 +48,7 @@ function fieldsBody(desc: string): z.ZodType {
 /** Optional caller-supplied idempotency key, plumbed to the Idempotency-Key header. */
 const idempotencyKey = z
   .string()
-  .min(8)
-  .max(128)
+  .regex(IDEMPOTENCY_KEY_PATTERN)
   .optional()
   .describe(
     'Release and track only (ignored for other entities): the server deduplicates by this key for 24h — reuse the SAME key when retrying an unobserved call.',
@@ -94,7 +94,7 @@ const searchCatalog: ToolDef = {
       per_page: args.per_page,
       filter: args.filters,
     });
-    return applyProjection(result, 'search_catalog', args.response_format);
+    return applyCatalogProjection(result, 'search_catalog', args.entity, args.response_format);
   },
 };
 
@@ -114,7 +114,7 @@ const getCatalogItem: ToolDef = {
   handler: async (args, { client }) => {
     const spec = ENTITIES[args.entity as EntityName];
     const result = await client.get(`${spec.path}/${args.id}`);
-    return applyProjection(result, 'get_catalog_item', args.response_format);
+    return applyCatalogProjection(result, 'get_catalog_item', args.entity, args.response_format);
   },
 };
 
@@ -138,10 +138,13 @@ const createCatalogItem: ToolDef = {
     // Only the release and track POST endpoints support idempotency keys — the
     // header is never sent for the other entities (their endpoints lack it).
     if (entity === 'release' || entity === 'track') {
-      return client.post(spec.path, args.fields, {
-        idempotency: true,
-        idempotencyKey: args.idempotency_key as string | undefined,
-      });
+      return keyedPost(
+        client,
+        spec.path,
+        args.fields,
+        args.idempotency_key as string | undefined,
+        `An earlier create with this idempotency_key succeeded, and this call created nothing new. data is the ${entity} as it was then, or null when no copy was kept. It may have been changed or deleted since: read it with get_catalog_item (entity ${entity}, id from data.id). When data is null, look for it with search_catalog (entity ${entity}) by the values you sent, and use a record only when exactly one matches. A new idempotency_key creates another ${entity}.`,
+      );
     }
     return client.post(spec.path, args.fields);
   },
@@ -154,7 +157,7 @@ const updateCatalogItem: ToolDef = {
   title: 'Update a catalog item',
   description:
     'Update a catalog entity: supply only the fields to change in `fields` (same field sets as create_catalog_item). ' +
-    'Once a release is submitted or distributed, some release and track fields are locked — changing one returns a 403 with code RELEASE_LOCKED_FIELDS naming exactly which fields cannot change.',
+    'Once a release is submitted or distributed, some release and track fields are locked — changing one returns a 403 with code RELEASE_LOCKED_FIELDS naming them.',
   inputShape: {
     entity: entityArg,
     id: idArg,
@@ -179,7 +182,7 @@ const deleteCatalogItem: ToolDef = {
     `Delete a catalog entity. The API refuses deletes that would orphan data — ${entityDoc(
       (s) => s.deleteNote,
     )}` +
-    ` \`replace_with\` — ${REPLACEMENT_ENTITY_LIST} only — is the id inheriting those credits; a 422 REPLACEMENT_UNAVAILABLE means nothing was deleted.`,
+    ` \`replace_with\` is ${REPLACEMENT_ENTITY_LIST} only; a 422 REPLACEMENT_UNAVAILABLE means nothing was deleted.`,
   inputShape: {
     entity: entityArg,
     id: idArg,

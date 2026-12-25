@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../../src/config.js';
 import { catalogTools } from '../../src/tools/catalog.js';
+import { toToolResult } from '../../src/tools/types.js';
 import type { ToolContext, ToolDef } from '../../src/tools/types.js';
 
 function harness(payload: unknown = { ok: true }) {
@@ -22,6 +23,7 @@ function harness(payload: unknown = { ok: true }) {
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: false,
     toolsets: null,
   };
   return { fetchFn, ctx: { client, config } as ToolContext };
@@ -188,6 +190,160 @@ describe('get_catalog_item', () => {
   });
 });
 
+describe('release review status in the concise catalog reads', () => {
+  const releaseRow = () => ({
+    id: 7,
+    title: 'R',
+    review_status: 'approved',
+    customer_review: {
+      state: 'approved',
+      attention_owner: 'none',
+      internal_flag: true,
+      post_approval_ask: {
+        issue_id: '9012',
+        due_at: '2026-12-28T00:00:00+00:00',
+        answered: false,
+        message: null,
+        revision: 1,
+        opened_at: '2026-12-21T00:00:00+00:00',
+        internal_ref: 'x',
+      },
+    },
+    internal_note: 'drop',
+  });
+  const reviewStatus = {
+    state: 'approved',
+    attention_owner: 'none',
+    post_approval_ask: {
+      issue_id: '9012',
+      due_at: '2026-12-28T00:00:00+00:00',
+      answered: false,
+      message: null,
+      revision: 1,
+      opened_at: '2026-12-21T00:00:00+00:00',
+    },
+  };
+
+  it('get_catalog_item on a release keeps its review status', async () => {
+    const { ctx } = harness(releaseRow());
+    const r = await byName('get_catalog_item').handler({ entity: 'release', id: 7 }, ctx);
+    const data = ('data' in r ? r.data : null) as Record<string, unknown>;
+    expect(data.customer_review).toEqual(reviewStatus);
+    expect(data).not.toHaveProperty('internal_note');
+  });
+
+  it("search_catalog on releases keeps each row's review status", async () => {
+    const { ctx } = harness({ data: [releaseRow(), { ...releaseRow(), id: 8 }] });
+    const r = await byName('search_catalog').handler({ entity: 'release' }, ctx);
+    const data = ('data' in r ? r.data : null) as { data: Array<Record<string, unknown>> };
+    expect(data.data.map((row) => row.customer_review)).toEqual([reviewStatus, reviewStatus]);
+  });
+
+  it('response_format detailed is verbatim', async () => {
+    const payload = releaseRow();
+    const { ctx } = harness(payload);
+    const r = await byName('get_catalog_item').handler(
+      { entity: 'release', id: 7, response_format: 'detailed' },
+      ctx,
+    );
+    expect('data' in r && r.data).toEqual(payload);
+  });
+
+  it("get_catalog_item on a release keeps each store row's switch and reason", async () => {
+    const { ctx } = harness({
+      ...releaseRow(),
+      dsp_configs: [
+        {
+          distro_outlet_id: 'store-a',
+          enabled: false,
+          rights_claim_behavior: 0,
+          exclusive_period: null,
+          last_ineligibility_reason_code: 'genre_not_allowed',
+          ineligibility_detail: {
+            genre_id: 12,
+            genre_name: 'Comedy',
+            suggested_genres: [
+              { id: 3, name: 'Pop', parent: 'x' },
+              { id: 4, name: 'Dance' },
+            ],
+            internal_ref: 'drop',
+          },
+        },
+        {
+          distro_outlet_id: 'store-c',
+          enabled: true,
+          last_ineligibility_reason_code: 'spoken_word_duration_unavailable',
+          ineligibility_detail: null,
+        },
+      ],
+    });
+    const r = await byName('get_catalog_item').handler({ entity: 'release', id: 7 }, ctx);
+    const data = ('data' in r ? r.data : null) as Record<string, unknown>;
+    expect(data.dsp_configs).toEqual([
+      {
+        distro_outlet_id: 'store-a',
+        enabled: false,
+        last_ineligibility_reason_code: 'genre_not_allowed',
+        ineligibility_detail: {
+          genre_id: 12,
+          genre_name: 'Comedy',
+          suggested_genres: [
+            { id: 3, name: 'Pop' },
+            { id: 4, name: 'Dance' },
+          ],
+        },
+      },
+      {
+        distro_outlet_id: 'store-c',
+        enabled: true,
+        last_ineligibility_reason_code: 'spoken_word_duration_unavailable',
+        ineligibility_detail: null,
+      },
+    ]);
+  });
+
+  it('a concise search_catalog page of 100 releases with 40 store rows each stays within the result limit', async () => {
+    const meta = { current_page: 1, per_page: 100, total: 100 };
+    const { ctx } = harness({
+      data: Array.from({ length: 100 }, (_, i) => ({
+        id: i + 1,
+        title: `Release ${i + 1}`,
+        review_status: 'draft',
+        dsp_configs: Array.from({ length: 40 }, (_, j) => ({
+          distro_outlet_id: `store-${String(j + 1).padStart(2, '0')}`,
+          enabled: true,
+          rights_claim_behavior: 0,
+          exclusive_period: null,
+          last_ineligibility_reason_code: null,
+          ineligibility_detail: null,
+        })),
+      })),
+      meta,
+    });
+    const r = await byName('search_catalog').handler({ entity: 'release' }, ctx);
+    const out = toToolResult(r);
+    expect(out.isError).toBeUndefined();
+    expect(out.content[0].text.length).toBeLessThan(300_000);
+  });
+
+  it('a writer read is unchanged', async () => {
+    const { ctx } = harness({
+      id: 3,
+      ipi: '00000000000',
+      pro: 'ASCAP',
+      state: 'CA',
+      city: 'Los Angeles',
+    });
+    const r = await byName('get_catalog_item').handler({ entity: 'writer', id: 3 }, ctx);
+    expect('data' in r && r.data).toEqual({
+      id: 3,
+      ipi: '00000000000',
+      pro: 'ASCAP',
+      _projection: 'concise',
+    });
+  });
+});
+
 describe('create_catalog_item', () => {
   for (const [entity, path] of ENTITY_PATHS) {
     it(`entity=${entity} → POST ${path} forwarding the fields object as the body`, async () => {
@@ -346,6 +502,15 @@ describe('delete_catalog_item', () => {
     expect(desc).toContain('replace_with');
     expect(desc).toContain('writer and publisher only');
     expect(desc).toContain('REPLACEMENT_UNAVAILABLE');
+  });
+
+  it('keeps what replace_with does and the locked-fields refusal', () => {
+    expect(byName('delete_catalog_item').inputShape.replace_with.description).toContain(
+      'takes over every credit',
+    );
+    expect(byName('update_catalog_item').description).toContain(
+      'returns a 403 with code RELEASE_LOCKED_FIELDS',
+    );
   });
 });
 

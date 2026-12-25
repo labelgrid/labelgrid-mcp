@@ -11,7 +11,7 @@ API, and — just as importantly — tells you **which vehicle to reach for at e
 LabelGrid ships two tools over the same API surface (both thin wrappers — every rule
 and validation lives on the server, so the two behave identically):
 
-- **`@labelgrid/mcp`** — the Model Context Protocol server. 30 consolidated tools your
+- **`@labelgrid/mcp`** — the Model Context Protocol server. 38 consolidated tools your
   AI client calls directly. Best for reasoning steps: drafting metadata, reading
   validation output, inspecting review issues.
 - **`@labelgrid/cli`** — the `labelgrid` command-line tool. The same API from a shell,
@@ -89,7 +89,8 @@ A release is created in **DRAFT** state; you add tracks to it next.
 - CLI: `labelgrid catalog create --type release --fields '<json>'` (or
   `--fields-file <path>`), optionally `--idempotency-key <key>`.
 
-Capture the returned release `id` — every later step needs it.
+Capture the returned release `id` (on a replayed create it is at `data.id`) — every later step
+needs it.
 
 ### Step 3 — Add each track
 
@@ -155,8 +156,21 @@ quality report before confirming the release.
   full-write) or `labelgrid release confirm-review <release-id>` (CLI; prompts for
   confirmation) after reviewing. Accepting the hold sends the release onward toward
   distribution — do it only on explicit user direction, never to "unstick" a workflow.
-  If confirmation returns `blocking_issues_open`, resolve each entry in `blocking_issues`
-  or add the requested customer note to that review issue, then retry confirmation.
+  If confirmation returns `blocking_issues_open`, each entry in `blocking_issues` gives
+  only an issue `id` and `code`. Read `get_release_review` with `view: 'quality_report'`
+  and `response_format: 'detailed'` (it also shows `hold`, `stale` and
+  `checks_in_progress`; `view: 'issues'` is empty during a hold) and find each blocker by
+  `id`; if one is not there, stop and report it. When its `requires_feedback` and
+  `allow_user_note` are both true and its `status` is `confirmed`, answer it with a note;
+  otherwise fix it on the release. After a fix, re-run the checks: until then the report
+  shows the findings from before the fix or none (`stale` is true) and confirmation is
+  refused. Call `run_release_checks` (`check: 'refresh_quality_report'`); if it is
+  refused, stop and report its `error.code`. Then read the report again with
+  `response_format: 'detailed'` until `checks_in_progress` and `stale` are both false.
+  The re-run can give an issue a new `id`, so find the blocker by its `code`; if no issue
+  with that `code` is listed, the fix cleared it. Read its `level` again before retrying
+  confirmation; if it is still `blocking`, stop and tell the user: never add another note
+  to retry.
 
 ### Step 7 — Distribute (final, consequential)
 
@@ -171,6 +185,55 @@ The server enforces the account's weekly submission limit.
   for a safe retry. `--yes` skips the prompt for non-interactive scripts — an agent
   passes it only when the user has explicitly instructed distributing that exact
   release, never on its own initiative.
+
+**If distribution is refused for missing proof:**
+
+- `proof_documents_required` (the tool result's `error.code`) means the release was sent
+  back and still needs proof. The error carries `sendback_at` (the latest send-back) and
+  `requirements`, one entry per request code: `issue_ids`, `missing`, `document_types`,
+  and when present `issue_code` (the `code` that `view: 'issues'` shows for that issue)
+  and `insufficient_reasons`.
+- For every id in `issue_ids`, read the issue (`get_release_review`, `view: 'issues'`):
+  its `affected_tracks` are the tracks the request is about. Then read
+  `view: 'documents'`: `upload.answerable_issues` gives, per listed request, the accepted
+  types and the `scope`. The `track_ids` on the documents in that view belong to files
+  already uploaded. Never copy them into a new upload.
+- Add NEW proof for each request, covering every track it is about. A review document:
+  `upload_review_document` with `review_issue_id`, an accepted `type`, and `track_ids`
+  for exactly the tracks the file covers. A request whose `scope` is `track` is refused
+  without `track_ids`: always list the tracks the file covers for it. For any other
+  request, leave `track_ids` out only when the file covers the whole release: a document
+  with no tracks counts for every track. If an upload without `track_ids` is refused
+  because a track link is required, the request is track-scoped: pass its tracks. A licence,
+  when `missing` lists `track_license`: `manage_track_license` with `action: 'upload'`
+  and `type` on each of those tracks (a cover also needs `original_track_link`; a track
+  holds one cover, so if one exists check `list_track_licenses` and decide with the user
+  whether to replace it before using `update`). When `missing` lists both, either
+  answers.
+- A request can be missing from `answerable_issues` although the refusal lists
+  `review_document` for it. Then use the refusal's `issue_ids` and `document_types`. If
+  that upload is refused, use the licence route when `missing` lists `track_license`;
+  otherwise report the refusal to the user. Never drop `review_issue_id` to get an
+  upload through: a general upload does not answer the request.
+- A document judged insufficient does not answer a request. `insufficient_reasons` may be
+  absent or empty; when it lists reasons (such as `unsigned` or `track_not_named`), they
+  cover every file judged insufficient for that request, not one file. Before asking the
+  user to replace a file, read `view: 'documents'` and check each file's `verdict` and
+  `verdict_reason`; ask only for the files judged insufficient, with a file that fixes
+  the reason. Uploading the same file again does not help: a copy keeps its verdict.
+  Upload a corrected or replacement file under a new `idempotency_key`; reuse a key only
+  to retry the same unchanged upload whose outcome you did not see.
+- `insufficient_reasons` also counts track licences, and no read shows a licence's
+  verdict. When it lists reasons and no document in `view: 'documents'` has `verdict`
+  `insufficient`, the file judged insufficient can be a licence on one of the request's
+  tracks or a copy of a file judged insufficient before. Do not tell the user that no
+  file was judged insufficient: give the reasons and ask for a corrected file. Replace
+  the licence when `missing` lists `track_license` (`list_track_licenses` for its id,
+  then `manage_track_license` with `action: 'update'` and the new file), or upload a
+  document of a type in `document_types`.
+- If the issue lists no affected tracks, do not pick a track. The refusal message may
+  name the tracks; show it to the user and confirm before asking for or uploading a
+  file. Never branch on the message text.
 
 ### Step 8 — Track delivery
 
@@ -197,14 +260,78 @@ Drafts are freely editable. Once a release is submitted or distributed some fiel
 changing one returns a 403 with code `RELEASE_LOCKED_FIELDS` naming exactly which fields
 cannot change.
 
+### A store row is off or gives a reason
+
+- Read the release with `get_catalog_item` (`entity: 'release'`): each `dsp_configs` row
+  has `enabled`, `last_ineligibility_reason_code` and `ineligibility_detail`. Concise
+  `search_catalog` rows carry neither `enabled` nor the code, and only part of the detail:
+  read the release itself. `enabled` and the code are independent: a row can be on and
+  still give a code, so read both.
+- A non-null `ineligibility_detail` means that store does not take the release's genre
+  (`ineligibility_detail.genre_name`; the code is for example `genre_not_allowed`).
+  `ineligibility_detail.suggested_genres` lists genres the store accepts and can be
+  empty. Changing the genre is the user's call: show the options and never pick one
+  without asking.
+- Another `last_ineligibility_reason_code` with a null detail: tell the user the code and
+  do not guess a fix. A null code gives no reason. Branch on these fields, not on any
+  text.
+
 ### Review issues after submission
 
 - MCP: `get_release_review` with `view: 'issues'` — each issue carries a `code` (see
-  `list_reference_data` `type: 'issue_definitions'`), severity, and whether it blocks
-  distribution. Explain a fix or add context with `add_review_issue_note`
-  (`review_issue_id` comes from the issues view).
+  `list_reference_data` `type: 'issue_definitions'`), severity, a `level` and
+  `allow_user_note`. Explain a fix or add context with `add_review_issue_note` on an
+  issue whose `allow_user_note` is true (`review_issue_id` is the issue's `id` from the
+  issues view, or from `view: 'quality_report'` while the release is on hold).
 - CLI: `labelgrid review issues --release <release-id>` and
   `labelgrid review note --issue <issue-id> --text "<note>"`.
+- Route on `level`: `blocking` (fix it, or answer it when it asks for an answer),
+  `answered` (your reply is in and LabelGrid acts next: do not add the same answer
+  again, even though `requires_feedback` is still true), `requires_feedback` (it needs
+  your answer), `informational`. The issue with code `metadata.ai-disclosure-understated`
+  is answered with a note saying how the audio was made, never with a document. Some
+  issues take neither a note nor a document and must be fixed on the release.
+- Answer with a note only when the issue's `allow_user_note` is true; `requires_feedback`
+  does not tell you that. A note to an issue with `allow_user_note: false` is refused
+  (`ISSUE_NOTES_NOT_ALLOWED`): fix it on the release, or upload a document when
+  `view: 'documents'` lists the issue in `answerable_issues`. If `upload_review_document`
+  is refused with `DOCUMENT_ISSUE_NOT_ACCEPTING`, read the same issue again by its `id`
+  before switching to a note, and switch only if it shows `allow_user_note: true`,
+  `status` `confirmed` and a `level` other than `answered`. If `allow_user_note` is
+  missing from the read, read it again; if it is still missing, stop and tell the user.
+  A note never replaces proof that a `requirements` entry or `answerable_issues` still
+  asks for, and the proof-of-rights checks below still apply. Branch on the tool result's
+  `error.code` (it carries the API's `error_code`) and `allow_user_note`, never on the
+  message; with the CLI, pass `--json` to read a refusal as JSON.
+- Notes carry `verdict`, `awaiting_explanation` and `customer_reason`. A null `verdict`
+  with `awaiting_explanation: true` is a decision whose explanation is pending.
+- A note is 10 to 2,000 characters and every call appends one. After a call whose
+  outcome you did not see, read the issue with `response_format: 'detailed'` and compare
+  with the note ids and text you saw before the call. If you cannot tell whether your
+  note is there (an older note with the same text, or other new notes), report it as
+  unresolved and do not resend. While the release is on hold no read lists notes
+  (`view: 'issues'` is empty and the quality report carries none), so an empty read does
+  not mean the note is missing: the note is in only if the issue's `level` was not
+  `answered` before the call and is `answered` after it; otherwise report it as
+  unresolved and do not resend.
+- Proof of rights on an approved release: `customer_review.post_approval_ask` on the
+  release (`issue_id`, `due_at`, `answered`, and where the API sends them `revision` and
+  `opened_at`). `attention_owner` stays `none`, so check the field itself, also when you
+  found the issue in `view: 'issues'`. When you show the request to the user, note its
+  `issue_id`, `revision` and `opened_at`: a higher `revision` is an amended request,
+  another `opened_at` is a new one. Before any write: read the release again and require
+  a non-null `post_approval_ask`; read `view: 'issues'` and require the issue with that
+  id to have `status` `confirmed`; read its `custom_description` and check it still says
+  what the user approved. If the request is closed, its text changed, or one of the
+  three noted values changed, appeared or is gone, stop and tell the user. The request
+  can list several numbered items (files to upload, questions to answer in a note): do
+  each one that is not done yet. After an amendment, do not send again what you already
+  sent for an earlier item; if you cannot tell which items are done, ask the user.
+  `answered: true` does not mean every item is done, and a later item can be added.
+  Where `revision` is present, an amendment raises it and returns `answered` to `false`;
+  a request amended before the API sent `revision` can still show `answered: true`.
+  Where it is absent, `answered` can stay `true` after an item is added: compare the
+  text. A document for a later item or a later request needs a new `idempotency_key`.
 
 ### Taking a release down
 

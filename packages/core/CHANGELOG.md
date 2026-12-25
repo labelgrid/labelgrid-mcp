@@ -10,6 +10,52 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+### Added
+
+- `LabelGridClient.exchange()`: sends one request and returns its result with
+  the HTTP status (0 when no response arrived) and whether the response,
+  success or error, carried `Idempotency-Replayed: true`. The verbs return the same results as before.
+- Artist royalties helpers: the expense categories and editable fields, checks
+  for an account number, a statement period, an expense id, a release
+  reference, an expense date and an idempotency key, the endpoint path
+  builders, `withAccessHint` (a 401 becomes `UNAUTHORIZED` with advice that
+  covers a plan without Artist Royalties and a refused token), and
+  `createArtistExpense`, `updateArtistExpense`, `commitArtistExpense` and
+  `deleteArtistExpense`, each done only when its response shows the write, and
+  otherwise `UNKNOWN_OUTCOME` saying what to read before acting again. A
+  create is done only on a 201 whose uncommitted record shows every field sent
+  and no account or release that was not sent; an edit only on a 200 whose
+  uncommitted record shows every field sent, a cleared account or release
+  included. A date sent is shown only by a record dated that day, alone or
+  followed by a time of day. The writes send only the editable fields, refuse
+  an empty edit, an expense id that is not a positive integer, a date that is
+  not `YYYY-MM-DD` or a create without a valid idempotency key, without a
+  request, and report a request that throws as `UNKNOWN_OUTCOME`. A lost
+  create, and a create answered while the first request is still running, say
+  to look for it among committed and uncommitted expenses first, and only when
+  it is not listed, within 24 hours of the first request made with that key,
+  to send it again with the same idempotency key, fields and token.
+  `hasAtMostTwoDecimals` checks an artist split.
+- `exchange()` sends an `idempotencyKey` given without `idempotency: true`.
+- `maskValues`, `maskDeep` and `maskFields`.
+
+### Changed
+
+- A refused request keeps `sendback_at` and `requirements` on the error when
+  the API sends them, passed through verbatim.
+- A failed upload to storage logs a fixed reason (a known network code,
+  `timeout`, `aborted` or `network error`), never text from the error.
+
+### Fixed
+
+- parseTimeoutMs rejects a value above 2147483647 ms, the largest delay Node's
+  timers accept.
+- `postMultipart` marks a success the API returned again for the same
+  idempotency key with `replayed: true` (type `MultipartResult`). Other results
+  are unchanged.
+
 ## [0.4.1] - 2026-12-01
 
 ### Added
