@@ -202,6 +202,10 @@ export const SERVED_BY: Record<
     selectors: { 'query:account_id': 'path:account' },
     reviewed: 'sha256:2362b49424c21d37',
   },
+  'PATCH /releases/{release}/landing-config': {
+    op: 'PUT /releases/{release}/landing-config',
+    reviewed: 'sha256:c2808b1cff7df069',
+  },
 };
 
 /**
