@@ -200,7 +200,7 @@ export const SERVED_BY: Record<
   'GET /artist-royalties/transactions': {
     op: 'GET /artist-royalties/accounts/{account}/transactions',
     selectors: { 'query:account_id': 'path:account' },
-    reviewed: 'sha256:626d270bc440c66b',
+    reviewed: 'sha256:2362b49424c21d37',
   },
 };
 
