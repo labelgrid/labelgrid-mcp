@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `get_delivery_queue` and `get_release_review` accept a release's `public_id`
+  (ULID) as well as its numeric `id` in `release_id`. Responses are unchanged.
+- `manage_release_links` accepts either identifier in `release_id` to create
+  or reuse a short URL and to update the landing page configuration.
+- In the `flags` view of `query_artificial_streaming`, `filters.release_id`
+  accepts a release ULID or numeric ID.
+
 ## [0.10.1] - 2026-12-01
 
 ### Changed

@@ -112,6 +112,23 @@ describe('get_release_review', () => {
     expect(lastUrl(fetchFn)).toContain('/releases/33/quality-report');
   });
 
+  it.each([
+    ['issues', '/review-issues?release_id=01ARZ3NDEKTSV4RRFFQ69G5FAV'],
+    ['quality_report', '/releases/01ARZ3NDEKTSV4RRFFQ69G5FAV/quality-report'],
+    ['documents', '/releases/01ARZ3NDEKTSV4RRFFQ69G5FAV/review-documents?view=summary'],
+    ['document_download', '/releases/01ARZ3NDEKTSV4RRFFQ69G5FAV/review-documents/42/download'],
+  ])('passes the public release ID unchanged for %s', async (view, path) => {
+    const tool = byName('get_release_review');
+    const args = z.object(tool.inputShape).parse({
+      release_id: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+      view,
+      review_document_id: view === 'document_download' ? 42 : undefined,
+    });
+    const { fetchFn, ctx } = harness({ data: [] });
+    await tool.handler(args, ctx);
+    expect(lastUrl(fetchFn)).toBe(`https://api.example.test/api/public${path}`);
+  });
+
   it('carries the Preflight QC add-on 403 caveat in the description', () => {
     const desc = byName('get_release_review').description;
     expect(desc).toContain('optional add-on');
@@ -654,13 +671,34 @@ describe('get_delivery_queue', () => {
     expect(schema.safeParse({ release_id: 21, status: 'complete' }).success).toBe(false);
   });
 
-  it('→ GET /releases/{id}/delivery-status with no raw queue query', async () => {
+  it.each([
+    21,
+    '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    '01arz3ndektsv4rrffq69g5fav',
+    '00000000000000000000000021',
+  ])('passes release identifier %s unchanged to delivery status', async (releaseId) => {
+    const tool = byName('get_delivery_queue');
+    const args = z.object(tool.inputShape).parse({ release_id: releaseId });
     const { fetchFn, ctx } = harness();
-    await byName('get_delivery_queue').handler({ release_id: 21 }, ctx);
-    const url = lastUrl(fetchFn);
-    expect(url).toContain('/releases/21/delivery-status');
-    expect(url).not.toContain('/queues/distro');
-    expect(url).not.toContain('?');
+    await tool.handler(args, ctx);
+    expect(lastUrl(fetchFn)).toBe(
+      `https://api.example.test/api/public/releases/${releaseId}/delivery-status`,
+    );
+  });
+
+  it('rejects invalid IDs before requesting delivery status', () => {
+    const schema = z.object(byName('get_delivery_queue').inputShape);
+    for (const invalid of [
+      0,
+      -1,
+      1.5,
+      '21e0',
+      '21/other',
+      '81ARZ3NDEKTSV4RRFFQ69G5FAV',
+      '01ARZ3NDEKTSV4RRFFQ69G5FAI',
+    ]) {
+      expect(schema.safeParse({ release_id: invalid }).success).toBe(false);
+    }
   });
 
   it('projects the shared canonical fixture without changing its semantics', async () => {
@@ -774,20 +812,22 @@ describe('run_release_checks', () => {
 });
 
 describe('manage_release_links', () => {
-  it('action=update_landing_config → PUT /releases/{id}/landing-config with config as the body', async () => {
-    const { fetchFn, ctx } = harness();
-    await byName('manage_release_links').handler(
-      {
-        release_id: 5,
+  it.each([5, '01ARZ3NDEKTSV4RRFFQ69G5FAV'])(
+    'puts only the config in the landing-config body for release %s',
+    async (releaseId) => {
+      const tool = byName('manage_release_links');
+      const args = z.object(tool.inputShape).parse({
+        release_id: releaseId,
         action: 'update_landing_config',
         config: { config_mode: 'custom', actions: [{ type: 'link' }] },
-      },
-      ctx,
-    );
-    expect(lastInit(fetchFn).method).toBe('PUT');
-    expect(lastUrl(fetchFn)).toContain('/releases/5/landing-config');
-    expect(lastBody(fetchFn)).toEqual({ config_mode: 'custom', actions: [{ type: 'link' }] });
-  });
+      });
+      const { fetchFn, ctx } = harness();
+      await tool.handler(args, ctx);
+      expect(lastInit(fetchFn).method).toBe('PUT');
+      expect(lastUrl(fetchFn)).toContain(`/releases/${releaseId}/landing-config`);
+      expect(lastBody(fetchFn)).toEqual({ config_mode: 'custom', actions: [{ type: 'link' }] });
+    },
+  );
 
   it('action=update_landing_config without config → INVALID_SELECTOR naming config, no HTTP call', async () => {
     const { fetchFn, ctx } = harness();
@@ -800,16 +840,30 @@ describe('manage_release_links', () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
-  it('action=create_short_url → POST /releases/short-url with release_id body', async () => {
-    const { fetchFn, ctx } = harness();
-    await byName('manage_release_links').handler(
-      { release_id: 5, action: 'create_short_url' },
-      ctx,
-    );
-    expect(lastInit(fetchFn).method).toBe('POST');
-    expect(lastUrl(fetchFn)).toContain('/releases/short-url');
-    expect(lastBody(fetchFn)).toEqual({ release_id: 5 });
-  });
+  it.each([5, '01ARZ3NDEKTSV4RRFFQ69G5FAV', '00000000000000000000000005'])(
+    'posts release_id %s unchanged to the short-url endpoint',
+    async (releaseId) => {
+      const tool = byName('manage_release_links');
+      const args = z.object(tool.inputShape).parse({
+        release_id: releaseId,
+        action: 'create_short_url',
+      });
+      const { fetchFn, ctx } = harness();
+      await tool.handler(args, ctx);
+      expect(lastInit(fetchFn).method).toBe('POST');
+      expect(lastUrl(fetchFn)).toContain('/releases/short-url');
+      expect(lastBody(fetchFn)).toEqual({ release_id: releaseId });
+    },
+  );
+
+  it.each([0, -1, 1.5, '5', 'not-a-release', '01ARZ3NDEKTSV4RRFFQ69G5FAI'])(
+    'rejects invalid release_id %s',
+    (releaseId) => {
+      const schema = z.object(byName('manage_release_links').inputShape);
+      const result = schema.safeParse({ release_id: releaseId, action: 'create_short_url' });
+      expect(result.success).toBe(false);
+    },
+  );
 
   it('carries the v2 action-list caveat in the description', () => {
     const desc = byName('manage_release_links').description;

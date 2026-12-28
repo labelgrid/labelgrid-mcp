@@ -104,8 +104,12 @@ labelgrid catalog search --type release --filter label_id=123 --per-page 20
 
 `validate <id>` (safe, repeatable), `distribute <id>` (final, confirmed), `takedown <id>` (final, confirmed), `confirm-review <id>` (final, confirmed), `landing-config <id>`, `short-url <id>`
 
+`short-url` accepts a release's `public_id` (ULID) or positive numeric `id`.
+Both return the same short URL for the same release.
+
 ```bash
 labelgrid release validate 456
+labelgrid release short-url 01ARZ3NDEKTSV4RRFFQ69G5FAV
 ```
 
 ### `track` — alias guidance

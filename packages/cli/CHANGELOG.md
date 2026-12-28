@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `labelgrid release short-url <id>` accepts a release's `public_id` (ULID)
+  as well as its numeric `id`. The CLI sends ULIDs as strings even when they
+  contain only digits.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

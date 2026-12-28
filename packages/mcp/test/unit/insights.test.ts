@@ -449,6 +449,18 @@ describe('query_artificial_streaming', () => {
     expect(url).toContain('filter[detected_from]=2026-06-01');
   });
 
+  it('preserves a digits-only release ULID in the flags query', async () => {
+    const { fetchFn, ctx } = harness();
+    const tool = byName('query_artificial_streaming');
+    const reference = '00000000000000000000000009';
+    const args = z.object(tool.inputShape).parse({
+      view: 'flags',
+      filters: { release_id: reference },
+    });
+    await tool.handler(args, ctx);
+    expect(lastUrl(fetchFn)).toContain(`filter[release_id]=${reference}`);
+  });
+
   it('view=flag_detail → GET /stream-radar/flags/{flag_id}', async () => {
     const { fetchFn, ctx } = harness();
     await byName('query_artificial_streaming').handler({ view: 'flag_detail', flag_id: 55 }, ctx);
