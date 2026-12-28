@@ -72,7 +72,7 @@ describe('release lifecycle commands', () => {
     'short-url rejects invalid or unsafe release id %s before sending',
     async (id) => {
       const result = await run(['release', 'short-url', id]);
-      expect(result.code).not.toBe(0);
+      expect(result.code).toBe(2);
       expect(result.stderr).toContain('ULID');
       expect(result.calls).toHaveLength(0);
     },
