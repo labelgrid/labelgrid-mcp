@@ -575,7 +575,8 @@ export class LabelGridClient {
    * Sends one request and returns its result together with the HTTP status (0
    * when no response arrived) and whether the response, success or error,
    * carried `Idempotency-Replayed: true`, and its `ETag` when it had one. For
-   * callers that must prove a write from its response or make one conditional; the verbs below return the result alone.
+   * callers that must prove a write from its response or make one conditional;
+   * the verbs below return the result alone.
    */
   async exchange<T>(method: string, path: string, opts: SendOpts = {}): Promise<Exchange<T>> {
     let status = 0;

@@ -83,10 +83,10 @@ function ar(...args: string[]): string[] {
   return ['artist-royalties', ...args];
 }
 
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, etag?: string): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(etag ? { ETag: etag } : {}) },
   });
 }
 
@@ -1685,7 +1685,7 @@ describe('artist-royalties commit-expense', () => {
           stderr,
           readLine,
           fetch: (_url, init) => {
-            if (init.method !== 'PATCH') return json(EXPENSE);
+            if (init.method !== 'PATCH') return json(EXPENSE, 200, ETAG);
             patches++;
             return json({ ...EXPENSE, committed: true });
           },
@@ -1943,7 +1943,7 @@ describe('artist-royalties commit-expense', () => {
         stdout = io.stdout;
         return init.method === 'PATCH'
           ? json({ ...EXPENSE, committed: true, amount: 500 })
-          : json(EXPENSE);
+          : json(EXPENSE, 200, ETAG);
       },
     });
     expect(r.code).toBe(1);
@@ -2122,7 +2122,7 @@ describe('artist-royalties commit-expense', () => {
       fetch: (_url, init) =>
         init.method === 'PATCH'
           ? json({ ...EXPENSE, committed: true, amount: 500 })
-          : json(EXPENSE),
+          : json(EXPENSE, 200, ETAG),
     });
     expect(r.code).toBe(1);
     const out = JSON.parse(r.stdout);

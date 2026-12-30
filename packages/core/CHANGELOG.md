@@ -10,6 +10,24 @@ server and CLI — there are no API-stability promises before 1.0.
 
 ## [Unreleased]
 
+### Added
+
+- `updateArtistExpense`, `commitArtistExpense` and `deleteArtistExpense` take
+  an optional precondition, the `ETag` of an earlier read, and send it
+  unchanged as `If-Match`. When the expense no longer matches, the API writes
+  nothing and the result is `PRECONDITION_FAILED`, saying to read the expense
+  and decide again. A malformed or missing tag in a precondition is refused
+  without a request. The tag covers the expense's own record, not the artists
+  or royalty splits of its release.
+- `readArtistExpense` reads one expense with the `ETag` of that same response;
+  `withExpenseEtag` puts it beside the record's fields. `exchange()` returns
+  the response's `ETag` as `etag`.
+
+### Changed
+
+- After an unclear commit or delete, the advice no longer says that a committed
+  or missing expense proves that this request did it.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added
