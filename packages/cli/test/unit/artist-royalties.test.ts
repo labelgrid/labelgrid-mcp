@@ -1340,7 +1340,7 @@ describe('artist-royalties commit-expense', () => {
     expect(confirmed.calls[2].args).toStrictEqual([
       'PATCH',
       EXPENSE_PATH,
-      { body: { commit: true }, headers: { 'If-Match': ETAG } },
+      { body: { commit: true }, headers: { 'If-Match': ETAG }, redirect: 'manual' },
     ]);
 
     const yes = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
@@ -1349,7 +1349,11 @@ describe('artist-royalties commit-expense', () => {
     expect(yes.code).toBe(0);
     expect(yes.calls).toHaveLength(1);
     expect(yes.calls[0].method).toBe('exchange');
-    expect(yes.calls[0].args).toStrictEqual(['PATCH', EXPENSE_PATH, { body: { commit: true } }]);
+    expect(yes.calls[0].args).toStrictEqual([
+      'PATCH',
+      EXPENSE_PATH,
+      { body: { commit: true }, redirect: 'manual' },
+    ]);
   });
 
   it('commit-expense is tied to the first read: another tag on the second stops it', async () => {
