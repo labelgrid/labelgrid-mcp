@@ -640,7 +640,10 @@ describe('manage_artist_expense', () => {
   it('an update the response does not show is UNKNOWN_OUTCOME', async () => {
     const { ctx } = harness(() => raw(200, expenseText()));
     const error = errorOf(
-      await manage.handler({ action: 'update', expense_id: EXPENSE_ID, etag: ETAG, amount: 500 }, ctx),
+      await manage.handler(
+        { action: 'update', expense_id: EXPENSE_ID, etag: ETAG, amount: 500 },
+        ctx,
+      ),
     );
     expect(error.code).toBe('UNKNOWN_OUTCOME');
     expect(error.message).toContain('amount');
@@ -650,7 +653,9 @@ describe('manage_artist_expense', () => {
   it('delete → DELETE; a 204 is done; a 200 with a body is UNKNOWN_OUTCOME; a 422 passes through', async () => {
     const ok = harness(() => new Response(null, { status: 204 }));
     expect(
-      dataOf(await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, ok.ctx)),
+      dataOf(
+        await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, ok.ctx),
+      ),
     ).toEqual({
       deleted: true,
       expense_id: EXPENSE_ID,
@@ -658,13 +663,18 @@ describe('manage_artist_expense', () => {
     expect(ok.calls[0].init.method).toBe('DELETE');
     const body = harness(() => raw(200, '{"deleted":true}'));
     expect(
-      errorOf(await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, body.ctx)).code,
+      errorOf(
+        await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, body.ctx),
+      ).code,
     ).toBe('UNKNOWN_OUTCOME');
     const refusedDelete = harness(() =>
       raw(422, '{"message":"Committed expenses cannot be deleted."}'),
     );
     const error = errorOf(
-      await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, refusedDelete.ctx),
+      await manage.handler(
+        { action: 'delete', expense_id: EXPENSE_ID, etag: ETAG },
+        refusedDelete.ctx,
+      ),
     );
     expect(error.code).toBe('VALIDATION_FAILED');
   });

@@ -126,11 +126,7 @@ export function hasAtMostTwoDecimals(value: number): boolean {
 
 /** The one client method the single-expense read and the writes use. */
 export type ExchangeClient = {
-  exchange<T>(
-    method: string,
-    path: string,
-    opts?: ExchangeOpts,
-  ): Promise<Exchange<T>>;
+  exchange<T>(method: string, path: string, opts?: ExchangeOpts): Promise<Exchange<T>>;
 };
 
 type ExchangeOpts = {
