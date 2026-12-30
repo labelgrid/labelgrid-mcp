@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_catalog_item` now accepts a release's `public_id` (ULID) from `search_catalog`
+  as well as its numeric `id`. Other catalog entities, updates and deletes still require numeric IDs.
+
 ## [0.12.0] - 2026-12-30
 
 ### Added
