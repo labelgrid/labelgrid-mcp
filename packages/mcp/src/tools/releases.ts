@@ -16,6 +16,9 @@ import { applyProjection } from '../projection.js';
 import type { ToolDef } from './types.js';
 
 const releaseId = z.number().int().positive().describe('The release id.');
+const releaseRef = z
+  .union([releaseId, z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$/)])
+  .describe('The release public_id (ULID) or numeric id.');
 
 const responseFormat = z
   .enum(['concise', 'detailed'])
@@ -84,14 +87,14 @@ const getReleaseReview: ToolDef = {
   gate: 'read',
   title: 'Get release review results',
   description:
-    "Read a release's review. Pick ONE `view`: " +
-    '`issues`: review issues, each with a code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (answer it; a note only when `allow_user_note` is true), informational. ' +
-    '`quality_report`: the Preflight QC report to check before confirming distribution (an optional add-on; 403 without it). ' +
-    '`documents`: review documents and the requests an upload can answer. ' +
-    '`document_download`: a temporary link for `review_document_id`, fetched without the LabelGrid token. ' +
-    '`response_format` applies to issues and quality_report only.',
+    'Read a release review by `public_id` (ULID) or numeric ID. Pick one `view`: ' +
+    '`issues`: code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (answer it; a note only when `allow_user_note` is true), informational. ' +
+    '`quality_report`: check Preflight QC before distribution (optional add-on, 403 without it). ' +
+    '`documents`: files and requests an upload can answer. ' +
+    '`document_download`: get a temporary link for `review_document_id`. Download the file without the LabelGrid token. ' +
+    '`response_format`: issues and quality_report only.',
   inputShape: {
-    release_id: releaseId,
+    release_id: releaseRef,
     view: z
       .enum(['issues', 'quality_report', 'documents', 'document_download'])
       .describe('Which review read.'),
@@ -136,9 +139,9 @@ const getDeliveryQueue: ToolDef = {
   gate: 'read',
   title: 'Get release delivery status',
   description:
-    "Read a release's canonical delivery status: its overall state, current and historical delivery predicates, and one current state per outlet. Each outlet also reports its latest completed work (`latest_success`) and whether the release is live there (`currently_live`). The API owns all queue-history interpretation. A release outside your account is indistinguishable from an unknown release (`RELEASE_NOT_ACCESSIBLE`).",
+    'Get delivery status by `public_id` (ULID) or numeric ID: overall state, plus current state, `latest_success` and `currently_live` per outlet. Unknown and out-of-account releases both return `RELEASE_NOT_ACCESSIBLE`.',
   inputShape: {
-    release_id: releaseId,
+    release_id: releaseRef,
     response_format: responseFormat,
   },
   annotations: { readOnlyHint: true },
@@ -228,16 +231,16 @@ const manageReleaseLinks: ToolDef = {
   gate: 'safe_write',
   title: 'Manage a release smart link',
   description:
-    "Manage a release's smart-link landing page. Pick ONE `action`: " +
-    '`update_landing_config` replaces the configuration with `config` (required) — `config.actions` uses the v2 action-list contract (one entry per call-to-action); other keys: links_page_enabled, config_mode, page_style, custom_cta_text, custom_description, pre_order_links. ' +
-    '`create_short_url` creates (or returns the existing) short URL for the landing page — safe to repeat.',
+    'Use a release `public_id` (ULID) or numeric ID. `update_landing_config` replaces settings with `config`. ' +
+    '`config.actions`: v2 action-list, one entry per call-to-action. Other keys: links_page_enabled, config_mode, page_style, custom_cta_text, custom_description, pre_order_links. ' +
+    '`create_short_url` creates or reuses the short URL for the landing page. Safe to repeat.',
   inputShape: {
-    release_id: releaseId,
+    release_id: releaseRef,
     action: z.enum(['update_landing_config', 'create_short_url']).describe('Which action.'),
     config: z
       .record(z.string(), z.unknown())
       .optional()
-      .describe('The landing-page configuration to set (required for update_landing_config).'),
+      .describe('Required for update_landing_config.'),
   },
   annotations: {},
   handler: (args, { client }) => {

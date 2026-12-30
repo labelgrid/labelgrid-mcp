@@ -11,6 +11,15 @@ import type { GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
 import { refuseBlankKey, runApi, runKeyedPost } from '../run.js';
 
+function shortUrlReleaseId(cmd: Command, id: string): string | number {
+  if (/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i.test(id)) return id;
+  const numericId = Number(id);
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(numericId) || numericId < 1) {
+    cmd.error('Pass a release public_id (ULID) or a positive, safe integer id.');
+  }
+  return numericId;
+}
+
 export function registerRelease(program: Command, resolved: Resolved): void {
   const release = program
     .command('release')
@@ -84,9 +93,10 @@ export function registerRelease(program: Command, resolved: Resolved): void {
 
   release
     .command('short-url <id>')
-    .description('Create (or return the existing) smart-link short URL')
+    .description('Create or reuse a smart-link short URL by release public_id (ULID) or numeric id')
     .action(async (id: string, _opts: unknown, cmd: Command) => {
+      const releaseId = shortUrlReleaseId(cmd, id);
       const ctx = buildContext(resolved, cmd.optsWithGlobals<GlobalOpts>());
-      await runApi(ctx, ctx.client.post('/releases/short-url', { release_id: Number(id) }));
+      await runApi(ctx, ctx.client.post('/releases/short-url', { release_id: releaseId }));
     });
 }

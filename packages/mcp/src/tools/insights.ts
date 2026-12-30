@@ -230,11 +230,11 @@ const queryArtificialStreaming: ToolDef = {
   gate: 'read',
   title: 'Query artificial-streaming data',
   description:
-    'Artificial-streaming (streaming-integrity) reads. Pick ONE `view`: ' +
-    '`flags` — Stream Radar early-warning flags, paginated (`filters`: status, severity, dsp, isrc, release_id, detected_from/detected_to). Stream Radar is an optional add-on (403 without it). ' +
-    '`flag_detail` — one flag by `flag_id`. ' +
-    '`records` — reported artificial-streaming records, cursor-paginated; the detail behind any artificial-streaming fee (`filters`: dsp, start_date/end_date, release_id, isrc). ' +
-    '`fee_breakdown` — per-release fee breakdown for one `period` (YYYY-MM). ' +
+    'Pick one `view`: `flags` lists Stream Radar warnings by page (optional add-on, 403 without it). ' +
+    '`filters`: status, severity, dsp, isrc, release_id (ULID or numeric ID), detected_from/detected_to. ' +
+    '`flag_detail`: one flag by `flag_id`. ' +
+    '`records`: reported streams behind fees (cursor, `filters`: dsp, start_date/end_date, numeric release_id, isrc). ' +
+    '`fee_breakdown`: fees by release for `period` (YYYY-MM). ' +
     "response_format:'detailed' returns the verbatim API response.",
   inputShape: {
     view: z

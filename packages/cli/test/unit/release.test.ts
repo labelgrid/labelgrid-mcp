@@ -91,13 +91,27 @@ describe('release lifecycle commands', () => {
     expect(r.calls).toEqual([{ method: 'get', args: ['/releases/12/landing-config', undefined] }]);
   });
 
-  it('short-url posts the release id to the short-url endpoint', async () => {
-    const r = await run(['release', 'short-url', '12']);
-    expect(r.code).toBe(0);
-    expect(r.calls).toEqual([
-      { method: 'post', args: ['/releases/short-url', { release_id: 12 }, undefined] },
+  it.each([
+    ['12', 12],
+    ['01ARZ3NDEKTSV4RRFFQ69G5FAV', '01ARZ3NDEKTSV4RRFFQ69G5FAV'],
+    ['00000000000000000000000012', '00000000000000000000000012'],
+  ] as const)('short-url posts %s without changing its identifier type', async (id, expected) => {
+    const result = await run(['release', 'short-url', id]);
+    expect(result.code).toBe(0);
+    expect(result.calls).toEqual([
+      { method: 'post', args: ['/releases/short-url', { release_id: expected }, undefined] },
     ]);
   });
+
+  it.each(['0', '1.5', '1e3', '9007199254740993', '81ARZ3NDEKTSV4RRFFQ69G5FAV'])(
+    'short-url rejects invalid or unsafe release id %s before sending',
+    async (id) => {
+      const result = await run(['release', 'short-url', id]);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('ULID');
+      expect(result.calls).toHaveLength(0);
+    },
+  );
 });
 
 describe('a repeated distribute', () => {

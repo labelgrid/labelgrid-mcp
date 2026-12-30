@@ -1213,10 +1213,22 @@ export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'get_asset.parent': 'selects the asset endpoint',
   'get_asset.mode': 'selects the asset endpoint',
   'get_release_review.view': 'selects which review read to run',
+  'get_release_review.release_id': {
+    reason: 'accepts a positive integer or a release ULID for all four review reads',
+    reviewedTool: 'sha256:0496e4e742f5ea2b',
+  },
   'get_release_review.response_format': 'output projection',
+  'get_delivery_queue.release_id': {
+    reason: 'accepts a positive integer or a release ULID in the delivery status path',
+    reviewedTool: 'sha256:0496e4e742f5ea2b',
+  },
   'get_delivery_queue.response_format': 'output projection',
   'run_release_checks.check': 'selects which check endpoint to call',
   'manage_release_links.action': 'selects the request method',
+  'manage_release_links.release_id': {
+    reason: 'accepts a positive integer or a release ULID for both smart-link actions',
+    reviewedTool: 'sha256:0496e4e742f5ea2b',
+  },
   'get_analytics_rankings.view': 'selects leaderboards or placements',
   'query_artificial_streaming.view': 'selects the endpoint',
   'query_artificial_streaming.response_format': 'output projection',
