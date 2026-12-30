@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An expense write no longer follows a redirect: a 3xx answer is
   `UNKNOWN_OUTCOME`. A commit is done only on a 200.
 
+## [0.12.1] - 2026-12-30
+
 ### Fixed
 
 - `get_catalog_item` now accepts a release's `public_id` (ULID) from `search_catalog`
