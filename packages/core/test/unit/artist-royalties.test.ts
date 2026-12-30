@@ -1312,22 +1312,20 @@ describe('conditional expense writes', () => {
   });
 
   it('a 412 says nothing was written and to read and decide again, after one request', async () => {
-    const stale = () =>
-      raw(
-        412,
-        '{"message":"The resource changed since it was last read. Re-fetch it and retry with the current ETag.","error_code":"PRECONDITION_FAILED"}',
-      );
-    for (const [verb, send] of writes) {
-      const { client, calls } = clientWith(stale);
-      const error = errorOf(await send(client, { ifMatch: TAG }));
-      expect(error.code).toBe('PRECONDITION_FAILED');
-      expect(error.status).toBe(412);
-      expect(error.message).toContain('this request wrote nothing');
-      expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
-      expect(error.message).toContain(`decide again whether to ${verb} it`);
-      expect(error.message).toContain('that try may be the change');
-      expect(error.message).not.toContain('retry with the current ETag');
-      expect(calls, verb).toHaveLength(1);
+    const message = 'It changed. Re-fetch it and retry with the current ETag.';
+    for (const body of [{ message, error_code: 'PRECONDITION_FAILED' }, { message }]) {
+      for (const [verb, send] of writes) {
+        const { client, calls } = clientWith(() => raw(412, JSON.stringify(body)));
+        const error = errorOf(await send(client, { ifMatch: TAG }));
+        expect(error.code).toBe('PRECONDITION_FAILED');
+        expect(error.status).toBe(412);
+        expect(error.message).toContain('this request wrote nothing');
+        expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+        expect(error.message).toContain(`decide again whether to ${verb} it`);
+        expect(error.message).toContain('that try may be the change');
+        expect(error.message).not.toContain('retry with the current ETag');
+        expect(calls, verb).toHaveLength(1);
+      }
     }
   });
 

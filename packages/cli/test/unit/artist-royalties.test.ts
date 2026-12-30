@@ -1687,6 +1687,7 @@ describe('artist-royalties commit-expense', () => {
           fetch: (_url, init) => {
             if (init.method !== 'PATCH') return json(EXPENSE, 200, ETAG);
             patches++;
+            expect(header(init, 'If-Match')).toBe(ETAG);
             return json({ ...EXPENSE, committed: true });
           },
         });

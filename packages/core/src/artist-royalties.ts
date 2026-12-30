@@ -282,15 +282,11 @@ function staleError(
   readBack: ExpenseReadBack,
   verb: 'edit' | 'commit' | 'delete',
 ): ApiError | undefined {
-  if (
-    precondition === undefined ||
-    error.status !== 412 ||
-    error.code !== 'PRECONDITION_FAILED'
-  ) {
-    return undefined;
-  }
+  // The status decides, not the code: a 412 without the API's own code still
+  // refused the write, and its text may invite a resend.
+  if (precondition === undefined || error.status !== 412) return undefined;
   return {
-    code: error.code,
+    code: 'PRECONDITION_FAILED',
     message: `The ETag sent does not match the expense as it is now, so this request wrote nothing. Read it with ${readBack.one(expenseId)}, then decide again whether to ${verb} it. Do not resend this with a new ETag before checking the record. If an earlier try got no clear answer, that try may be the change.`,
     status: error.status,
   };
