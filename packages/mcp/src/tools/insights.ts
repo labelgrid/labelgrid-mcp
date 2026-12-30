@@ -107,9 +107,8 @@ const getAnalytics: ToolDef = {
   gate: 'read',
   title: 'Get streaming and social analytics',
   description:
-    'Streaming analytics summary. Window ≤730 days; `metrics` takes any number of section keys (responses cached). ' +
+    'Streaming analytics summary. Window ≤730 days; `metrics` takes any number of section keys. ' +
     'KUGOU/KUWO/QQMUSIC report weekly: one point carries the whole week — never average per day. `meta` carries `platform_cadence`, `section_granularity`, `sections_as_of` and `sections_complete_through` (later dates still filling in). ' +
-    'See get_analytics_availability for per-platform support. ' +
     'Sections aggregate over the filter scope (`upc` gives release totals); for per-track rows use `track-*-daily` (needs a `release_id`, `isrc` or `upc` scope) or get_analytics_rankings. `track-listeners-daily` sums per-entry daily counts: not distinct people, not summable across dates. `track-*-daily` refuses tracks × days × platforms over 50,000: narrow the window. ' +
     '`downloads`: daily units (Amazon), net of refunds (can be negative), never streams; no row up to `sections_complete_through.downloads` means zero. ' +
     '`social-*` / `*-engagement` cover social/UGC usage, not streaming: `platform` is a UGC platform, `ugc_platform` narrows them; use, view and play are distinct quantities never summed together or with streams. Selecting any adds `meta.social_availability` (which UGC platforms report each signal); the streaming matrix omits them. ' +
@@ -232,7 +231,7 @@ const queryArtificialStreaming: ToolDef = {
   title: 'Query artificial-streaming data',
   description:
     'Artificial-streaming (streaming-integrity) reads. Pick ONE `view`: ' +
-    '`flags` — Stream Radar early-warning flags, paginated (`filters`: status, severity, dsp, isrc, release_id, detected_from/detected_to). Stream Radar is an optional add-on; without it the API returns a 403, surfaced verbatim. ' +
+    '`flags` — Stream Radar early-warning flags, paginated (`filters`: status, severity, dsp, isrc, release_id, detected_from/detected_to). Stream Radar is an optional add-on (403 without it). ' +
     '`flag_detail` — one flag by `flag_id`. ' +
     '`records` — reported artificial-streaming records, cursor-paginated; the detail behind any artificial-streaming fee (`filters`: dsp, start_date/end_date, release_id, isrc). ' +
     '`fee_breakdown` — per-release fee breakdown for one `period` (YYYY-MM). ' +

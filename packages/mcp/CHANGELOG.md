@@ -7,6 +7,134 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+### Added
+
+- Artist royalties tools in the `finance` toolset: `query_artist_royalties`
+  reads accounts, statements, transactions and expenses;
+  `manage_artist_expense` creates, edits and deletes uncommitted expenses;
+  `commit_artist_expense` commits an expense.
+  `manage_artist_expense` refuses an artist split with more than 2 decimals
+  before sending, and `null` clears `artist_split_percentage` or
+  `description` on an edit. The query description names `page` and
+  `per_page` for the four lists.
+- `download_statement` `format: 'artist_statement_pdf'` writes an artist
+  statement PDF. A download that does not start with the PDF signature or
+  has no PDF end marker in its last 1024 bytes writes nothing.
+- `LABELGRID_ENABLE_EXPENSE_COMMITS`: committing an artist expense needs full
+  writes and this variable.
+
+### Changed
+
+- Depends on `@labelgrid/core` 0.5.0 (was 0.4.1).
+- The `finance` toolset now includes write tools. Set
+  `LABELGRID_READ_ONLY=true` to keep a read-only surface.
+- The dependency floors are `@modelcontextprotocol/sdk` ^1.29.0 and `zod`
+  ^3.25.76.
+- `distribute_release`, `upload_review_document`, `manage_track_license`,
+  `add_review_issue_note` and `get_release_review` say which read each
+  argument comes from and what each write needs: a proof refusal is answered
+  with new proof for every track a request is about, taken from the issue's
+  `affected_tracks`; a licence upload needs `type`, and a cover also needs
+  `original_track_link`; a note is 10 to 2,000 characters and each call
+  appends one; an issue's `level` says whether it still needs an answer.
+- Concise `get_catalog_item` and `search_catalog` keep a release's review
+  status (`customer_review`: `state`, `attention_owner` and
+  `post_approval_ask`).
+- Concise `get_release_review` issues keep `level`, `custom_description` and
+  each note's `verdict`, `awaiting_explanation` and `customer_reason`.
+- `download_statement` `format: 'csv'` requires `save_to_path`, ending in
+  `.zip`. It no longer returns the export's status or download link inline; the
+  file is saved to `save_to_path`.
+- `download_statement` `format: 'csv'` takes `invoice_number`, or `start_date`
+  with `end_date`, and refuses any other combination.
+- Concise `get_catalog_item` and `search_catalog` keep `revision` and `opened_at` of
+  a release's `post_approval_ask` when the API sends them.
+- `get_release_review` keeps `allow_user_note` in its concise view; its
+  description and `add_review_issue_note`'s say a note answers only an issue
+  whose `allow_user_note` is true.
+- `get_catalog_item` on a release keeps each `dsp_configs` row's `enabled`,
+  `last_ineligibility_reason_code` and `ineligibility_detail` in its concise
+  view.
+- `confirm_review` says how to find a blocker by id, when a note clears it,
+  and to refresh the quality report after a fix.
+- `distribute_release` says `insufficient_reasons` also count track licenses,
+  whose verdict no read shows, and copies of an insufficient file, to ask for
+  a corrected file when no listed document explains them, and to replace a
+  license with `manage_track_license` `update` only when `missing` lists
+  `track_license`; `add_review_issue_note` says how an unobserved note is
+  checked during a hold; `confirm_review` says to stop when the refresh is
+  refused or the hold has ended, to wait for the refreshed report and to match
+  the blocker by `code`.
+- Shorter descriptions for `get_account`, `list_reference_data`,
+  `list_webhooks`, `manage_webhook`, `query_artificial_streaming`,
+  `manage_release_links`, `query_financials`, `delete_catalog_item`,
+  `update_catalog_item`, `manage_track_license`, `get_analytics`,
+  `upload_asset`, `delete_asset` and `download_statement`; no rule changes.
+
+### Fixed
+
+- A `proof_documents_required` refusal returns `sendback_at` and
+  `requirements`.
+- `add_review_issue_note` accepts the review issue id as the decimal string
+  the reads return.
+- A tool result, and the log line for a tool call or for a tool that throws,
+  never contain the configured API token; it is replaced with `[redacted]`.
+- The configured API token is also masked in a resource read, in the error for
+  a tool call refused before its handler runs, in a protocol error and in the
+  startup and configuration warnings, including a token that holds a character
+  JSON escapes or sits where a long text is cut. A token is replaced in the data before the
+  result text is built, so the text stays valid JSON. Listings, tool names and
+  schemas are never rewritten.
+- `download_statement` on a filesystem without hardlinks never removes a file
+  that was already at `save_to_path`, and never writes through a path swapped
+  in during the copy.
+- The API coverage check compares `required`, `style`, `explode` and a
+  `content` encoding of the inputs a served-by route shares, fails when the
+  served-by list is missing, and checks the commit payload: its type, that the
+  request body requires nothing else and carries no rule the check does not
+  read, and that its tool is registered.
+- `download_statement` `format: 'csv'` saves the export as a ZIP instead of
+  writing the API's export-status answer as the file. The export covers whole
+  calendar months, and the ZIP can hold several CSV files or a no-data note.
+  While the export is being built the tool returns `export_status: 'pending'`
+  and writes nothing. Make the same call again every few minutes, for up to
+  30 minutes. When the previous export failed, that result also has
+  `previous_export_failed: true`; a new export is then queued.
+- `download_statement` `format: 'invoice_pdf'` writes a file only from a status
+  200 `application/pdf` answer that starts with the PDF signature and has the
+  PDF end marker in its last 1024 bytes.
+- The error for an unknown resource masks the configured API token also when
+  the URI held it with a tab or line break, with a literal percent escape, or
+  lower-cased as its scheme or host.
+- A tool whose handler throws an error with a message that is not text returns
+  the usual UNEXPECTED_ERROR result.
+- A refused connect no longer removes the token masking a second server put on
+  the same transport.
+- A timeout above 2147483647 ms is ignored with a warning instead of making
+  every request fail.
+- upload_review_document says when the answer comes from an earlier upload with
+  the same idempotency_key and this one stored nothing new: `replayed: true` and
+  a note come with the record, which stays under `data`, or with the receipt
+  when the record is not returned.
+- `distribute_release` and release/track `create_catalog_item` now say when the
+  API answered from an earlier successful call with the same idempotency_key:
+  the output is `{ replayed: true, note, data }`, with the earlier response under
+  `data` (a created record's `id` is at `data.id`), instead of looking like a
+  new success.
+- An `idempotency_key` that is blank, or has a character other than letters,
+  digits, `_` and `-`, is refused on these tools before any request is sent; a
+  blank one used to turn off the retry protection.
+- `distribute_release` names `issue_code` and `insufficient_reasons` of a
+  `proof_documents_required` refusal, and `upload_review_document` says a
+  changed file needs a new key.
+- `download_statement` checks, publishes or removes its temporary file only
+  while the path still names the file it created. When the save directory is
+  replaced during a download, it removes and publishes nothing there, returns
+  `INVALID_PATH` and says that a partial file may remain in the original
+  directory; before, it could delete another download's partial file.
+
 ## [0.10.1] - 2026-12-01
 
 ### Changed

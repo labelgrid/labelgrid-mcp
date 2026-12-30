@@ -16,7 +16,7 @@ const listWebhooks: ToolDef = {
   title: 'List webhooks',
   description:
     "Read your webhook subscriptions. `view: 'config'` (the default) lists them — URL, subscribed events, active state — or retrieves one when `webhook_id` is given. " +
-    "`view: 'logs'` retrieves the recent delivery log for a webhook (`webhook_id` required) — attempts, response codes and outcomes — to debug why events did or did not reach your endpoint.",
+    "`view: 'logs'` retrieves the recent delivery log for a webhook (`webhook_id` required): attempts, response codes and outcomes.",
   inputShape: {
     webhook_id: webhookId,
     view: z.enum(['config', 'logs']).optional().describe('config (default) or logs.'),
@@ -49,11 +49,11 @@ const manageWebhook: ToolDef = {
   gate: 'safe_write',
   title: 'Manage a webhook',
   description:
-    'Manage a webhook subscription. Pick ONE action with `action`: ' +
-    '`create` — `fields`: `name`, `url` (the HTTPS endpoint receiving deliveries), `events` (see list_reference_data type webhook_event_types); the signing secret is returned ONCE on creation — store it to verify payloads. ' +
+    'Manage a webhook subscription. Pick ONE `action`: ' +
+    '`create` — `fields`: `name`, `url` (your HTTPS endpoint), `events` (see list_reference_data type webhook_event_types); the signing secret is returned ONCE on creation — store it to verify payloads. ' +
     '`update` — supply only the fields to change in `fields`: name, url, events, or is_active (false pauses deliveries). ' +
     '`delete` — permanently removes the subscription. ' +
-    '`test` — sends a test event to confirm reachability and signature verification. ' +
+    '`test` — sends a test event. ' +
     '`rotate_secret` — returns a new signing secret — WARNING: the old secret stops working immediately; update your endpoint or deliveries fail verification. ' +
     '`webhook_id` is required for every action except create.',
   inputShape: {

@@ -15,7 +15,7 @@ COPY packages/mcp/package.json packages/mcp/
 RUN npm ci --ignore-scripts
 COPY packages/core packages/core
 COPY packages/mcp packages/mcp
-RUN npm run build && npm prune --omit=dev
+RUN npm run build -w @labelgrid/core && npm run build -w @labelgrid/mcp && npm prune --omit=dev
 
 FROM node:22-alpine
 WORKDIR /app

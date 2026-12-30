@@ -12,9 +12,9 @@ const getAccount: ToolDef = {
   gate: 'read',
   title: 'Get account',
   description:
-    'Read the authenticated LabelGrid account. Pick ONE view with `view`: ' +
-    '`profile` returns the account profile — including the release submission limit/quota and terms-acceptance status — use it to confirm which account your API token belongs to before making other calls; ' +
-    '`balance` returns your accounting summary — current balance and related account-level financial totals.',
+    'Read the authenticated LabelGrid account. Pick ONE `view`: ' +
+    '`profile` — the account profile, incl. release submission limit/quota and terms-acceptance status; use it first to confirm which account your API token belongs to. ' +
+    '`balance` — your accounting summary: current balance and account-level financial totals.',
   inputShape: {
     view: z.enum(['profile', 'balance']).describe('Which account read.'),
   },

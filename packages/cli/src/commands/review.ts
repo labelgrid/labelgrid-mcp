@@ -41,10 +41,11 @@ import type { Command } from 'commander';
 import { confirmOrAbort } from '../confirm.js';
 import type { CommandContext, GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
+import { displayText } from '../display.js';
 import { fileExistsError, validateOutPath } from '../downloads.js';
 import type { Output } from '../output.js';
-import { printData, printLine, renderTable, scrubSecrets } from '../output.js';
-import { DECIMAL_ID, failWith, requireId, requireRecordRef, runApi } from '../run.js';
+import { printData, printLine, renderTable, scrubSecrets, writeAndWait } from '../output.js';
+import { DECIMAL_ID, fail, failWith, requireId, requireRecordRef, runApi } from '../run.js';
 import { downloadUrlInvalid, saveSignedDownload, usableDownloadUrl } from './download.js';
 
 /** The document types the API accepts for a review document. */
@@ -61,22 +62,6 @@ const MAX_TRACK_IDS = 200;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
 /**
- * A filename as shown to a person. Control characters (C0, DEL, C1), format
- * characters such as a bidirectional override, and the line and paragraph
- * separators become visible escapes (`\xNN`, or `\u{…}` above 0xFF), so a name
- * cannot add lines, move the cursor or reorder itself in a table or a prompt.
- * A literal backslash is doubled, so it never reads as one of those escapes.
- * The name sent to the API is never changed.
- */
-function displayName(name: string): string {
-  return name.replace(/[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => {
-    if (c === '\\') return '\\\\';
-    const cp = c.codePointAt(0) ?? 0;
-    return cp <= 0xff ? `\\x${cp.toString(16).padStart(2, '0')}` : `\\u{${cp.toString(16)}}`;
-  });
-}
-
-/**
  * Splits --tracks by hand, so a blank entry is refused rather than dropped.
  * Ids stay decimal strings: deduplicated as strings, sorted by BigInt, never
  * rounded through Number.
@@ -85,7 +70,9 @@ function parseTrackIds(cmd: Command, value: string): string[] {
   const parts = value.split(',').map((p) => p.trim());
   for (const part of parts) {
     if (part === '') cmd.error('--tracks has an empty entry; pass track ids between commas.');
-    if (!DECIMAL_ID.test(part)) cmd.error(`--tracks entry "${part}" is not a track id.`);
+    if (!DECIMAL_ID.test(part)) {
+      cmd.error(`--tracks must be track ids between commas (received "${value}").`);
+    }
   }
   const unique = [...new Set(parts)];
   if (unique.length > MAX_TRACK_IDS) {
@@ -96,6 +83,23 @@ function parseTrackIds(cmd: Command, value: string): string[] {
     const y = BigInt(b);
     return x < y ? -1 : x > y ? 1 : 0;
   });
+}
+
+/**
+ * The track part of the upload prompt: the `--tracks` value as typed, or with
+ * each entry trimmed, masked, when it holds a token; otherwise the sorted ids,
+ * masked in their compact form, then spaced.
+ */
+function shownTracks(typed: string, tracks: string[], secrets: readonly string[]): string {
+  const entries = typed
+    .split(',')
+    .map((p) => p.trim())
+    .join(',');
+  for (const value of [typed, entries]) {
+    const masked = scrubSecrets(value, secrets);
+    if (masked !== value) return masked;
+  }
+  return scrubSecrets(tracks.join(','), secrets).split(',').join(', ');
 }
 
 function formatSize(bytes: bigint): string {
@@ -114,6 +118,14 @@ function hasDocumentId(body: unknown): boolean {
   if (!isRecord(body) || !isRecord(body.data)) return false;
   const id = body.data.id;
   return (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id !== '');
+}
+
+/** What an upload answered from an earlier one with the same key did, and what to read next. */
+function replayNote(release: string, recordReturned: boolean): string {
+  const opening = recordReturned
+    ? 'The API returned the response it stored for an earlier upload with this key: that upload was stored, and this one stored nothing new.'
+    : 'An earlier upload with this key was stored, but the API did not return its record; this upload stored nothing new.';
+  return `${opening} The document may have changed or been removed since; look for it with \`labelgrid review documents --release ${release}\`. If it was sent to answer a request, read the request's state with \`labelgrid review issues --release ${release}\`: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new key.`;
 }
 
 function idList(v: unknown): string[] | undefined {
@@ -146,7 +158,7 @@ function renderReviewDocuments(out: Output, payload: unknown, release: string): 
     review_issue_id: d.review_issue_id,
     file:
       typeof d.original_filename === 'string'
-        ? displayName(d.original_filename)
+        ? displayText(d.original_filename)
         : d.original_filename,
     size_bytes: d.size_bytes,
     scope:
@@ -187,7 +199,7 @@ function renderReviewDocuments(out: Output, payload: unknown, release: string): 
     } else {
       const despite = upload.can_upload === false ? ', even though can_upload is false' : '';
       lines.push(
-        `  answerable requests (an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request${despite}; \`labelgrid review issues --release ${release}\` shows the tracks):`,
+        `  answerable requests (an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request${despite}; \`labelgrid review issues --release ${release} --json\` lists the tracks a request is about (affected_tracks); if it lists none, confirm the tracks before uploading):`,
       );
       for (const issue of issues) {
         const label =
@@ -226,7 +238,7 @@ function tempCopyFailed(reason: string): ApiError {
     code: 'TEMP_COPY_FAILED',
     // The directory and Node's reason (which names the path) are escaped like
     // every other filename shown to a person.
-    message: `Could not make a private copy in ${displayName(tmpdir())}: ${displayName(reason)}`,
+    message: `Could not make a private copy in ${displayText(tmpdir())}: ${displayText(reason)}`,
     status: 0,
   };
 }
@@ -282,7 +294,7 @@ const CLEANUP_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 function unreadable(path: string, reason: string): ApiError {
   return {
     code: 'FILE_NOT_FOUND',
-    message: `Could not read file at ${displayName(path)}: ${displayName(reason)}`,
+    message: `Could not read file at ${displayText(path)}: ${displayText(reason)}`,
     status: 0,
   };
 }
@@ -305,6 +317,8 @@ type UploadOpts = {
  * open changes nothing. The directory is removed on every outcome, including
  * SIGINT, SIGTERM or SIGHUP during the prompt or the request; a removal that
  * fails is reported on stderr and does not change the command's result.
+ * Nothing is sent unless the idempotency key line can be shown unmasked and
+ * stderr confirms it (KEY_NOT_SHOWN).
  */
 async function uploadReviewDocument(
   ctx: CommandContext,
@@ -314,6 +328,19 @@ async function uploadReviewDocument(
   tracks: string[] | undefined,
   key: string,
 ): Promise<void> {
+  // The key printed must be the key sent.
+  const keyField = `idempotency key: ${key}. `;
+  const keyLine = scrubSecrets(
+    `${keyField}If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments. A 409 \`idempotency_key_processing\` means the first attempt is still running or its outcome is still being settled, which can take 15 minutes or more: wait and retry the same way. A retry more than 30 minutes after the first attempt can run as a new upload, so check \`labelgrid review documents --release ${release}\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
+    ctx.out.secrets,
+  );
+  if (!keyLine.startsWith(keyField)) {
+    fail(ctx, {
+      code: 'KEY_NOT_SHOWN',
+      message: `The idempotency key overlaps the API token and would be masked in the output, so this run sent nothing. If an earlier upload used this key and its outcome is unknown, do not start a new upload with a different key until \`labelgrid review documents --release ${release}\` shows whether it arrived; otherwise pass a different --idempotency-key.`,
+      status: 0,
+    });
+  }
   const ext = assertAllowedExtension(opts.file, REVIEW_DOCUMENT_EXTS);
   if ('error' in ext) failWith(ctx, ext.error);
   const source = readSource(ext.realPath);
@@ -357,18 +384,22 @@ async function uploadReviewDocument(
     }
     await confirmOrAbort(
       ctx.out,
-      `upload ${displayName(name)} (${formatSize(snapshot.size)}) as a ${opts.type} review document to release ${release}, ` +
+      `upload ${displayText(name)} (${formatSize(snapshot.size)}) as a ${opts.type} review document to release ${release}, ` +
         `${issue !== undefined ? `answering review issue ${issue}` : 'as a general upload'}, ` +
-        `${tracks !== undefined ? `for tracks ${tracks.join(', ')}` : 'for the whole release'}`,
+        `${tracks !== undefined ? `for tracks ${shownTracks(opts.tracks ?? '', tracks, ctx.out.secrets)}` : 'for the whole release'}`,
       ctx.yes,
       ctx.readLine,
     );
-    ctx.out.stderr.write(
-      scrubSecrets(
-        `idempotency key: ${key}. If this upload's outcome is unclear, retry with the same --idempotency-key, token, file and arguments. A 409 \`idempotency_key_processing\` means the first attempt is still running or its outcome is still being settled, which can take 15 minutes or more: wait and retry the same way. A retry more than 30 minutes after the first attempt can run as a new upload, so check \`labelgrid review documents --release ${release}\` first. A new upload, such as one answering a later send-back, needs a new key.\n`,
-        ctx.out.secrets,
-      ),
-    );
+    try {
+      await writeAndWait(ctx.out.stderr, keyLine);
+    } catch {
+      fail(ctx, {
+        code: 'KEY_NOT_SHOWN',
+        message:
+          'stderr did not confirm that the idempotency key was written, so nothing was sent.',
+        status: 0,
+      });
+    }
     const extras: Record<string, string | string[]> = { type: opts.type };
     if (issue !== undefined) extras.review_issue_id = issue;
     if (tracks !== undefined) extras.track_ids = tracks;
@@ -385,7 +416,8 @@ async function uploadReviewDocument(
     );
     if ('error' in result) failWith(ctx, result.error);
     // An upload succeeds only with a document id; a marked replay is reported
-    // as stored, and any other success is an unknown outcome, never `null`.
+    // as stored, and any other success is an unknown outcome, never `null`. A
+    // success answered from an earlier upload also says this one stored nothing.
     if (result.replayUnavailable === true || !hasDocumentId(result.data)) {
       const list = `\`labelgrid review documents --release ${release}\``;
       if (result.replayUnavailable !== true) {
@@ -395,6 +427,21 @@ async function uploadReviewDocument(
           status: 0,
         });
       }
+      if (result.replayed === true) {
+        const note = replayNote(release, false);
+        if (ctx.out.json) {
+          printData(ctx.out, {
+            stored: true,
+            record_unavailable: true,
+            release_id: release,
+            replayed: true,
+            note,
+          });
+        } else {
+          printLine(ctx.out, `stored; record not returned. ${note}`);
+        }
+        return;
+      }
       if (ctx.out.json) {
         printData(ctx.out, { stored: true, record_unavailable: true, release_id: release });
       } else {
@@ -403,6 +450,14 @@ async function uploadReviewDocument(
           `stored; record not returned. List the release's documents with ${list}, and check the request's state before treating it as answered.`,
         );
       }
+      return;
+    }
+    if (result.replayed === true) {
+      printData(ctx.out, {
+        replayed: true,
+        note: replayNote(release, true),
+        data: (result.data as { data: unknown }).data,
+      });
       return;
     }
     printData(ctx.out, result.data);

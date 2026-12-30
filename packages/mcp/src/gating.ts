@@ -2,13 +2,14 @@
  * Fail-closed tool gating.
  *
  * A tool is enabled only when its toolset is selected AND its gate's write
- * class is armed. Anything the matrix cannot positively resolve — including an
+ * class is armed. Committing an artist expense needs full writes AND its own
+ * switch (`expense_commit`). Anything the matrix cannot positively resolve — including an
  * unrecognized gate — is disabled.
  */
 
 import { type Config, defaultExcludedToolsets } from './config.js';
 
-export type Gate = 'read' | 'safe_write' | 'full_write';
+export type Gate = 'read' | 'safe_write' | 'full_write' | 'expense_commit';
 
 export function isToolEnabled(t: { gate: Gate; toolset: string }, c: Config): boolean {
   // With no explicit LABELGRID_TOOLSETS selection, the default surface applies
@@ -25,6 +26,8 @@ export function isToolEnabled(t: { gate: Gate; toolset: string }, c: Config): bo
       return c.writes;
     case 'full_write':
       return c.fullWrites;
+    case 'expense_commit':
+      return c.fullWrites && c.expenseCommits;
     default:
       return false;
   }

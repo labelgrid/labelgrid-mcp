@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 /** The `labelgrid` bin entry: run the CLI and exit with its code. */
 
-import { scrubErrorMessage } from './errors.js';
 import { runCli } from './program.js';
 
 runCli(process.argv.slice(2)).then(
   (code) => {
     process.exitCode = code;
   },
-  (err) => {
-    const message = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`UNEXPECTED_ERROR: ${scrubErrorMessage(message)}\n`);
+  () => {
+    // runCli reports its own errors; this line cannot know which tokens the
+    // command held, so it repeats no error text.
     process.exitCode = 1;
+    try {
+      process.stderr.write('UNEXPECTED_ERROR: the command ended without reporting its error.\n');
+    } catch {
+      // The exit code still reports the failure.
+    }
   },
 );

@@ -9,6 +9,7 @@ function config(overrides: Partial<Config> = {}): Config {
     setupMode: false,
     writes: true,
     fullWrites: false,
+    expenseCommits: false,
     toolsets: null,
     ...overrides,
   };

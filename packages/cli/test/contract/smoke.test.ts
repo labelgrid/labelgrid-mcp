@@ -48,4 +48,12 @@ describe.skipIf(!TOKEN || !BASE_URL)('CLI sandbox smoke', () => {
     const rows = Array.isArray(parsed) ? parsed : (parsed as { data?: unknown[] } | null)?.data;
     expect(Array.isArray(rows)).toBe(true);
   });
+
+  it('artist-royalties accounts --per-page 1 --json returns a collection', async () => {
+    const r = await runLive(['artist-royalties', 'accounts', '--per-page', '1', '--json']);
+    expect(r.code, r.stderr).toBe(0);
+    const parsed = JSON.parse(r.stdout) as unknown;
+    const rows = Array.isArray(parsed) ? parsed : (parsed as { data?: unknown[] } | null)?.data;
+    expect(Array.isArray(rows)).toBe(true);
+  });
 });

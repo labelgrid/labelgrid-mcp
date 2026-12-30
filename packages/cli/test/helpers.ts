@@ -13,8 +13,9 @@ export const TEST_TOKEN = 'tok-test-value-abc123';
 
 export class Buf {
   chunks: string[] = [];
-  write(chunk: string): boolean {
+  write(chunk: string, done?: (err?: Error | null) => void): boolean {
     this.chunks.push(chunk);
+    done?.();
     return true;
   }
   get text(): string {
@@ -24,6 +25,9 @@ export class Buf {
 
 export type Call = { method: string; args: unknown[] };
 
+/** What client.exchange answers: the result, the HTTP status, and the replay mark. */
+export type ExchangeReply = { result: ApiResult<unknown>; status: number; replayed?: boolean };
+
 export type StubCfg = {
   /** The result every JSON-path method returns (default { data: { ok: true } }). */
   result?: ApiResult<unknown>;
@@ -31,6 +35,18 @@ export type StubCfg = {
   resultFor?: (method: string, path: string) => ApiResult<unknown> | undefined;
   /** Response factory for client.raw (default an empty 200). */
   rawResponse?: (url: string) => Response;
+  /**
+   * Answers client.exchange; the call is recorded before this runs, so a
+   * throw models a request that was sent but never answered. Return
+   * undefined to fall back to `resultFor`/`result` (looked up with the
+   * lower-cased method) with status 204 for DELETE, 201 for POST, 200
+   * otherwise, or the error's own status.
+   */
+  exchange?: (
+    method: string,
+    path: string,
+    opts?: unknown,
+  ) => ExchangeReply | undefined | Promise<ExchangeReply | undefined>;
 };
 
 export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: Call[] } {
@@ -49,6 +65,24 @@ export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: C
     patch: async (path: string, body?: unknown) => record('patch', [path, body]),
     put: async (path: string, body?: unknown, opts?: unknown) => record('put', [path, body, opts]),
     delete: async (path: string) => record('delete', [path]),
+    exchange: async (method: string, path: string, opts?: unknown) => {
+      calls.push({ method: 'exchange', args: [method, path, opts] });
+      const reply = await cfg.exchange?.(method, path, opts);
+      if (reply !== undefined) {
+        return { result: reply.result, status: reply.status, replayed: reply.replayed ?? false };
+      }
+      const result = pick(method.toLowerCase(), path);
+      const verb = method.toUpperCase();
+      const status =
+        'error' in result
+          ? result.error.status
+          : verb === 'DELETE'
+            ? 204
+            : verb === 'POST'
+              ? 201
+              : 200;
+      return { result, status, replayed: false };
+    },
     postMultipart: async (
       path: string,
       filePath: string,
@@ -152,6 +186,9 @@ export type RunResult = {
 
 export type FetchCall = { url: string; init: RequestInit };
 
+/** What `runReal` needs of a stderr recorder: a sink that keeps the text written. */
+export type Recorder = { write: Buf['write']; readonly text: string };
+
 export type RealRunOpts = {
   env?: NodeJS.ProcessEnv;
   /** The confirmation line; ignored when `readLine` is given. */
@@ -160,6 +197,8 @@ export type RealRunOpts = {
   readLine?: () => Promise<string>;
   /** Replaces re-sending a caught signal to the process (default: a recorder). */
   resendSignal?: (signal: NodeJS.Signals) => void;
+  /** Replaces the stderr buffer (e.g. one whose write calls back late). */
+  stderr?: Recorder;
   /**
    * Answers every request the REAL core client sends. `io` exposes the output
    * buffers so a test can assert what was printed before the request left.
@@ -167,7 +206,7 @@ export type RealRunOpts = {
   fetch: (
     url: string,
     init: RequestInit,
-    io: { stdout: Buf; stderr: Buf },
+    io: { stdout: Buf; stderr: Recorder },
   ) => Response | Promise<Response>;
 };
 
@@ -185,7 +224,7 @@ export type RealRunResult = {
  */
 export async function runReal(argv: string[], opts: RealRunOpts): Promise<RealRunResult> {
   const stdout = new Buf();
-  const stderr = new Buf();
+  const stderr = opts.stderr ?? new Buf();
   const fetches: FetchCall[] = [];
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();

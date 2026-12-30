@@ -12,7 +12,14 @@ import type { Command } from 'commander';
 import { confirmOrAbort } from '../confirm.js';
 import type { GlobalOpts, Resolved } from '../context.js';
 import { buildContext } from '../context.js';
-import { collectFilter, parseFields, parseFilters, runApi } from '../run.js';
+import {
+  collectFilter,
+  parseFields,
+  parseFilters,
+  refuseBlankKey,
+  runApi,
+  runKeyedPost,
+} from '../run.js';
 
 const TYPE_DESC = `entity kind: ${ENTITY_NAMES.join('|')}`;
 
@@ -81,12 +88,13 @@ export function registerCatalog(program: Command, resolved: Resolved): void {
         const body = parseFields(cmd, opts.fields, opts.fieldsFile);
         // Only the release and track POST endpoints support idempotency keys.
         if (name === 'release' || name === 'track') {
-          await runApi(
+          refuseBlankKey(cmd, opts.idempotencyKey);
+          await runKeyedPost(
             ctx,
-            ctx.client.post(path, body, {
-              idempotency: true,
-              idempotencyKey: opts.idempotencyKey,
-            }),
+            path,
+            body,
+            opts.idempotencyKey,
+            `An earlier create with this idempotency key succeeded, and this call created nothing new. data is the ${name} as it was then, or null when no copy was kept. It may have been changed or deleted since: read it with \`labelgrid catalog get <id> --type ${name}\`, where <id> is data.id. When data is null, look for it with \`labelgrid catalog search --type ${name}\` by the values you sent, and use a record only when exactly one matches. A new idempotency key creates another ${name}.`,
           );
           return;
         }
