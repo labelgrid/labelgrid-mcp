@@ -27,6 +27,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@hono/node-server": "~2.1.13",
     "@labelgrid/core": "0.5.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "zod": "^3.25.76"
