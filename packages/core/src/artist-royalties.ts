@@ -283,7 +283,7 @@ function staleError(
   if (precondition === undefined || error.status !== 412) return undefined;
   return {
     code: 'PRECONDITION_FAILED',
-    message: `The ETag sent was not accepted for the expense as it is now, so this request wrote nothing. Read it with ${readBack.one(expenseId)}, then decide again whether to ${verb} it. Do not resend this with a new ETag before checking the record. If that read returns the ETag you sent, stop: the refusal has another cause. If an earlier try got no clear answer, that try may be the change.`,
+    message: `The ETag sent was not accepted for the expense as it is now, so this request wrote nothing. Read it with ${readBack.one(expenseId)}, then decide again whether to ${verb} it. Do not resend this with a new ETag before checking the record. If that read returns the ETag that was sent, ${precondition.ifMatch} (ignore a leading W/), stop: the refusal has another cause. If an earlier try got no clear answer, that try may be the change.`,
     status: error.status,
   };
 }
