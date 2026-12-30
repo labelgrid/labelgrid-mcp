@@ -1740,7 +1740,11 @@ describe('artist royalty tools on the configured surface', () => {
       ],
       ['query_artist_royalties', { view: 'accounts', account_id: ACCOUNT }, 'account_id'],
       ['query_artist_royalties', { view: 'account', account_id: '42' }, 'account_number'],
-      ['commit_artist_expense', { expense_id: Number.MAX_SAFE_INTEGER + 2 }, undefined],
+      [
+        'commit_artist_expense',
+        { expense_id: Number.MAX_SAFE_INTEGER + 2, etag: `"${'0a'.repeat(32)}"` },
+        'expense_id',
+      ],
     ];
     for (const [name, args, named] of cases) {
       const result = await client.callTool({ name, arguments: args });

@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `labelgrid artist-royalties expense <id>` prints the expense's `etag`.
   `update-expense`, `delete-expense`, and `commit-expense` with `--yes`, take it
   as `--if-match`: the write is refused with `PRECONDITION_FAILED`, and nothing
-  is written, when the expense changed since that read.
+  is written, when the expense changed since that read. An `--if-match` given
+  twice, or taken as the value of the option before it, is a usage error.
 
 ### Changed
 

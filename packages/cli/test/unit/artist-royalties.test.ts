@@ -1423,6 +1423,21 @@ describe('artist-royalties commit-expense', () => {
     expectUsage(await run(ar('commit-expense', id, '--if-match', ETAG)), '--yes');
   });
 
+  it('an --if-match that another option took, or that is given twice, never sends the write unchecked', async () => {
+    const id = String(EXPENSE_ID);
+    for (const argv of [
+      ar('update-expense', id, '--amount', '250.5'),
+      ar('delete-expense', id, '--yes'),
+      ar('commit-expense', id, '--yes'),
+    ]) {
+      // As typed with an empty, unquoted variable: --token $EMPTY --if-match=...
+      const taken = await run([...argv, '--token', `--if-match=${ETAG}`]);
+      expectUsage(taken, 'Pass --if-match once');
+      const twice = await run([...argv, `--if-match=${ETAG}`, `--if-match=${ETAG}`]);
+      expectUsage(twice, 'Pass --if-match once');
+    }
+  });
+
   it.each([
     ['update-expense', ['--amount', '250.5'], 'PATCH', () => json({ ...EXPENSE, amount: 250.5 })],
     ['delete-expense', ['--yes'], 'DELETE', () => new Response(null, { status: 204 })],

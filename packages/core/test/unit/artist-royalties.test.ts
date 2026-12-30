@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { type ApiResult, type Exchange, LabelGridClient } from '../../src/api/http.js';
 import {
@@ -1301,6 +1303,12 @@ describe('conditional expense writes', () => {
       `${TAG}\n`,
       `"${'\u2192'.repeat(64)}"`,
     ];
+    for (const [verb, send, done] of writes) {
+      const { client, calls } = clientWith(done);
+      const error = errorOf(await send(client, null as never));
+      expect(error.code, `${verb} null`).toBe('INVALID_SELECTOR');
+      expect(calls).toHaveLength(0);
+    }
     for (const ifMatch of bad) {
       for (const [verb, send, done] of writes) {
         const { client, calls } = clientWith(done);
@@ -1318,22 +1326,97 @@ describe('conditional expense writes', () => {
       JSON.stringify({ message }),
       `<html><body>${message}</body></html>`,
     ];
-    for (const body of bodies) {
+    const answers = [
+      ...bodies.map((body) => () => raw(412, body)),
+      () =>
+        new Response(new ReadableStream({ start: (c) => c.error(new Error('reset')) }), {
+          status: 412,
+        }),
+    ];
+    for (const [i, answer] of answers.entries()) {
+      const tag = i === 0 ? `W/${TAG}` : TAG;
       for (const [verb, send] of writes) {
-        const { client, calls } = clientWith(() => raw(412, body));
-        const error = errorOf(await send(client, { ifMatch: TAG }));
+        const { client, calls } = clientWith(answer);
+        const error = errorOf(await send(client, { ifMatch: tag }));
         expect(error.code).toBe('PRECONDITION_FAILED');
         expect(error.status).toBe(412);
         expect(error.message).toContain('this request wrote nothing');
         expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
         expect(error.message).toContain(`decide again whether to ${verb} it`);
+        expect(error.message.includes('An approval of the earlier terms')).toBe(verb === 'commit');
         expect(error.message).toContain('that try may be the change');
-        expect(error.message).toContain(`returns the ETag that was sent, ${TAG} `);
-        expect(error.message).toContain('stop: the refusal has another cause');
+        expect(error.message).toContain(
+          `returns the ETag that was sent, ${tag} (ignore a leading W/), stop: the refusal has another cause`,
+        );
         expect(error.message).not.toContain('retry with the current ETag');
         expect(calls, verb).toHaveLength(1);
       }
     }
+  });
+
+  it('the tag that was checked is the one sent and named, whatever happens to the object', async () => {
+    for (const [verb, send] of writes) {
+      let reads = 0;
+      const once = {
+        get ifMatch() {
+          reads += 1;
+          return reads === 1 ? TAG : undefined;
+        },
+      };
+      const first = clientWith(() => raw(412, null));
+      await send(first.client, once);
+      expect(new Headers(first.calls[0].init.headers).get('If-Match'), verb).toBe(TAG);
+
+      const changed = { ifMatch: TAG };
+      const second = clientWith(() => {
+        changed.ifMatch = `"${'0b'.repeat(32)}"`;
+        return raw(412, null);
+      });
+      const error = errorOf(await send(second.client, changed));
+      expect(error.message, verb).toContain(`the ETag that was sent, ${TAG} `);
+    }
+  });
+
+  it('a redirect is not followed: one request, and an unknown outcome', async () => {
+    const seen: string[] = [];
+    let status = 0;
+    const server = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      // The request a followed redirect would send is refused with a 412.
+      const first = seen.length === 1;
+      res.writeHead(first ? status : 412, first ? { Location: '/elsewhere' } : {});
+      req.resume().on('end', () => res.end());
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const client = new LabelGridClient({
+        baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        token: 'tok-abc',
+        version: '1.0.0',
+      });
+      for (status of [303, 307]) {
+        for (const [verb, send] of writes) {
+          seen.length = 0;
+          const error = errorOf(await send(client, { ifMatch: TAG }));
+          expect(error.code, `${verb} ${status}`).toBe('UNKNOWN_OUTCOME');
+          expect(error.status).toBe(status);
+          expect(seen).toHaveLength(1);
+        }
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('a commit answered with another 2xx is not done', async () => {
+    const committed = expenseText('').replace('"committed":false', '"committed":true');
+    const { client } = clientWith(() => raw(202, committed));
+    const error = errorOf(
+      await commitArtistExpense(client, EXPENSE_ID, READ_BACK, { ifMatch: TAG }),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(202);
   });
 
   it('a precondition does not weaken the proof of a write', async () => {

@@ -27,6 +27,8 @@ server and CLI — there are no API-stability promises before 1.0.
 
 - After an unclear commit or delete, the advice no longer says that a committed
   or missing expense proves that this request did it.
+- An expense write no longer follows a redirect: a 3xx answer is
+  `UNKNOWN_OUTCOME`. A commit is done only on a 200.
 
 ## [0.5.0] - 2026-12-23
 

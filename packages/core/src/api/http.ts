@@ -157,7 +157,12 @@ type RequestOpts = {
   signal?: AbortSignal;
 };
 
-type SendOpts = RequestOpts & { headers?: Record<string, string>; rawBody?: BodyInit };
+type SendOpts = RequestOpts & {
+  headers?: Record<string, string>;
+  rawBody?: BodyInit;
+  /** `manual` returns a redirect as the answer instead of sending the request on. */
+  redirect?: 'manual';
+};
 
 /**
  * One request's result with the HTTP status (0 when no response arrived) and
@@ -612,6 +617,7 @@ export class LabelGridClient {
       opts.signal,
     );
     const init: RequestInit = { method, headers, signal };
+    if (opts.redirect !== undefined) init.redirect = opts.redirect;
     if (opts.rawBody !== undefined) {
       init.body = opts.rawBody;
     } else if (opts.body !== undefined) {

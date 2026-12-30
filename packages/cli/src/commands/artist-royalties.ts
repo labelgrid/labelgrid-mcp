@@ -352,8 +352,25 @@ function sameEtag(a: string, b: string): boolean {
 const IF_MATCH_HELP =
   'the etag that `expense <id>` printed; the write is refused if the expense changed since that read. Without it no such check is made';
 
-/** The precondition from --if-match, or undefined when it was not given. */
+/** The arguments of the invocation as typed. Commander keeps them but does not type them. */
+function typedArgs(cmd: Command): string[] {
+  let root = cmd;
+  while (root.parent) root = root.parent;
+  return (root as Command & { rawArgs: string[] }).rawArgs;
+}
+
+/**
+ * The precondition from --if-match, or undefined when it was not given. An
+ * option whose value is missing takes the next argument, so a typed --if-match
+ * can end as the value of --token; that must not send the write unchecked.
+ */
 function ifMatchOption(cmd: Command, value: string | undefined): ExpensePrecondition | undefined {
+  const typed = typedArgs(cmd).filter((arg) => /^--if-match(?:=|$)/.test(arg)).length;
+  if (typed !== (value === undefined ? 0 : 1)) {
+    cmd.error(
+      'Pass --if-match once, with its value. If you did, the option before it has no value and took it.',
+    );
+  }
   if (value === undefined) return undefined;
   return {
     ifMatch: requirePattern(
@@ -801,8 +818,9 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
           });
         }
         await confirmOrAbort(ctx.out, action, false, ctx.readLine);
-        // Read again and compare: a change during the prompt stops the commit
-        // and names what changed. The commit then carries the ETag of the
+        // Read again and compare: a changed term or another ETag stops the
+        // commit, and each shown term that changed is named. A read without an
+        // ETag stops nothing by itself: the commit then carries the ETag of the
         // first read, the record the person approved, so the API refuses it
         // when the expense changed at any point after that read. The ETag does
         // not cover the artists or royalty splits of the expense's release.
