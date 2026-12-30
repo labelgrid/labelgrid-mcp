@@ -12,9 +12,7 @@
  */
 
 import { type ApiResult, type LabelGridClient, log } from '@labelgrid/core';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { type CallToolResult, McpServer, type Transport } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { type Config, defaultExcludedToolsets } from './config.js';
 import { isToolEnabled } from './gating.js';
@@ -125,10 +123,12 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         title: tool.title,
         description: tool.description,
         // A strict tool refuses an unknown key instead of dropping it.
-        inputSchema: tool.strictInput ? z.object(tool.inputShape).strict() : tool.inputShape,
+        inputSchema: tool.strictInput
+          ? z.object(tool.inputShape).strict()
+          : z.object(tool.inputShape),
         annotations: { title: tool.title, ...tool.annotations },
       },
-      async (args: Record<string, unknown>, extra): Promise<CallToolResult> => {
+      async (args, ctx): Promise<CallToolResult> => {
         // Not connected: every catalog tool refuses with setup guidance.
         if (config.setupMode && !isSetupHelper) {
           return toToolResult({
@@ -153,12 +153,13 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         }
         const startedAt = Date.now();
         let result: ApiResult<unknown>;
+        const signal = ctx?.mcpReq?.signal;
         try {
-          const scopedClient = client.withSignal(extra?.signal);
+          const scopedClient = client.withSignal(signal);
           result = await tool.handler(args ?? {}, {
             client: scopedClient,
             config,
-            signal: extra?.signal,
+            signal,
           });
         } catch (err) {
           const raw = thrownMessage(err);

@@ -1242,10 +1242,10 @@ export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'manage_track_license.action': 'selects the request method',
   'add_review_issue_note.review_issue_id': {
     reason: 'a decimal string or a safe integer, sent in the path; the API sets no range on it',
-    reviewedTool: 'sha256:c1c42907a6704a30',
+    reviewedTool: 'sha256:1eb51898ac0f5159',
   },
   'upload_review_document.review_issue_id': {
     reason: 'a decimal string or a safe integer, sent as a string; the API sets no range on it',
-    reviewedTool: 'sha256:c1c42907a6704a30',
+    reviewedTool: 'sha256:1eb51898ac0f5159',
   },
 };

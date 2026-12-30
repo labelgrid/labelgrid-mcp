@@ -19,8 +19,8 @@
 
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
 
 // The catalog had grown to ~7997 against the previous 8000, so no tool could gain
 // a documented parameter without the gate refusing it: the delete tool's
@@ -38,8 +38,12 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 // the tool family in the same release.
 // Raised again from 10050 for the artist royalties tools, which bring the
 // catalog to ~10157 tokens across 38 tools.
+// Raised from 10350 after upgrading to Zod v4 + MCP SDK v2: Zod v4's
+// z.toJSONSchema() emits safe-integer `maximum` on integers, `propertyNames`
+// on records, and explicit UUID regex patterns, adding ~245 tokens to the wire
+// catalog (~10590 tokens across 38 tools). Same ~160–200 token headroom rule.
 // Trim before raising this again.
-const BUDGET_TOKENS = 10350;
+const BUDGET_TOKENS = 10750;
 
 const PACKAGES = resolve(new URL('.', import.meta.url).pathname, '../packages');
 

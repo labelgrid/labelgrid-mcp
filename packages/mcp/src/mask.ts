@@ -10,8 +10,7 @@
  */
 
 import { type ApiResult, maskDeep, maskFields, maskValues, redactSecrets } from '@labelgrid/core';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
 import { MAX_TOOL_TEXT } from './tools/types.js';
 
 const MASK = '[redacted]';

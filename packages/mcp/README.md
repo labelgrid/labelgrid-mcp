@@ -327,7 +327,7 @@ Common codes: `TOKEN_INVALID` (401 — check your token), `FORBIDDEN` (403 — p
 
 Issues and pull requests are welcome. An API-coverage drift check runs in CI against a committed snapshot of the public API document and fails when the snapshot gains an endpoint this server does not expose (refresh the snapshot with `node scripts/fetch-openapi.mjs`). This repo uses:
 
-- **TypeScript** (strict ESM), Node 20+, with `@modelcontextprotocol/sdk` and `zod` as the only runtime dependencies.
+- **TypeScript** (strict ESM), Node 20+, with `@modelcontextprotocol/server` and `zod` as the only runtime dependencies.
 - **[Biome](https://biomejs.dev)** for lint + format (`npm run lint`).
 - **[Vitest](https://vitest.dev)** for tests (`npm test`).
 
