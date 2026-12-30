@@ -1697,7 +1697,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
         '/artist-royalties/transactions': {
           get: {
             parameters: [
-              uuid('account_id'),
+              { ...query('account_id', { type: 'string', format: 'uuid' }), required: true },
               date('filter[start_date]'),
               date('filter[end_date]'),
               page(),
@@ -1710,7 +1710,6 @@ describe('check-api-coverage exit status (built catalog)', () => {
           get: {
             parameters: [
               path('account'),
-              uuid('account_id'),
               date('filter[start_date]'),
               date('filter[end_date]'),
               page(),
@@ -1805,7 +1804,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
           isArtist(k),
         ),
         TOOL_LOCAL_FIELDS: toolLocal,
-        SERVED_BY: (real.SERVED_BY ?? {}) as Manifest['SERVED_BY'],
+        SERVED_BY: pick(real.SERVED_BY as Manifest['SERVED_BY'], (k) => isArtist(k)),
         FIXED_PAYLOADS: real.FIXED_PAYLOADS,
       };
     });
@@ -1822,7 +1821,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
       };
 
     it('a parameter required on the served route but optional on the flat one fails and changes the digest', () => {
-      const before = drift.compareServedBy(arDoc(), real.SERVED_BY, real);
+      const before = drift.compareServedBy(arDoc(), manifest.SERVED_BY, real);
       expect(before.failures).toEqual([]);
       const doc = arDoc();
       (
@@ -1830,7 +1829,7 @@ describe('check-api-coverage exit status (built catalog)', () => {
           required?: boolean;
         }
       ).required = true;
-      const after = drift.compareServedBy(doc, real.SERVED_BY, real);
+      const after = drift.compareServedBy(doc, manifest.SERVED_BY, real);
       expect(after.failures).toContainEqual(
         `served-by ${FLAT}: query:filter[start_date] is optional here and required on GET /artist-royalties/accounts/{account}/transactions`,
       );
