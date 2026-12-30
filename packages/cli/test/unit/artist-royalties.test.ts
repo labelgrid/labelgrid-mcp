@@ -1419,6 +1419,20 @@ describe('artist-royalties commit-expense', () => {
     expectUsage(await run(ar('commit-expense', id, '--if-match', ETAG)), '--yes');
   });
 
+  it.each([
+    ['update-expense', ['--amount', '250.5'], 'PATCH', () => json({ ...EXPENSE, amount: 250.5 })],
+    ['delete-expense', ['--yes'], 'DELETE', () => new Response(null, { status: 204 })],
+  ] as const)('%s --if-match reaches the request itself', async (command, flags, verb, done) => {
+    const r = await runReal(ar(command, String(EXPENSE_ID), ...flags, '--if-match', ETAG), {
+      env: ENV,
+      fetch: () => done(),
+    });
+    expect(r.code).toBe(0);
+    expect(r.fetches).toHaveLength(1);
+    expect(r.fetches[0].init.method).toBe(verb);
+    expect(header(r.fetches[0].init, 'If-Match')).toBe(ETAG);
+  });
+
   it('commit-expense names the terms and the recipient', async () => {
     const onAccount = {
       ...EXPENSE,

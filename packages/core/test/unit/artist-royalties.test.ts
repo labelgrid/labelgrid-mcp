@@ -1313,9 +1313,14 @@ describe('conditional expense writes', () => {
 
   it('a 412 says nothing was written and to read and decide again, after one request', async () => {
     const message = 'It changed. Re-fetch it and retry with the current ETag.';
-    for (const body of [{ message, error_code: 'PRECONDITION_FAILED' }, { message }]) {
+    const bodies = [
+      JSON.stringify({ message, error_code: 'PRECONDITION_FAILED' }),
+      JSON.stringify({ message }),
+      `<html><body>${message}</body></html>`,
+    ];
+    for (const body of bodies) {
       for (const [verb, send] of writes) {
-        const { client, calls } = clientWith(() => raw(412, JSON.stringify(body)));
+        const { client, calls } = clientWith(() => raw(412, body));
         const error = errorOf(await send(client, { ifMatch: TAG }));
         expect(error.code).toBe('PRECONDITION_FAILED');
         expect(error.status).toBe(412);
