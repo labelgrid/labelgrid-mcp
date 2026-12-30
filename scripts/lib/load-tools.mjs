@@ -33,6 +33,7 @@ export async function loadToolSchemas() {
     setupMode: false,
     writes: true,
     fullWrites: true,
+    expenseCommits: true,
     toolsets: new Set(KNOWN_TOOLSETS),
   };
   const apiClient = new LabelGridClient({

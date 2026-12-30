@@ -1,6 +1,7 @@
 /** The complete tool catalog, in registration order. */
 
 import { accountTools } from './account.js';
+import { artistRoyaltyTools } from './artist-royalties.js';
 import { catalogTools } from './catalog.js';
 import { distributionTools } from './distribution.js';
 import { financeTools } from './finance.js';
@@ -18,6 +19,7 @@ export function allTools(): ToolDef[] {
     ...releaseTools,
     ...insightsTools,
     ...financeTools,
+    ...artistRoyaltyTools,
     ...webhookTools,
     ...distributionTools,
   ];

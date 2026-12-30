@@ -1,93 +1,44 @@
 /**
  * Finance toolset: the consolidated financial query (statements, transactions,
- * royalty breakdowns) and statement downloads. All read-only.
+ * royalty breakdowns) and statement downloads, including artist statement PDFs.
+ * Both tools here are read-only; the toolset's artist expense tools write.
  *
- * `download_statement` fetches a file body. It validates the caller-supplied
- * `save_to_path` and writes ONLY there; a CSV without a save path is returned
- * inline, truncated at 100KB. Downloads use an authenticated raw GET (the
- * shared client's JSON path would corrupt binary PDFs), with the same auth
- * headers the client sends.
+ * `download_statement` saves a file to the caller-supplied `save_to_path`,
+ * after validating it, and writes ONLY there. The PDFs come from an
+ * authenticated raw GET (the shared client's JSON path would corrupt binary
+ * bytes). The csv export is a JSON answer first: it is either still being built
+ * or holds a signed link to a ZIP, which is fetched without auth headers.
  */
 
 import { randomBytes } from 'node:crypto';
 import {
-  copyFileSync,
+  closeSync,
   createWriteStream,
-  constants as fsConstants,
+  fstatSync,
   linkSync,
+  lstatSync,
   openSync,
+  readSync,
   realpathSync,
   statSync,
   unlinkSync,
-  writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { ApiError, ApiResult } from '@labelgrid/core';
+import {
+  type ApiError,
+  type ApiResult,
+  STATEMENT_PERIOD_PATTERN,
+  accessHintError,
+  artistRoyaltyPaths,
+  isArtistAccountId,
+  statementPeriodType,
+} from '@labelgrid/core';
 import { z } from 'zod';
 import { applyProjection } from '../projection.js';
-import type { ToolDef } from './types.js';
-
-const INLINE_CSV_LIMIT = 100 * 1024;
-
-/**
- * Hard ceiling on the CSV body read into memory when NO save_to_path is given.
- * A larger export must be written to disk (save_to_path streams it); reading an
- * unbounded body inline is exactly the memory blow-up this bound prevents.
- */
-const MAX_INLINE_DOWNLOAD_BYTES = 10 * 1024 * 1024;
-
-/**
- * Reads a text body with a byte ceiling enforced up front (Content-Length) AND
- * mid-stream: it aborts the moment the running byte count crosses `max`, so an
- * oversized body is never fully buffered. Returns the decoded text or a
- * RESPONSE_TOO_LARGE error naming save_to_path as the way to handle a big export.
- */
-async function readBoundedText(res: Response, max: number): Promise<string | ApiError> {
-  const tooLarge: ApiError = {
-    code: 'RESPONSE_TOO_LARGE',
-    message: `The export exceeds the ${max}-byte inline limit. Pass save_to_path to stream it to a file instead.`,
-    status: res.status,
-  };
-  const declared = Number.parseInt(res.headers.get('Content-Length') ?? '', 10);
-  if (!Number.isNaN(declared) && declared > max) {
-    // Cancel the still-live body so the connection is released rather than held
-    // open (the mid-stream path below cancels via the reader).
-    await res.body?.cancel().catch(() => {});
-    return tooLarge;
-  }
-  if (!res.body) {
-    const text = await res.text();
-    return Buffer.byteLength(text) > max ? tooLarge : text;
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > max) {
-        try {
-          await reader.cancel();
-        } catch {
-          // best-effort — the size bound is what matters
-        }
-        return tooLarge;
-      }
-      chunks.push(value);
-    }
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder('utf-8').decode(merged);
-}
+import type { ToolContext, ToolDef } from './types.js';
 
 /** True when `child` is `root` itself or nested beneath it (after realpath). */
 function isWithin(root: string, child: string): boolean {
@@ -106,13 +57,13 @@ function isWithin(root: string, child: string): boolean {
  * canonical write path — `join(realpath(parent), basename)` — so the caller
  * writes to the resolved location, not the caller-supplied path whose parent
  * symlink could be swapped between this check and the write (a TOCTOU escape).
- * Writing itself is exclusive (see writeNewFile), so this never overwrites an
+ * Writing itself is exclusive (see streamNewFile), so this never overwrites an
  * existing file.
  */
 function validateSavePath(
   p: string,
   allowedRoot: string | undefined,
-): { canonicalPath: string } | ApiError {
+): { canonicalPath: string; dev: bigint; ino: bigint } | ApiError {
   if (!isAbsolute(p)) {
     return {
       code: 'INVALID_PATH',
@@ -132,8 +83,13 @@ function validateSavePath(
     };
   }
   let isDir = false;
+  let dev = 0n;
+  let ino = 0n;
   try {
-    isDir = statSync(realDir).isDirectory();
+    const stat = statSync(realDir, { bigint: true });
+    isDir = stat.isDirectory();
+    dev = stat.dev;
+    ino = stat.ino;
   } catch {
     isDir = false;
   }
@@ -151,7 +107,7 @@ function validateSavePath(
       status: 0,
     };
   }
-  return { canonicalPath: join(realDir, basename(p)) };
+  return { canonicalPath: join(realDir, basename(p)), dev, ino };
 }
 
 /** Filesystem errors that mean "hardlinks are not supported here". */
@@ -166,28 +122,159 @@ function unlinkSafe(p: string): void {
   }
 }
 
-/**
- * Writes a file with exclusive creation ('wx'): an existing path is NEVER
- * overwritten. Returns FILE_EXISTS on collision, or a structured write error,
- * or null on success.
- */
-function writeNewFile(path: string, data: string | Buffer): ApiError | null {
+/** A file's device and inode, as bigint so a large inode is never rounded. */
+type FileId = { dev: bigint; ino: bigint };
+
+function sameId(a: FileId, b: FileId): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Whether `path` still names the file `id` (same device and inode, not a symlink). */
+function namesFile(path: string, id: FileId): boolean {
   try {
-    writeFileSync(path, data, { flag: 'wx' });
-    return null;
+    const named = lstatSync(path, { bigint: true });
+    return named.isFile() && sameId(named, id);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `path` still names the file open on `fd`. */
+function sameFile(fd: number, path: string): boolean {
+  try {
+    return namesFile(path, fstatSync(fd, { bigint: true }));
+  } catch {
+    return false;
+  }
+}
+
+/** The temp file this process created: its path, its identity and its directory's. */
+type Temp = FileId & { path: string; dir: FileId | undefined };
+
+/** The identity of the directory holding `path`; undefined when it cannot be read. */
+function directoryId(path: string): FileId | undefined {
+  try {
+    const { dev, ino } = statSync(dirname(path), { bigint: true });
+    return { dev, ino };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads the identity of the temp just created on `fd`; throws when it cannot. */
+function identifyTemp(fd: number, path: string, dir: FileId | undefined): Temp {
+  try {
+    const { dev, ino } = fstatSync(fd, { bigint: true });
+    return { path, dev, ino, dir };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      return {
-        code: 'FILE_EXISTS',
-        message: `A file already exists at ${path}. This tool never overwrites — choose a new path.`,
-        status: 0,
-      };
+    const reason = err instanceof Error ? err.message : 'unknown error';
+    throw new Error(`${reason}; a partial file may remain`);
+  }
+}
+
+/**
+ * What the temp's path names now: `ours`, the file this process created;
+ * `changed`, another file, or no readable file and not the same directory; or
+ * the error when neither is shown (the temp alone is gone, or cannot be read).
+ */
+function tempState(temp: Temp): 'ours' | 'changed' | { unsure: unknown } {
+  try {
+    const named = lstatSync(temp.path, { bigint: true });
+    return named.isFile() && sameId(named, temp) ? 'ours' : 'changed';
+  } catch (err) {
+    if (temp.dir === undefined) return { unsure: err };
+    const dir = directoryId(temp.path);
+    return dir !== undefined && sameId(dir, temp.dir) ? { unsure: err } : 'changed';
+  }
+}
+
+/** Why the temp must not be read or published under its path; null when it may. */
+function tempProblem(temp: Temp, path: string): ApiError | null {
+  const state = tempState(temp);
+  if (state === 'ours') return null;
+  return state === 'changed' ? saveDirChanged(path) : writeFailed(path, state.unsure);
+}
+
+/**
+ * Removes the temp only while its path still names it, and returns `error`; or,
+ * when the path names something else, removes nothing and says so instead.
+ * Node cannot unlink by descriptor, so a swap between this check and the
+ * unlink is not detected.
+ */
+function discardTemp(temp: Temp, path: string, error: ApiError): ApiError {
+  const state = tempState(temp);
+  if (state === 'changed') return saveDirChanged(path);
+  if (state === 'ours') unlinkSafe(temp.path);
+  return error;
+}
+
+/**
+ * Drops the temp after `published` was put at `path`. An error only when the
+ * temp's path no longer names it and `path` no longer names the published file.
+ */
+function dropPublishedTemp(temp: Temp, path: string, published: FileId): ApiError | null {
+  if (tempState(temp) === 'ours') {
+    unlinkSafe(temp.path);
+    return null;
+  }
+  if (namesFile(path, published)) return null;
+  return {
+    code: 'INVALID_PATH',
+    message: `The save directory changed while the download was being saved; the file may be in the original directory instead of at ${path}.`,
+    status: 0,
+  };
+}
+
+function saveDirChanged(path: string): ApiError {
+  return {
+    code: 'INVALID_PATH',
+    message: `The save directory changed during the download; nothing was saved to ${path}, and a partial file may remain in the original directory.`,
+    status: 0,
+  };
+}
+
+/** Closes a descriptor whose close error does not matter. */
+function closeSafe(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // only read from, or its file is being dropped
+  }
+}
+
+/**
+ * Copies the temp, read through `src`, into the destination open on `out`, then
+ * closes `out`. Returns the destination's identity, or the failure. On a
+ * failure the destination is removed only while `path` still names the file
+ * this process created.
+ */
+function copyIntoOwned(
+  temp: Temp,
+  src: number,
+  out: number,
+  path: string,
+): FileId | { failure: unknown } {
+  try {
+    // A directory swapped just before the destination was created gets no bytes.
+    if (tempState(temp) !== 'ours') throw new Error('the temporary file changed before the copy');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (let position = 0; ; ) {
+      const read = readSync(src, chunk, 0, chunk.length, position);
+      if (read === 0) break;
+      position += read;
+      let written = 0;
+      while (written < read) written += writeSync(out, chunk, written, read - written);
     }
-    return {
-      code: 'WRITE_FAILED',
-      message: `Could not write to ${path}: ${err instanceof Error ? err.message : 'unknown error'}.`,
-      status: 0,
-    };
+    const { dev, ino } = fstatSync(out, { bigint: true });
+    if (!namesFile(path, { dev, ino })) {
+      return { failure: new Error('the destination changed during the copy') };
+    }
+    return { dev, ino };
+  } catch (failure) {
+    if (sameFile(out, path)) unlinkSafe(path);
+    return { failure };
+  } finally {
+    closeSync(out);
   }
 }
 
@@ -198,33 +285,102 @@ function writeNewFile(path: string, data: string | Buffer): ApiError | null {
  * then atomically hard-linked into place — the link is both atomic AND exclusive
  * (EEXIST → FILE_EXISTS), so a transfer that fails mid-stream leaves NO file at
  * `path` and NO temp sibling behind. On a filesystem without hardlinks
- * (EPERM/ENOTSUP/EXDEV/…) it falls back to an exclusive copy (COPYFILE_EXCL).
- * Never buffers the whole body in memory.
+ * (EPERM/ENOTSUP/EXDEV/…) it falls back to a copy into a destination it creates exclusively.
+ * A null body or zero bytes is EMPTY_DOWNLOAD. Never buffers the whole body in memory.
+ * The temp is removed or published only while its path still names the file
+ * created here; otherwise INVALID_PATH, and the partial file may remain.
  */
 async function streamNewFile(
   path: string,
   body: ReadableStream<Uint8Array> | null,
+  opts: StreamOptions,
 ): Promise<{ bytes: number } | ApiError> {
-  if (body === null) {
-    const err = writeNewFile(path, Buffer.alloc(0));
-    return err ?? { bytes: 0 };
-  }
+  if (body === null) return emptyDownload(path);
   const source = Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]);
   const tmpResult = await streamToTempSibling(path, source);
-  if ('code' in tmpResult) return tmpResult;
-  return finalizeNewFile(tmpResult.tmp, path);
+  if ('error' in tmpResult) {
+    return tmpResult.sourceFailed ? (opts.sourceError ?? tmpResult.error) : tmpResult.error;
+  }
+  const { temp, fd } = tmpResult;
+  try {
+    const checked =
+      tempProblem(temp, path) ?? checkTemp(fd, path, opts) ?? opts.recheck?.() ?? null;
+    if (checked !== null) return discardTemp(temp, path, checked);
+    return finalizeNewFile(temp, fd, path);
+  } finally {
+    closeSafe(fd);
+  }
+}
+
+/** What a finished transfer must show before it is moved into place. */
+type StreamOptions = {
+  /** The file's first bytes must equal these, else DOWNLOAD_FAILED. */
+  signature?: Buffer;
+  /** These bytes must appear within the file's last 1024 bytes, else DOWNLOAD_FAILED. */
+  trailer?: Buffer;
+  /** Run after the checks and before publishing; an error removes the temp and is returned. */
+  recheck?: () => ApiError | null;
+  /** Returned instead of WRITE_FAILED when the body stream itself fails. */
+  sourceError?: ApiError;
+};
+
+/** How far from the end of the file the trailer is looked for. */
+const TRAILER_WINDOW = 1024;
+
+function emptyDownload(path: string): ApiError {
+  return {
+    code: 'EMPTY_DOWNLOAD',
+    message: `The download returned no bytes; nothing was written to ${path}.`,
+    status: 0,
+  };
+}
+
+/** Checks the temp file open on `fd` against the stream options; null when it passes. */
+function checkTemp(fd: number, path: string, opts: StreamOptions): ApiError | null {
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return emptyDownload(path);
+    if (opts.signature !== undefined) {
+      const head = Buffer.alloc(opts.signature.length);
+      const read = readSync(fd, head, 0, head.length, 0);
+      if (read !== head.length || !head.equals(opts.signature)) {
+        return {
+          code: 'DOWNLOAD_FAILED',
+          message: `The download is not the expected file type; nothing was written to ${path}.`,
+          status: 0,
+        };
+      }
+    }
+    if (opts.trailer !== undefined) {
+      const length = Math.min(size, TRAILER_WINDOW);
+      const tail = Buffer.alloc(length);
+      const read = readSync(fd, tail, 0, length, size - length);
+      if (read !== length || !tail.includes(opts.trailer)) {
+        return {
+          code: 'DOWNLOAD_FAILED',
+          message: `The download is not a complete file; nothing was written to ${path}.`,
+          status: 0,
+        };
+      }
+    }
+    return null;
+  } catch (err) {
+    return writeFailed(path, err);
+  }
 }
 
 /**
  * Streams `source` into a temp sibling of `finalPath`, created exclusively
  * ('wx'). A collision with a stale temp (a dead process) is retried once with a
- * random suffix. On a mid-stream failure the partial temp is removed. Returns
- * the temp path, or a structured error.
+ * random suffix. On a mid-stream failure the partial temp is removed, and
+ * `sourceFailed` says whether the source stream failed first (rather than the
+ * write). Returns the temp and a read descriptor on it, which the caller
+ * closes, or a structured error.
  */
 async function streamToTempSibling(
   finalPath: string,
   source: Readable,
-): Promise<{ tmp: string } | ApiError> {
+): Promise<{ temp: Temp; fd: number } | { error: ApiError; sourceFailed: boolean }> {
   const candidates = [
     `${finalPath}.partial-${process.pid}`,
     `${finalPath}.partial-${process.pid}-${randomBytes(6).toString('hex')}`,
@@ -232,64 +388,110 @@ async function streamToTempSibling(
   // Secure the temp fd BEFORE attaching the pipeline: pipeline() destroys its
   // streams on failure, so an open-time EEXIST (stale temp) must be resolved
   // without touching the source, or the retry would pipe a destroyed body.
+  const dir = directoryId(finalPath);
   let tmp: string | undefined;
-  let fd: number | undefined;
+  let out: number | undefined;
   let lastErr: unknown;
   for (const candidate of candidates) {
     try {
-      fd = openSync(candidate, 'wx', 0o600);
+      out = openSync(candidate, 'wx', 0o600);
       tmp = candidate;
       break;
     } catch (err) {
       lastErr = err;
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return writeFailed(finalPath, err);
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        return { error: writeFailed(finalPath, err), sourceFailed: false };
+      }
     }
   }
-  if (tmp === undefined || fd === undefined) return writeFailed(finalPath, lastErr);
-  const ws = createWriteStream(tmp, { fd }); // autoClose closes the fd either way
+  if (tmp === undefined || out === undefined) {
+    return { error: writeFailed(finalPath, lastErr), sourceFailed: false };
+  }
+  // A read descriptor held until the download ends: the checks and the copy read
+  // the file itself, and its inode cannot be reused while it is open.
+  let temp: Temp | undefined;
+  let fd: number | undefined;
+  try {
+    temp = identifyTemp(out, tmp, dir);
+    fd = openSync(tmp, 'r');
+    if (!sameId(fstatSync(fd, { bigint: true }), temp)) {
+      throw new Error('the temporary file changed after it was created');
+    }
+  } catch (err) {
+    closeSafe(out);
+    if (fd !== undefined) closeSafe(fd);
+    const error = writeFailed(finalPath, err);
+    return {
+      error: temp === undefined ? error : discardTemp(temp, finalPath, error),
+      sourceFailed: false,
+    };
+  }
+  const ws = createWriteStream(tmp, { fd: out }); // autoClose closes it either way
+  // pipeline() destroys every stream with the first error, so both streams emit
+  // 'error' whichever failed; the one that emits first is the origin.
+  let firstFailure: 'source' | 'write' | undefined;
+  source.once('error', () => {
+    firstFailure ??= 'source';
+  });
+  ws.once('error', () => {
+    firstFailure ??= 'write';
+  });
   try {
     await pipeline(source, ws);
-    return { tmp };
+    return { temp, fd };
   } catch (err) {
-    unlinkSafe(tmp); // we created it, then the transfer failed — drop the partial
-    return writeFailed(finalPath, err);
+    // We created it, then the transfer failed: drop the partial. A changed
+    // directory is reported instead of the failure, whichever side failed.
+    const error = writeFailed(finalPath, err);
+    const reported = discardTemp(temp, finalPath, error);
+    closeSafe(fd);
+    return { error: reported, sourceFailed: reported === error && firstFailure === 'source' };
   }
 }
 
 /**
- * Moves a finished temp file into `path` exclusively: a hard link (atomic +
- * exclusive) with an exclusive-copy fallback where hardlinks are unavailable.
- * The temp is always removed. Returns the byte count or a structured error.
+ * Moves a finished temp file, open for reading on `fd`, into `path` exclusively:
+ * a hard link (atomic + exclusive) with an exclusive-copy fallback where
+ * hardlinks are unavailable. The temp is removed while its path still names it.
+ * Returns the byte count or a structured error.
  */
-function finalizeNewFile(tmp: string, path: string): { bytes: number } | ApiError {
+function finalizeNewFile(temp: Temp, fd: number, path: string): { bytes: number } | ApiError {
+  let bytes: number;
+  let published: FileId = temp;
   try {
-    linkSync(tmp, path);
+    bytes = fstatSync(fd).size;
+  } catch (err) {
+    return discardTemp(temp, path, writeFailed(path, err));
+  }
+  const problem = tempProblem(temp, path);
+  if (problem !== null) return problem;
+  try {
+    linkSync(temp.path, path);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'EEXIST') {
-      unlinkSafe(tmp);
-      return fileExists(path);
+    if (code === 'EEXIST') return discardTemp(temp, path, fileExists(path));
+    if (code === undefined || !HARDLINK_UNSUPPORTED.has(code)) {
+      return discardTemp(temp, path, writeFailed(path, err));
     }
-    if (code !== undefined && HARDLINK_UNSUPPORTED.has(code)) {
-      // Non-atomic fallback for filesystems without hardlinks: a reader can see
-      // the destination mid-copy (accepted for these rare filesystems), but an
-      // interrupted copy must not LEAVE a partial destination — COPYFILE_EXCL
-      // proved it did not pre-exist, so removing it on failure is safe.
-      try {
-        copyFileSync(tmp, path, fsConstants.COPYFILE_EXCL);
-      } catch (copyErr) {
-        unlinkSafe(tmp);
-        if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') return fileExists(path);
-        unlinkSafe(path);
-        return writeFailed(path, copyErr);
-      }
-    } else {
-      unlinkSafe(tmp);
-      return writeFailed(path, err);
+    // Non-atomic fallback for filesystems without hardlinks: a reader can see
+    // the destination mid-copy (accepted for these rare filesystems). The
+    // destination is first created exclusively and the bytes go through that
+    // one descriptor, so a path swapped after the create is never written
+    // through; only the file this process created is removed when the copy fails.
+    const moved = tempProblem(temp, path);
+    if (moved !== null) return moved;
+    let out: number;
+    try {
+      out = openSync(path, 'wx', 0o600);
+    } catch (createErr) {
+      const exists = (createErr as NodeJS.ErrnoException).code === 'EEXIST';
+      return discardTemp(temp, path, exists ? fileExists(path) : writeFailed(path, createErr));
     }
+    const copied = copyIntoOwned(temp, fd, out, path);
+    if ('failure' in copied) return discardTemp(temp, path, writeFailed(path, copied.failure));
+    published = copied;
   }
-  unlinkSafe(tmp);
-  return { bytes: statSync(path).size };
+  return dropPublishedTemp(temp, path, published) ?? { bytes };
 }
 
 function fileExists(path: string): ApiError {
@@ -308,29 +510,311 @@ function writeFailed(path: string, err: unknown): ApiError {
   };
 }
 
+const ACCOUNT_ID_MESSAGE =
+  "account_id is the artist account's account_number (a UUID), not a numeric id.";
+
+const PDF_SIGNATURE = Buffer.from('%PDF-');
+const PDF_TRAILER = Buffer.from('%%EOF');
+
+const ZIP_SIGNATURE = Buffer.from('PK\x03\x04', 'latin1');
+const ZIP_TRAILER = Buffer.from('PK\x05\x06', 'latin1');
+
+function selectorError(message: string): ApiResult<unknown> {
+  return { error: { code: 'INVALID_SELECTOR', message, status: 0 } };
+}
+
+/** A validated save path, and a check that its directory is still the same one. */
+type SaveTarget = { path: string; recheck: () => ApiError | null };
+
+/**
+ * Validates save_to_path. `recheck` validates it again: a parent directory
+ * swapped during the network wait must not receive the file.
+ */
+function saveTarget(savePath: string, downloadDir: string | undefined): SaveTarget | ApiError {
+  const validated = validateSavePath(savePath, downloadDir);
+  if ('code' in validated) return validated;
+  const recheck = (): ApiError | null => {
+    const again = validateSavePath(savePath, downloadDir);
+    if (
+      'code' in again ||
+      again.canonicalPath !== validated.canonicalPath ||
+      again.dev !== validated.dev ||
+      again.ino !== validated.ino
+    ) {
+      return {
+        code: 'INVALID_PATH',
+        message: 'The directory of save_to_path changed during the download; nothing was written.',
+        status: 0,
+      };
+    }
+    return null;
+  };
+  return { path: validated.canonicalPath, recheck };
+}
+
+/**
+ * Saves a PDF answer to `target`. A file is published only for status 200,
+ * media type application/pdf, at least one byte, the PDF signature and its end
+ * marker; anything else leaves no file behind.
+ */
+async function savePdf(target: SaveTarget, res: Response): Promise<ApiResult<unknown>> {
+  const moved = target.recheck();
+  if (moved !== null) {
+    await res.body?.cancel().catch(() => {});
+    return { error: moved };
+  }
+  const mediaType = (res.headers.get('Content-Type') ?? '').split(';')[0].trim().toLowerCase();
+  if (res.status !== 200 || mediaType !== 'application/pdf') {
+    await res.body?.cancel().catch(() => {});
+    return {
+      error: {
+        code: 'DOWNLOAD_FAILED',
+        message: `The statement download answered ${res.status} with ${mediaType || 'no media type'}, not a PDF; nothing was written.`,
+        status: res.status,
+      },
+    };
+  }
+  const written = await streamNewFile(target.path, res.body, {
+    signature: PDF_SIGNATURE,
+    trailer: PDF_TRAILER,
+    recheck: target.recheck,
+  });
+  if ('code' in written) return { error: written };
+  return { data: { saved_to: target.path, bytes: written.bytes } };
+}
+
+/** Writes an artist statement PDF to save_to_path. */
+async function downloadArtistStatement(
+  args: Record<string, unknown>,
+  savePath: string | undefined,
+  client: ToolContext['client'],
+  downloadDir: string | undefined,
+): Promise<ApiResult<unknown>> {
+  const account = args.account_id;
+  const period = args.period;
+  if (account === undefined) {
+    return selectorError(
+      "format 'artist_statement_pdf' requires `account_id` — the account_number UUID.",
+    );
+  }
+  if (period === undefined) {
+    return selectorError("format 'artist_statement_pdf' requires `period` — YYYY-MM or Q1YYYY.");
+  }
+  if (savePath === undefined) {
+    return selectorError(
+      "format 'artist_statement_pdf' requires `save_to_path` — an absolute path to write the binary PDF to.",
+    );
+  }
+  if (!isArtistAccountId(account)) return selectorError(ACCOUNT_ID_MESSAGE);
+  if (statementPeriodType(period) === undefined) {
+    return selectorError('period must be a month YYYY-MM or a quarter Q1YYYY to Q4YYYY.');
+  }
+  const target = saveTarget(savePath, downloadDir);
+  if ('code' in target) return { error: target };
+  const result = await client.getRaw(artistRoyaltyPaths.statementPdf(account, period as string));
+  if (!result.ok) return { error: accessHintError(result.error) };
+  return savePdf(target, result.res);
+}
+
+/**
+ * The `uri` of a finished export when it is an https URL without a user name or
+ * password, else undefined.
+ */
+function exportLink(data: unknown): string | undefined {
+  if (data === null || typeof data !== 'object') return undefined;
+  const uri = (data as { uri?: unknown }).uri;
+  if (typeof uri !== 'string') return undefined;
+  try {
+    const { protocol, username, password } = new URL(uri);
+    return protocol === 'https:' && username === '' && password === '' ? uri : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the answer to an export request says that the export before it failed. */
+function previousExportFailed(data: unknown): boolean {
+  if (data === null || typeof data !== 'object') return false;
+  return (data as { context?: unknown }).context === 'previous_export_failed';
+}
+
+/**
+ * The route and query of a csv export, or undefined unless the arguments are
+ * exactly one complete selector: an invoice number, or both dates. An argument
+ * that is present must not be blank.
+ */
+function exportRequest(
+  args: Record<string, unknown>,
+): { path: string; query?: Record<string, unknown> } | undefined {
+  const { invoice_number: invoice, start_date, end_date } = args;
+  const filled = (value: unknown) => typeof value === 'string' && value.trim() !== '';
+  if (filled(invoice) && start_date === undefined && end_date === undefined) {
+    return { path: `/statements/${encodeURIComponent(String(invoice))}/csv` };
+  }
+  if (invoice === undefined && filled(start_date) && filled(end_date)) {
+    return { path: '/statements/export/csv', query: { start_date, end_date } };
+  }
+  return undefined;
+}
+
+/** Whether anything, a dangling symlink included, is at `path`. */
+function isTaken(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Asks once for a csv export and saves the finished ZIP to save_to_path. Every
+ * argument problem and an existing file are refused before the request, because
+ * the request itself can start an export. An export that is still being built is
+ * a result with `export_status: 'pending'`, not an error; it also has
+ * `previous_export_failed: true` when the answer says that the previous export
+ * failed. No error here holds the link, and a failure of the storage body
+ * stream is reported in fixed text.
+ */
+async function downloadStatementExport(
+  args: Record<string, unknown>,
+  savePath: string | undefined,
+  client: ToolContext['client'],
+  downloadDir: string | undefined,
+): Promise<ApiResult<unknown>> {
+  const request = exportRequest(args);
+  if (request === undefined) {
+    return selectorError(
+      "format 'csv' requires either `invoice_number`, or both `start_date` and `end_date`, and not blank.",
+    );
+  }
+  if (savePath === undefined) {
+    return selectorError(
+      "format 'csv' requires `save_to_path` — an absolute path ending in .zip to write the export to.",
+    );
+  }
+  if (!savePath.toLowerCase().endsWith('.zip')) {
+    return {
+      error: {
+        code: 'INVALID_PATH',
+        message: `The export is a ZIP, so save_to_path must end in .zip (received: ${savePath}).`,
+        status: 0,
+      },
+    };
+  }
+  const target = saveTarget(savePath, downloadDir);
+  if ('code' in target) return { error: target };
+  if (isTaken(target.path)) return { error: fileExists(target.path) };
+
+  const { result, status } = await client.exchange<unknown>('GET', request.path, {
+    query: request.query,
+  });
+  // A 202 or 409 whose body could not be read keeps its own error.
+  const pending =
+    'error' in result ? status === 409 && result.error.code === 'CONFLICT' : status === 202;
+  if (pending) {
+    if ('data' in result && previousExportFailed(result.data)) {
+      return {
+        data: {
+          export_status: 'pending',
+          previous_export_failed: true,
+          message:
+            'The previous export failed and produced no file. A new export is queued; nothing was written. Tell the user. If an earlier call already reported a failure for this export, stop and tell the user to contact support. Otherwise make the same call again every few minutes, and if it reports a failure again or is still pending 30 minutes from now, stop and tell the user to contact support.',
+        },
+      };
+    }
+    return {
+      data: {
+        export_status: 'pending',
+        message:
+          'The export is not ready yet; nothing was written. An export can take more than 15 minutes. Make the same call again every few minutes. If it is still pending 30 minutes after the first call, or after the last reported failure, stop and tell the user.',
+      },
+    };
+  }
+  if ('error' in result) return result;
+  if (status !== 200) {
+    return {
+      error: {
+        code: 'DOWNLOAD_FAILED',
+        message: `The export request answered status ${status}, not 200; nothing was written.`,
+        status,
+      },
+    };
+  }
+  const link = exportLink(result.data);
+  if (link === undefined) {
+    return {
+      error: {
+        code: 'DOWNLOAD_URL_INVALID',
+        message: 'The export answer did not contain a usable uri; nothing was written.',
+        status: 0,
+      },
+    };
+  }
+
+  let res: Response;
+  try {
+    // The link is the credential, so no auth header is sent.
+    res = await client.raw(link, { method: 'GET', redirect: 'manual' });
+  } catch (err) {
+    const timedOut =
+      err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return {
+      error: {
+        code: timedOut ? 'TIMEOUT' : 'NETWORK_ERROR',
+        message: timedOut
+          ? 'Fetching the export from storage timed out; nothing was written.'
+          : 'Fetching the export from storage failed before a response arrived; nothing was written.',
+        status: 0,
+      },
+    };
+  }
+  const moved = target.recheck();
+  if (moved !== null) {
+    await res.body?.cancel().catch(() => {});
+    return { error: moved };
+  }
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => {});
+    return {
+      error: {
+        code: 'DOWNLOAD_FAILED',
+        message: `Fetching the export from storage failed with status ${res.status}; nothing was written.`,
+        status: res.status,
+      },
+    };
+  }
+  const written = await streamNewFile(target.path, res.body, {
+    signature: ZIP_SIGNATURE,
+    trailer: ZIP_TRAILER,
+    recheck: target.recheck,
+    sourceError: {
+      code: 'DOWNLOAD_FAILED',
+      message:
+        'The transfer from storage stopped before the file was complete; nothing was written.',
+      status: 0,
+    },
+  });
+  if ('code' in written) return { error: written };
+  return { data: { export_status: 'ready', saved_to: target.path, bytes: written.bytes } };
+}
+
 const queryFinancials: ToolDef = {
   name: 'query_financials',
   toolset: 'finance',
   gate: 'read',
   title: 'Query financial data',
   description:
-    'Query your financial data. Pick ONE view with `view`: ' +
-    '`statements` lists your royalty statements, paginated — `filters`: label_id, release_id, isrc, upc, start_date/end_date; group_by="release" rolls totals up per release. ' +
-    '`statement_detail` retrieves one statement by `invoice_number` (required). ' +
-    '`transactions` lists account transactions, paginated — same `filters` and `group_by`; sort with `sort`. ' +
-    '`royalty_breakdown` returns a cursor-paginated royalty breakdown — `group_by` is REQUIRED for this view: a comma-separated, ordered subset of: track, dsp, release, territory, period (e.g. "release,dsp"); same `filters`; pass `cursor` to page. ' +
-    "Use download_statement for statement line items (CSV) or the invoice PDF. response_format:'detailed' returns the verbatim API response.",
+    'Query your financial data. Pick ONE `view`: ' +
+    '`statements`: your royalty statements, paginated — `filters`: label_id, release_id, isrc, upc, start_date/end_date; group_by="release" rolls totals up per release. ' +
+    '`statement_detail`: one statement by `invoice_number` (required). ' +
+    '`transactions`: account transactions, paginated — same `filters` and `group_by`; sort with `sort`. ' +
+    '`royalty_breakdown`: cursor-paginated — `group_by` is REQUIRED: a comma-separated, ordered subset of: track, dsp, release, territory, period (e.g. "release,dsp"); same `filters`; pass `cursor` to page. ' +
+    'Statement line items (CSV) or the invoice PDF: download_statement.',
   inputShape: {
-    view: z
-      .enum(['statements', 'statement_detail', 'transactions', 'royalty_breakdown'])
-      .describe('Which financial read.'),
+    view: z.enum(['statements', 'statement_detail', 'transactions', 'royalty_breakdown']),
     invoice_number: z.string().optional().describe('Required for view statement_detail.'),
-    group_by: z
-      .string()
-      .optional()
-      .describe(
-        'Required for royalty_breakdown; "release" rolls statements/transactions up per release.',
-      ),
+    group_by: z.string().optional().describe('Required for royalty_breakdown.'),
     sort: z.string().optional().describe('Sort expression (view transactions).'),
     filters: z
       .record(z.string(), z.unknown())
@@ -342,7 +826,7 @@ const queryFinancials: ToolDef = {
     response_format: z
       .enum(['concise', 'detailed'])
       .optional()
-      .describe("'concise' (default) or 'detailed'."),
+      .describe("'concise' (default) or 'detailed' (verbatim API response)."),
   },
   annotations: { readOnlyHint: true },
   handler: async (args, { client }) => {
@@ -393,24 +877,46 @@ const downloadStatement: ToolDef = {
   gate: 'read',
   title: 'Download a statement file',
   description:
-    "Download statement files. `format: 'csv'` downloads statement line items — pass invoice_number for one statement, OR a start_date/end_date range to export across statements; with save_to_path the CSV is written there and the byte count returned; otherwise it is returned inline, truncated at 100KB (truncated: true) — use save_to_path for large exports. `format: 'invoice_pdf'` downloads the invoice PDF — invoice_number and save_to_path are both REQUIRED (the PDF is binary). An existing file is never overwritten (returns FILE_EXISTS).",
+    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'`: statement line items as a ZIP of one or more CSV files, or a no-data note; save_to_path (ending in .zip) REQUIRED, with invoice_number (exports that statement's whole calendar month) OR start_date and end_date (whole months). `export_status: 'pending'`: the export is still being built and no file was written; repeat the same call every few minutes; if still pending after 30 minutes, stop and tell the user. `previous_export_failed: true`: the last export failed and a new one is queued; if it comes back again, stop and tell the user to contact support. 'ready': saved. `format: 'invoice_pdf'`: the invoice PDF; invoice_number and save_to_path REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
   inputShape: {
-    format: z.enum(['csv', 'invoice_pdf']).describe('Which file.'),
+    format: z.enum(['csv', 'invoice_pdf', 'artist_statement_pdf']),
+    account_id: z.string().uuid(ACCOUNT_ID_MESSAGE).optional(),
+    period: z.string().regex(STATEMENT_PERIOD_PATTERN).optional(),
     invoice_number: z
       .string()
       .optional()
-      .describe('Single-statement invoice number. Required for format invoice_pdf.'),
-    start_date: z.string().optional().describe('CSV export range start, YYYY-MM-DD.'),
-    end_date: z.string().optional().describe('CSV export range end, YYYY-MM-DD.'),
+      .describe('Statement invoice number. Required for invoice_pdf.'),
+    start_date: z.string().optional().describe('CSV range start, YYYY-MM-DD.'),
+    end_date: z.string().optional().describe('CSV range end, YYYY-MM-DD.'),
     save_to_path: z
       .string()
       .optional()
-      .describe('Absolute path (its parent directory must exist) to write the file to.'),
+      .describe('Absolute file path; its parent directory must exist.'),
   },
   annotations: { readOnlyHint: true },
   handler: async (args, { client, config }): Promise<ApiResult<unknown>> => {
     const invoice = args.invoice_number as string | undefined;
     const savePath = args.save_to_path as string | undefined;
+
+    // Each format takes only its own selectors.
+    const foreign =
+      args.format === 'artist_statement_pdf'
+        ? ['invoice_number', 'start_date', 'end_date']
+        : ['account_id', 'period'];
+    const misplaced = foreign.find((key) => args[key] !== undefined);
+    if (misplaced !== undefined) {
+      return {
+        error: {
+          code: 'INVALID_SELECTOR',
+          message: `format '${String(args.format)}' does not take \`${misplaced}\`.`,
+          status: 0,
+        },
+      };
+    }
+
+    if (args.format === 'artist_statement_pdf') {
+      return downloadArtistStatement(args, savePath, client, config.downloadDir);
+    }
 
     if (args.format === 'invoice_pdf') {
       if (invoice === undefined || invoice === '') {
@@ -433,48 +939,15 @@ const downloadStatement: ToolDef = {
           },
         };
       }
-      const validated = validateSavePath(savePath, config.downloadDir);
-      if ('code' in validated) return { error: validated };
-      const canonicalPath = validated.canonicalPath;
+      const target = saveTarget(savePath, config.downloadDir);
+      if ('code' in target) return { error: target };
       const result = await client.getRaw(`/statements/${encodeURIComponent(invoice)}/invoice`);
       if (!result.ok) return { error: result.error };
-      const written = await streamNewFile(canonicalPath, result.res.body);
-      if ('code' in written) return { error: written };
-      return { data: { saved_to: canonicalPath, bytes: written.bytes } };
+      return savePdf(target, result.res);
     }
 
     // format === 'csv'
-    let canonicalPath: string | undefined;
-    if (savePath !== undefined) {
-      const validated = validateSavePath(savePath, config.downloadDir);
-      if ('code' in validated) return { error: validated };
-      canonicalPath = validated.canonicalPath;
-    }
-    let path: string;
-    let query: Record<string, unknown> | undefined;
-    if (invoice !== undefined && invoice !== '') {
-      path = `/statements/${encodeURIComponent(invoice)}/csv`;
-    } else {
-      // Let the core client serialize the range (its buildQuery), not a
-      // hand-rolled query string.
-      path = '/statements/export/csv';
-      query = { start_date: args.start_date, end_date: args.end_date };
-    }
-    const result = await client.getRaw(path, query);
-    if (!result.ok) return { error: result.error };
-    if (canonicalPath !== undefined) {
-      // Stream the export straight to disk — never buffer the whole CSV.
-      const written = await streamNewFile(canonicalPath, result.res.body);
-      if ('code' in written) return { error: written };
-      return { data: { saved_to: canonicalPath, bytes: written.bytes } };
-    }
-    // Inline: read with the byte ceiling enforced (Content-Length + mid-stream).
-    const text = await readBoundedText(result.res, MAX_INLINE_DOWNLOAD_BYTES);
-    if (typeof text !== 'string') return { error: text };
-    const totalBytes = Buffer.byteLength(text);
-    const truncated = text.length > INLINE_CSV_LIMIT;
-    const content = truncated ? text.slice(0, INLINE_CSV_LIMIT) : text;
-    return { data: { content, truncated, bytes: totalBytes } };
+    return downloadStatementExport(args, savePath, client, config.downloadDir);
   },
 };
 

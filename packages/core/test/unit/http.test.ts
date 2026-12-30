@@ -311,6 +311,80 @@ describe('LabelGridClient error normalization', () => {
     }
   });
 
+  describe('a 422 proof refusal', () => {
+    const message = 'This release still needs supporting documents before it can be resubmitted.';
+    const details = { '9001': ['track_license', 'review_document'] };
+    const sentBackAt = '2026-12-03T10:15:00+00:00';
+    const requirements = [
+      {
+        code: 9001,
+        issue_ids: [9012, 9013],
+        missing: ['track_license', 'review_document'],
+        document_types: ['rights_proof'],
+        extra: ['kept'],
+      },
+    ];
+
+    it('passes through the send-back time and requirements of a 422 proof refusal', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(422, {
+          message,
+          error_code: 'proof_documents_required',
+          details,
+          sendback_at: sentBackAt,
+          requirements,
+        }),
+      );
+      const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases/9/distribute');
+      expect(isOk(r)).toBe(false);
+      if (!isOk(r)) {
+        expect(r.error).toMatchObject({
+          code: 'proof_documents_required',
+          status: 422,
+          details,
+          sendback_at: sentBackAt,
+        });
+        // Entries arrive whole, including a key this client does not know.
+        expect(r.error.requirements).toEqual(requirements);
+      }
+    });
+
+    it('passes them through on the nested error shape too', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(422, {
+          error: { code: 'proof_documents_required', message },
+          details,
+          sendback_at: sentBackAt,
+          requirements,
+        }),
+      );
+      const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases/9/distribute');
+      expect(isOk(r)).toBe(false);
+      if (!isOk(r)) {
+        expect(r.error).toMatchObject({
+          code: 'proof_documents_required',
+          status: 422,
+          message,
+          details,
+          sendback_at: sentBackAt,
+        });
+        expect(r.error.requirements).toEqual(requirements);
+      }
+    });
+
+    it('adds neither key to an error that does not carry them', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(422, { message: 'The given data was invalid.', errors: { title: ['x'] } }),
+      );
+      const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases', {});
+      expect(isOk(r)).toBe(false);
+      if (!isOk(r)) {
+        expect('sendback_at' in r.error).toBe(false);
+        expect('requirements' in r.error).toBe(false);
+      }
+    });
+  });
+
   it('maps 422 to VALIDATION_FAILED with errors and errors_structured passthrough', async () => {
     const fetchFn = vi.fn(async () =>
       jsonResponse(422, {
@@ -607,6 +681,52 @@ describe('LabelGridClient.postMultipart', () => {
     expect(form.get('type')).toBe('cover');
     expect((form.get('file') as File).name).toBe('license.pdf');
   });
+
+  async function keyedUpload(response: () => Response) {
+    const pdf = join(dir, 'proof-replay.pdf');
+    writeFileSync(pdf, Buffer.from('%PDF-1.4'));
+    const fetchFn = vi.fn(async () => response());
+    return makeClient(fetchFn as unknown as typeof fetch).postMultipart(
+      '/x',
+      pdf,
+      'file',
+      undefined,
+      { idempotencyKey: 'retry-key-0001' },
+    );
+  }
+
+  it('marks a replayed success', async () => {
+    const r = await keyedUpload(() =>
+      jsonResponse(201, { id: 3 }, { 'Idempotency-Replayed': 'true' }),
+    );
+    expect(r).toStrictEqual({ data: { id: 3 }, replayed: true });
+  });
+
+  it('marks a replay whose response was not kept', async () => {
+    const r = await keyedUpload(() =>
+      jsonResponse(201, undefined, {
+        'Idempotency-Response-Unavailable': 'true',
+        'Idempotency-Replayed': 'true',
+      }),
+    );
+    expect(r).toStrictEqual({ data: null, replayUnavailable: true, replayed: true });
+  });
+
+  it.each([
+    ['no replay header', undefined],
+    ['a replay header of false', { 'Idempotency-Replayed': 'false' }],
+  ])('adds nothing to a success that is not a replay: %s', async (_what, headers) => {
+    const r = await keyedUpload(() => jsonResponse(201, { id: 3 }, headers));
+    expect(r).toStrictEqual({ data: { id: 3 } });
+  });
+
+  it('does not mark an error', async () => {
+    const r = await keyedUpload(() =>
+      jsonResponse(422, { message: 'no' }, { 'Idempotency-Replayed': 'true' }),
+    );
+    expect('error' in r).toBe(true);
+    expect('replayed' in r).toBe(false);
+  });
 });
 
 describe('LabelGridClient response-size bounds', () => {
@@ -845,5 +965,332 @@ describe('request timeouts', () => {
     const result = await client.get('/me');
     expect('error' in result && result.error.code).toBe('TIMEOUT');
     expect('error' in result && result.error.message).toContain('reading the response');
+  });
+});
+
+describe('LabelGridClient exchange', () => {
+  it('exchange returns the result, the HTTP status and the replay marker', async () => {
+    const ok = makeClient(
+      vi.fn(async () => jsonResponse(200, { id: 1 })) as unknown as typeof fetch,
+    );
+    expect(await ok.exchange('GET', '/x')).toEqual({
+      result: { data: { id: 1 } },
+      status: 200,
+      replayed: false,
+    });
+
+    const replay = makeClient(
+      vi.fn(async () =>
+        jsonResponse(201, { id: 2 }, { 'Idempotency-Replayed': 'true' }),
+      ) as unknown as typeof fetch,
+    );
+    expect(await replay.exchange('POST', '/x', { body: {} })).toEqual({
+      result: { data: { id: 2 } },
+      status: 201,
+      replayed: true,
+    });
+
+    const empty = makeClient(vi.fn(async () => jsonResponse(204)) as unknown as typeof fetch);
+    expect(await empty.exchange('DELETE', '/x')).toEqual({
+      result: { data: null },
+      status: 204,
+      replayed: false,
+    });
+
+    const lost = makeClient(
+      vi.fn(async () => {
+        throw new TypeError('socket hang up');
+      }) as unknown as typeof fetch,
+    );
+    const out = await lost.exchange('POST', '/x', { body: {} });
+    expect(out.status).toBe(0);
+    expect(out.replayed).toBe(false);
+    expect('error' in out.result && out.result.error.code).toBe('NETWORK_ERROR');
+  });
+
+  it.each([
+    [500, { message: 'Server Error' }, 'SERVER_ERROR'],
+    [422, { message: 'The amount may not be zero.' }, 'VALIDATION_FAILED'],
+  ])('exchange marks a replayed %i error as a replay', async (status, body, code) => {
+    const client = makeClient(
+      vi.fn(async () =>
+        jsonResponse(status, body, { 'Idempotency-Replayed': 'true' }),
+      ) as unknown as typeof fetch,
+    );
+    const out = await client.exchange('POST', '/x', { body: {} });
+    expect(out.status).toBe(status);
+    expect(out.replayed).toBe(true);
+    expect('error' in out.result && out.result.error.code).toBe(code);
+  });
+
+  it('exchange does not mark an error without the replay header', async () => {
+    const client = makeClient(
+      vi.fn(async () => jsonResponse(500, { message: 'Server Error' })) as unknown as typeof fetch,
+    );
+    const out = await client.exchange('POST', '/x', { body: {} });
+    expect(out.status).toBe(500);
+    expect(out.replayed).toBe(false);
+  });
+
+  it('exchange sends a key given without the idempotency flag', async () => {
+    const fetchFn = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse(201, { id: 4 }),
+    );
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+    await client.exchange('POST', '/x', { body: {}, idempotencyKey: 'abcd1234' });
+    const init = fetchFn.mock.calls[0][1] as RequestInit;
+    expect((init.headers as Record<string, string>)['Idempotency-Key']).toBe('abcd1234');
+  });
+
+  it('the verbs return exactly what they returned before', async () => {
+    const fetchFn = vi.fn(async () =>
+      jsonResponse(200, { id: 3 }, { 'Idempotency-Replayed': 'true' }),
+    );
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+    for (const result of [
+      await client.get('/x'),
+      await client.post('/x', {}),
+      await client.patch('/x', {}),
+      await client.delete('/x'),
+    ]) {
+      expect(result).toStrictEqual({ data: { id: 3 } });
+    }
+  });
+});
+
+describe('mutation-safe errors, getRaw redirects, and caller cancellation', () => {
+  it('uses write-safe TIMEOUT wording on mutations and never prints 0 seconds for sub-second timeouts', async () => {
+    const hangingFetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })) as unknown as typeof fetch;
+    const client = new LabelGridClient({
+      baseUrl: BASE,
+      token: 'tok',
+      fetchFn: hangingFetch,
+      version: VERSION,
+      timeoutMs: 25,
+    });
+    const read = await client.get('/releases');
+    expect('error' in read && read.error.code).toBe('TIMEOUT');
+    if ('error' in read) {
+      expect(read.error.message).toContain('25ms');
+      expect(read.error.message).not.toContain('0 seconds');
+      expect(read.error.message).toContain('Try again');
+    }
+
+    const write = await client.post('/releases/1/distribute');
+    expect('error' in write && write.error.code).toBe('TIMEOUT');
+    if ('error' in write) {
+      expect(write.error.message).toContain('25ms');
+      expect(write.error.message).not.toContain('0 seconds');
+      expect(write.error.message).not.toContain('Try again');
+      expect(write.error.message).toContain('may already have completed');
+    }
+  });
+
+  it('uses write-safe RESPONSE_TOO_LARGE wording on mutations and cancels the Content-Length body', async () => {
+    let cancelled = false;
+    const body = {
+      cancel: async () => {
+        cancelled = true;
+      },
+    };
+    const res = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'Content-Length': '10000001' }),
+      body,
+    } as unknown as Response;
+    const fetchFn = vi.fn(async () => res);
+    const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases/1/distribute');
+    expect(cancelled).toBe(true);
+    expect('error' in r && r.error.code).toBe('RESPONSE_TOO_LARGE');
+    if ('error' in r) {
+      expect(r.error.message).toContain('may already have completed');
+      expect(r.error.message).toContain('status 200');
+    }
+  });
+
+  it('getRaw sends redirect: manual and refuses 3xx redirects as DOWNLOAD_FAILED without leaking Location', async () => {
+    let cancelled = false;
+    const res = {
+      ok: false,
+      status: 302,
+      type: 'default',
+      headers: new Headers({ Location: 'https://login.example.test/signin?secret=abc' }),
+      body: {
+        cancel: async () => {
+          cancelled = true;
+        },
+      },
+    } as unknown as Response;
+    const fetchFn = vi.fn(async () => res);
+    const r = await makeClient(fetchFn as unknown as typeof fetch).getRaw(
+      '/statements/INV-1/invoice',
+    );
+    expect(lastInit(fetchFn).redirect).toBe('manual');
+    expect(cancelled).toBe(true);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.code).toBe('DOWNLOAD_FAILED');
+      expect(r.error.status).toBe(302);
+      expect(r.error.message).not.toContain('signin');
+      expect(r.error.message).not.toContain('secret=abc');
+    }
+  });
+
+  it('withSignal propagates caller abort to get, post, getRaw, and raw', async () => {
+    const hangingFetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })) as unknown as typeof fetch;
+    const base = new LabelGridClient({
+      baseUrl: BASE,
+      token: 'tok',
+      fetchFn: hangingFetch,
+      version: VERSION,
+      timeoutMs: 30_000,
+      rawTimeoutMs: 30_000,
+    });
+
+    const c1 = new AbortController();
+    const getPromise = base.withSignal(c1.signal).get('/me');
+    c1.abort(new DOMException('cancelled', 'AbortError'));
+    const getResult = await getPromise;
+    expect('error' in getResult && getResult.error.code).toBe('CANCELLED');
+
+    const c2 = new AbortController();
+    const postPromise = base.withSignal(c2.signal).post('/releases/1/distribute');
+    c2.abort(new DOMException('cancelled', 'AbortError'));
+    const postResult = await postPromise;
+    expect('error' in postResult && postResult.error.code).toBe('CANCELLED');
+    if ('error' in postResult) {
+      expect(postResult.error.message).toContain('may already have completed');
+    }
+
+    const c3 = new AbortController();
+    const rawGetPromise = base.withSignal(c3.signal).getRaw('/statements/1/invoice');
+    c3.abort(new DOMException('cancelled', 'AbortError'));
+    const rawGetResult = await rawGetPromise;
+    expect(rawGetResult.ok).toBe(false);
+    if (!rawGetResult.ok) expect(rawGetResult.error.code).toBe('CANCELLED');
+
+    const c4 = new AbortController();
+    const rawPromise = base
+      .withSignal(c4.signal)
+      .raw('https://storage.example.test/put', { method: 'PUT', body: 'x' });
+    c4.abort(new DOMException('cancelled', 'AbortError'));
+    await expect(rawPromise).rejects.toBeDefined();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'postMultipart refuses /dev/null even when maxBytes and expectIdentity are omitted',
+    async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(201, { ok: true }));
+      const r = await makeClient(fetchFn as unknown as typeof fetch).postMultipart(
+        '/x',
+        '/dev/null',
+        'file',
+      );
+      expect('error' in r && r.error.code).toBe('FILE_NOT_FOUND');
+      expect(fetchFn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('composes caller cancellation and timeout even when AbortSignal.any is unavailable (Node 20.0-20.2)', async () => {
+    const originalAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, 'any', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const hangingFetch = ((_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        })) as unknown as typeof fetch;
+
+      const c1 = new AbortController();
+      const base = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: hangingFetch,
+        version: VERSION,
+        timeoutMs: 30_000,
+      });
+      const cancelPromise = base.withSignal(c1.signal).get('/me');
+      c1.abort(new DOMException('cancelled', 'AbortError'));
+      const cancelResult = await cancelPromise;
+      expect('error' in cancelResult && cancelResult.error.code).toBe('CANCELLED');
+
+      const c2 = new AbortController();
+      const fastTimeout = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: hangingFetch,
+        version: VERSION,
+        timeoutMs: 20,
+      });
+      const timeoutResult = await fastTimeout.withSignal(c2.signal).get('/me');
+      expect('error' in timeoutResult && timeoutResult.error.code).toBe('TIMEOUT');
+    } finally {
+      Object.defineProperty(AbortSignal, 'any', {
+        value: originalAny,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('detaches fallback abort listeners after completed scopes that never cancel (Node 20.0-20.2)', async () => {
+    const originalAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, 'any', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const defaultController = new AbortController();
+      const defaultAdd = vi.spyOn(defaultController.signal, 'addEventListener');
+      const defaultRemove = vi.spyOn(defaultController.signal, 'removeEventListener');
+
+      const fetchFn = vi.fn(async () => jsonResponse(200, { ok: true }));
+      const client = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: fetchFn as unknown as typeof fetch,
+        version: VERSION,
+        timeoutMs: 30_000,
+        signal: defaultController.signal,
+      });
+
+      // Creating scoped views without sending requests attaches no listeners.
+      const unusedScope = new AbortController();
+      const unusedAdd = vi.spyOn(unusedScope.signal, 'addEventListener');
+      client.withSignal(unusedScope.signal);
+      expect(defaultAdd).not.toHaveBeenCalled();
+      expect(unusedAdd).not.toHaveBeenCalled();
+
+      // Repeated completed scopes that never abort remove every listener on completion.
+      for (let i = 0; i < 3; i += 1) {
+        const scopeController = new AbortController();
+        const scopeAdd = vi.spyOn(scopeController.signal, 'addEventListener');
+        const scopeRemove = vi.spyOn(scopeController.signal, 'removeEventListener');
+        const result = await client.withSignal(scopeController.signal).get('/me');
+        expect(isOk(result)).toBe(true);
+        expect(scopeAdd).toHaveBeenCalledTimes(1);
+        expect(scopeRemove).toHaveBeenCalledTimes(1);
+      }
+
+      expect(defaultAdd).toHaveBeenCalledTimes(3);
+      expect(defaultRemove).toHaveBeenCalledTimes(3);
+    } finally {
+      Object.defineProperty(AbortSignal, 'any', {
+        value: originalAny,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

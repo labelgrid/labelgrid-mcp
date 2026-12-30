@@ -12,9 +12,14 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { type Config, ConfigError, loadConfig } from './config.js';
 import { isToolEnabled } from './gating.js';
 import { FULL_WRITES_NOTICE, LEGAL_SUMMARY } from './legal.js';
+import { maskText, tokenSpellings } from './mask.js';
 import { buildServer } from './server.js';
 import { allTools } from './tools/all.js';
 import { VERSION } from './version.js';
+
+// The token is read once, before anything runs, so a line written later is
+// masked with the token the server started with.
+const secrets = tokenSpellings(process.env.LABELGRID_API_TOKEN);
 
 async function main(): Promise<void> {
   let config: Config;
@@ -22,7 +27,7 @@ async function main(): Promise<void> {
     config = loadConfig(process.env);
   } catch (err) {
     if (err instanceof ConfigError) {
-      log('error', err.message);
+      log('error', maskText(err.message, secrets));
       process.exit(1);
     }
     throw err;
@@ -67,7 +72,7 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   log('error', 'fatal error starting labelgrid-mcp', {
-    message: err instanceof Error ? err.message : String(err),
+    message: maskText(err instanceof Error ? err.message : String(err), secrets),
   });
   process.exit(1);
 });

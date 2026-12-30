@@ -13,10 +13,11 @@ import {
 } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { defaultResendSignal } from '../../src/context.js';
+import { WRITE_ACK_TIMEOUT_MS } from '../../src/output.js';
 import { buildProgram } from '../../src/program.js';
-import { TEST_TOKEN, makeStubClient, run, runReal } from '../helpers.js';
+import { Buf, TEST_TOKEN, makeStubClient, run, runReal } from '../helpers.js';
 
 const API = 'https://api.example.test/api/public';
 const ENV = { LABELGRID_API_TOKEN: TEST_TOKEN, LABELGRID_API_URL: API };
@@ -70,6 +71,11 @@ async function waitFor(check: () => boolean): Promise<boolean> {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   return check();
+}
+
+/** Lets the event loop turn `n` times. */
+async function turns(n: number): Promise<void> {
+  for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 const created = {
@@ -233,7 +239,8 @@ describe('review documents', () => {
   it('says when an --issue upload is accepted and where the affected tracks are shown', async () => {
     const rule =
       'an upload with --issue <id> is accepted when its type is listed and it covers a track the request is about, or the whole release for a whole-release request';
-    const pointer = '`labelgrid review issues --release 55` shows the tracks';
+    const pointer =
+      '`labelgrid review issues --release 55 --json` lists the tracks a request is about (affected_tracks); if it lists none, confirm the tracks before uploading';
     const r = await runReal(['review', 'documents', '--release', '55'], {
       env: ENV,
       fetch: () => json(payload),
@@ -446,6 +453,108 @@ describe('review upload-document', () => {
     );
   });
 
+  it.each([
+    ['equal to the token', 'upload_key-0001x', 'upload_key-0001x'],
+    ['holding the token', 'pre_upload_key-0001x_post', 'upload_key-0001x'],
+  ])(
+    'a key the token would mask is refused before the prompt and the request: %s',
+    async (_what, key, token) => {
+      await withPrivateTmp(async (tmp) => {
+        const r = await runReal(
+          [...base, pdfPath, '--type', 'rights_proof', '--idempotency-key', key],
+          {
+            env: { LABELGRID_API_TOKEN: token, LABELGRID_API_URL: API },
+            answer: 'y',
+            fetch: () => json(created, 201),
+          },
+        );
+        expect(r.code).toBe(1);
+        expect(r.fetches).toHaveLength(0);
+        expect(r.stderr).toContain('KEY_NOT_SHOWN');
+        expect(r.stderr).toContain('so this run sent nothing');
+        expect(r.stderr).toContain('labelgrid review documents --release 55');
+        expect(r.stderr).not.toContain('Type y to confirm');
+        expect(r.stderr).not.toContain('upload_key-0001x');
+        expect(readdirSync(tmp)).toEqual([]);
+      });
+    },
+  );
+
+  it.each(['released', 'rejected', 'never'] as const)(
+    'the request waits for stderr to confirm the key line: %s',
+    async (outcome) => {
+      type Done = (err?: Error | null) => void;
+      let held: Done | undefined;
+      const stderr = new Buf();
+      stderr.write = (chunk: string, done?: Done): boolean => {
+        stderr.chunks.push(chunk);
+        if (chunk.startsWith('idempotency key:')) held = done;
+        else done?.();
+        return true;
+      };
+      const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+      await withPrivateTmp(async (tmp) => {
+        const before = signals.map((s) => process.listenerCount(s));
+        let sent = 0;
+        const start = () =>
+          runReal(['--json', '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+            env: ENV,
+            stderr,
+            fetch: () => {
+              sent++;
+              return json(created, 201);
+            },
+          });
+        let r: Awaited<ReturnType<typeof start>>;
+        if (outcome === 'never') {
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          try {
+            const running = start();
+            for (let i = 0; i < 1000 && held === undefined; i++) await turns(1);
+            expect(held).toBeDefined();
+            expect(sent).toBe(0);
+            await vi.advanceTimersByTimeAsync(WRITE_ACK_TIMEOUT_MS);
+            r = await running;
+          } finally {
+            vi.useRealTimers();
+          }
+        } else {
+          const running = start();
+          expect(await waitFor(() => held !== undefined)).toBe(true);
+          expect(sent).toBe(0);
+          held?.(outcome === 'rejected' ? new Error('EPIPE') : undefined);
+          r = await running;
+        }
+        if (outcome === 'released') {
+          expect(r.code).toBe(0);
+          expect(r.fetches).toHaveLength(1);
+        } else {
+          expect(r.code).toBe(1);
+          expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
+          expect(r.fetches).toHaveLength(0);
+        }
+        expect(readdirSync(tmp)).toEqual([]);
+        expect(signals.map((s) => process.listenerCount(s))).toEqual(before);
+      });
+    },
+  );
+
+  it('a KEY_NOT_SHOWN refusal reaches stdout under --json when stderr throws', async () => {
+    const stderr = new Buf();
+    stderr.write = (): boolean => {
+      throw new Error('EPIPE');
+    };
+    const r = await runReal(['--json', '--yes', ...base, pdfPath, '--type', 'rights_proof'], {
+      env: ENV,
+      stderr,
+      fetch: () => json(created, 201),
+    });
+    expect(r.code).toBe(1);
+    expect(r.fetches).toHaveLength(0);
+    expect(r.stdout).not.toBe('');
+    expect(JSON.parse(r.stdout).error.code).toBe('KEY_NOT_SHOWN');
+  });
+
   describe('an empty success', () => {
     const marked = () =>
       new Response(null, {
@@ -640,6 +749,120 @@ describe('review upload-document', () => {
     expect(r.fetches).toHaveLength(1);
     const file = (r.fetches[0].init.body as FormData).get('file') as File;
     expect(file.size).toBe(20 * 1024 * 1024);
+  });
+
+  describe('a replayed upload', () => {
+    const KEY = 'retry-key-0001';
+    const recordNote =
+      "The API returned the response it stored for an earlier upload with this key: that upload was stored, and this one stored nothing new. The document may have changed or been removed since; look for it with `labelgrid review documents --release 55`. If it was sent to answer a request, read the request's state with `labelgrid review issues --release 55`: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new key.";
+    const receiptNote =
+      "An earlier upload with this key was stored, but the API did not return its record; this upload stored nothing new. The document may have changed or been removed since; look for it with `labelgrid review documents --release 55`. If it was sent to answer a request, read the request's state with `labelgrid review issues --release 55`: a document in the list does not by itself answer a request. A new upload, such as one answering a later send-back, needs a new key.";
+    const args = (): string[] => [
+      '--yes',
+      ...base,
+      pdfPath,
+      '--type',
+      'rights_proof',
+      '--issue',
+      '901',
+      '--tracks',
+      '3,7,12',
+      '--idempotency-key',
+      KEY,
+    ];
+    const replay = (body: unknown = created) =>
+      new Response(JSON.stringify(body), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Replayed': 'true' },
+      });
+    const replayWithoutRecord = () =>
+      new Response(null, {
+        status: 201,
+        headers: { 'Idempotency-Response-Unavailable': 'true', 'Idempotency-Replayed': 'true' },
+      });
+
+    it('--json: the same key twice prints the record, then a marked replay', async () => {
+      const seen = new Set<string | null>();
+      const fetch = (_url: string, init: RequestInit): Response => {
+        const key = header(init, 'Idempotency-Key');
+        if (seen.has(key)) return replay();
+        seen.add(key);
+        return json(created, 201);
+      };
+      const first = await runReal(['--json', ...args()], { env: ENV, fetch });
+      const second = await runReal(['--json', ...args()], { env: ENV, fetch });
+      for (const r of [first, second]) {
+        expect(r.code).toBe(0);
+        expect(r.fetches).toHaveLength(1);
+        const { url, init } = r.fetches[0];
+        expect(url).toBe(`${API}/releases/55/review-documents`);
+        expect(header(init, 'Idempotency-Key')).toBe(KEY);
+        const form = init.body as FormData;
+        expect(form.get('type')).toBe('rights_proof');
+        expect(form.get('review_issue_id')).toBe('901');
+        expect(form.getAll('track_ids[]')).toEqual(['3', '7', '12']);
+        const file = form.get('file') as File;
+        expect(file.name).toBe('proof.pdf');
+        expect(Buffer.from(await file.arrayBuffer()).toString()).toBe('%PDF-1.4 proof bytes');
+      }
+      expect(JSON.parse(first.stdout)).toStrictEqual(created);
+      expect(JSON.parse(second.stdout)).toStrictEqual({
+        replayed: true,
+        note: recordNote,
+        data: created.data,
+      });
+    });
+
+    it('a replay in human output says that nothing new was stored', async () => {
+      const general = { data: { ...created.data, review_issue_id: null, whole_release: true } };
+      const r = await runReal(
+        ['--yes', ...base, pdfPath, '--type', 'rights_proof', '--idempotency-key', KEY],
+        { env: ENV, fetch: () => replay(general) },
+      );
+      expect(r.code).toBe(0);
+      expect(r.stdout).toContain('replayed: true\n');
+      expect(r.stdout).toContain(`note: ${recordNote}\n`);
+      expect(r.stdout).toContain('"id":31');
+    });
+
+    it('a fresh upload shows no replay marker, in both modes', async () => {
+      for (const flags of [[], ['--json']]) {
+        const r = await runReal([...flags, ...args()], {
+          env: ENV,
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(0);
+        expect(r.stdout).toContain('rights_proof');
+        expect(r.stdout).not.toContain('replayed');
+        expect(r.stdout).not.toContain('note');
+      }
+    });
+
+    it('a replay whose record was not kept says that nothing new was stored', async () => {
+      const r = await runReal(args(), { env: ENV, fetch: replayWithoutRecord });
+      expect(r.code).toBe(0);
+      expect(r.stdout).toBe(`stored; record not returned. ${receiptNote}\n`);
+    });
+
+    it('--json: a replay whose record was not kept says that nothing new was stored', async () => {
+      const r = await runReal(['--json', ...args()], { env: ENV, fetch: replayWithoutRecord });
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.stdout)).toStrictEqual({
+        stored: true,
+        record_unavailable: true,
+        release_id: '55',
+        replayed: true,
+        note: receiptNote,
+      });
+    });
+
+    it('a replay without a document id is UNKNOWN_OUTCOME, in both modes', async () => {
+      for (const flags of [[], ['--json']]) {
+        const r = await runReal([...flags, ...args()], { env: ENV, fetch: () => replay({}) });
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('UNKNOWN_OUTCOME');
+      }
+    });
   });
 
   describe('the bytes sent are the bytes confirmed', () => {
@@ -1011,6 +1234,32 @@ describe('review upload-document', () => {
       expect(r.stderr).toContain('for tracks 3, 7');
     });
 
+    it.each([
+      { token: '12345,67890', tracks: '12345,67890', absent: ['12345', '67890'] },
+      { token: '12345,67890', tracks: '67890,12345', absent: ['12345', '67890'] },
+      { token: '67890,12345', tracks: '67890,12345', absent: ['12345', '67890'] },
+      { token: '12345,12345', tracks: '12345,12345', absent: ['12345'] },
+      { token: '12345,67890', tracks: '5,12345,67890', absent: ['12345', '67890'] },
+      { token: '345,678', tracks: '12345,67890', absent: ['345, 678', '345,678'] },
+      { token: '67890,12345', tracks: '67890, 12345', absent: ['12345', '67890'] },
+      { token: '12345,12345', tracks: '12345, 12345', absent: ['12345'] },
+    ])(
+      'the track list in the prompt does not hold a token made of track ids (token $token, tracks $tracks)',
+      async ({ token, tracks, absent }) => {
+        const r = await runReal([...base, pdfPath, '--type', 'rights_proof', '--tracks', tracks], {
+          env: { LABELGRID_API_TOKEN: token, LABELGRID_API_URL: API },
+          answer: 'n',
+          fetch: () => json(created, 201),
+        });
+        expect(r.code).toBe(1);
+        expect(r.fetches).toHaveLength(0);
+        expect(r.stderr).toContain('Type y to confirm');
+        expect(r.stderr).toContain('***REDACTED***');
+        for (const text of absent) expect(r.stderr).not.toContain(text);
+        if (tracks === '5,12345,67890') expect(r.stderr).toContain('for tracks 5,***REDACTED***');
+      },
+    );
+
     it('the prompt names a general upload for the whole release', async () => {
       const r = await runReal([...base, pdfPath, '--type', 'rights_proof'], {
         env: ENV,
@@ -1068,6 +1317,24 @@ describe('review upload-document', () => {
         ]);
         expect(r.code).toBe(2);
       }
+    });
+
+    it('a --tracks value that holds a token with a comma is masked whole', async () => {
+      const token = 'tokpart1,tokpart2';
+      const r = await runReal(
+        ['--yes', ...base, pdfPath, '--type', 'rights_proof', '--tracks', token],
+        {
+          env: { LABELGRID_API_TOKEN: token, LABELGRID_API_URL: API },
+          readLine: async () => 'y',
+          fetch: () => json(created, 201),
+        },
+      );
+      expect(r.code).toBe(2);
+      expect(r.fetches).toHaveLength(0);
+      expect(r.stderr).toContain('--tracks');
+      expect(r.stderr).toContain('[redacted]');
+      expect(r.stderr).not.toContain('tokpart1');
+      expect(r.stderr).not.toContain('tokpart2');
     });
 
     it('a non-decimal --issue', async () => {
