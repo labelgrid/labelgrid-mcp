@@ -117,7 +117,7 @@ describe('every artist royalties binding’s wire key is what the handler sends'
         idempotency_key: 'wire-check-key-0001',
       });
     } else {
-      Object.assign(args, { action: 'update', expense_id: 7 });
+      Object.assign(args, { action: 'update', expense_id: 7, etag: `"${'a'.repeat(64)}"` });
     }
     args[b.field] = SENTINEL[b.field];
     const { fetchFn, ctx } = harness({ id: 7 });
