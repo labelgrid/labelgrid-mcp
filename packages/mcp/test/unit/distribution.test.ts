@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -705,5 +706,51 @@ describe('standalone distribution actions', () => {
       expect('error' in r && r.error.message).toContain('record_label_name');
       expect(fetchFn).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('multipart upload bounds and FIFO safety', () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'lgmcp-dist-bounds-'));
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses a FIFO immediately on release_cover_art and manage_track_license without hanging',
+    async () => {
+      const fifoArt = join(dir, 'hang.jpg');
+      const fifoPdf = join(dir, 'hang.pdf');
+      execFileSync('mkfifo', [fifoArt]);
+      execFileSync('mkfifo', [fifoPdf]);
+
+      const { fetchFn: fetchArt, ctx: ctxArt } = harness();
+      const artRes = await byName('upload_asset').handler(
+        { target: 'release_cover_art', id: 7, file_path: fifoArt },
+        ctxArt,
+      );
+      expect('error' in artRes && artRes.error.code).toBe('FILE_NOT_FOUND');
+      expect(fetchArt).not.toHaveBeenCalled();
+
+      const { fetchFn: fetchLic, ctx: ctxLic } = harness();
+      const licRes = await byName('manage_track_license').handler(
+        { action: 'upload', track_id: 5, file_path: fifoPdf, type: 'sample' },
+        ctxLic,
+      );
+      expect('error' in licRes && licRes.error.code).toBe('FILE_NOT_FOUND');
+      expect(fetchLic).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a track license file over the 10 MiB API limit with FILE_TOO_LARGE and no HTTP call', async () => {
+    const bigPdf = join(dir, 'over-10mb.pdf');
+    writeFileSync(bigPdf, Buffer.alloc(10 * 1024 * 1024 + 1, 0x25));
+    const { fetchFn, ctx } = harness();
+    const r = await byName('manage_track_license').handler(
+      { action: 'upload', track_id: 5, file_path: bigPdf, type: 'sample' },
+      ctx,
+    );
+    expect('error' in r && r.error.code).toBe('FILE_TOO_LARGE');
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 });

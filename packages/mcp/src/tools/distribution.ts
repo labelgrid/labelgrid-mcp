@@ -10,8 +10,12 @@
  * Beatport onboarding.
  */
 
+import { statSync } from 'node:fs';
 import {
+  type ApiError,
   type ApiResult,
+  DEFAULT_MULTIPART_MAX_BYTES,
+  type FileIdentity,
   IDEMPOTENCY_KEY_PATTERN,
   assertAllowedExtension,
   uploadViaPresignedUrl,
@@ -28,6 +32,32 @@ const TRACK_UPLOAD_EXTS: Record<string, string[]> = {
 const MOTION_EXTS = ['.mp4', '.mov'];
 const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff'];
 const LICENSE_EXTS = ['.pdf', '.jpg', '.jpeg', '.png'];
+/** Documented API limit for track license uploads (OpenAPI: "Maximum size: 10MB."). */
+const TRACK_LICENSE_MAX_BYTES = 10 * 1024 * 1024;
+
+function statFileIdentity(filePath: string): { identity: FileIdentity } | { error: ApiError } {
+  try {
+    const st = statSync(filePath, { bigint: true });
+    if (!st.isFile()) {
+      return {
+        error: {
+          code: 'FILE_NOT_FOUND',
+          message: `Could not read file at ${filePath}: not a regular file.`,
+          status: 0,
+        },
+      };
+    }
+    return { identity: { dev: st.dev, ino: st.ino } };
+  } catch (err) {
+    return {
+      error: {
+        code: 'FILE_NOT_FOUND',
+        message: `Could not read file at ${filePath}: ${err instanceof Error ? err.message : 'unknown error'}`,
+        status: 0,
+      },
+    };
+  }
+}
 
 /** target → the API's track fileType path segment. */
 const TRACK_FILE_TYPES: Record<string, string> = {
@@ -122,7 +152,12 @@ const uploadAsset: ToolDef = {
     if (target === 'release_cover_art') {
       const ext = assertAllowedExtension(filePath, IMAGE_EXTS);
       if ('error' in ext) return { error: ext.error };
-      return client.postMultipart(`/releases/${args.id}/photo`, ext.realPath, 'file');
+      const id = statFileIdentity(ext.realPath);
+      if ('error' in id) return { error: id.error };
+      return client.postMultipart(`/releases/${args.id}/photo`, ext.realPath, 'file', undefined, {
+        maxBytes: DEFAULT_MULTIPART_MAX_BYTES,
+        expectIdentity: id.identity,
+      });
     }
     const ext = assertAllowedExtension(filePath, MOTION_EXTS);
     if ('error' in ext) return { error: ext.error };
@@ -221,11 +256,16 @@ const manageTrackLicense: ToolDef = {
     }
     const ext = assertAllowedExtension(args.file_path as string, LICENSE_EXTS);
     if ('error' in ext) return { error: ext.error };
+    const id = statFileIdentity(ext.realPath);
+    if ('error' in id) return { error: id.error };
     const path =
       action === 'upload'
         ? `/tracks/${args.track_id}/licenses`
         : `/tracks/${args.track_id}/licenses/${args.track_license_id}`;
-    return client.postMultipart(path, ext.realPath, 'file', licenseExtra(args));
+    return client.postMultipart(path, ext.realPath, 'file', licenseExtra(args), {
+      maxBytes: TRACK_LICENSE_MAX_BYTES,
+      expectIdentity: id.identity,
+    });
   },
 };
 

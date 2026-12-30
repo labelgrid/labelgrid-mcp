@@ -19,7 +19,14 @@ import { z } from 'zod';
 import { type Config, defaultExcludedToolsets } from './config.js';
 import { isToolEnabled } from './gating.js';
 import { DATA_HANDLING_NOTE, FULL_WRITES_NOTICE, LEGAL_SUMMARY } from './legal.js';
-import { logMeta, maskOutgoing, maskResult, maskText, tokenSpellings } from './mask.js';
+import {
+  boundOutgoing,
+  logMeta,
+  maskOutgoing,
+  maskResult,
+  maskText,
+  tokenSpellings,
+} from './mask.js';
 import { registerReferenceResources } from './resources.js';
 import { setupTools } from './tools/setup.js';
 import { type ToolDef, toToolResult } from './tools/types.js';
@@ -75,21 +82,22 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
   const secrets = tokenSpellings(config.token);
 
   // Every connect (through this server or its inner one) first patches the
-  // transport so text the SDK builds has the token masked as it is sent; a
-  // refused connect puts that transport's earlier send back.
-  if (secrets.length > 0) {
-    const inner = server.server;
-    const connect = inner.connect.bind(inner);
-    inner.connect = async (transport: Transport) => {
-      const restore = maskOutgoing(transport, secrets);
-      try {
-        return await connect(transport);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-    };
-  }
+  // transport so SDK-built error text is masked first (when a token is set)
+  // and then bounded before hitting the wire; a refused connect restores the
+  // transport's earlier send.
+  const inner = server.server;
+  const connect = inner.connect.bind(inner);
+  inner.connect = async (transport: Transport) => {
+    const restoreBound = boundOutgoing(transport);
+    const restoreMask = maskOutgoing(transport, secrets);
+    try {
+      return await connect(transport);
+    } catch (err) {
+      restoreMask();
+      restoreBound();
+      throw err;
+    }
+  };
 
   // In setup mode the setup helper leads, and the full catalog stays LISTED so
   // introspection shows what the server offers — but every catalog tool is
@@ -120,7 +128,7 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         inputSchema: tool.strictInput ? z.object(tool.inputShape).strict() : tool.inputShape,
         annotations: { title: tool.title, ...tool.annotations },
       },
-      async (args: Record<string, unknown>): Promise<CallToolResult> => {
+      async (args: Record<string, unknown>, extra): Promise<CallToolResult> => {
         // Not connected: every catalog tool refuses with setup guidance.
         if (config.setupMode && !isSetupHelper) {
           return toToolResult({
@@ -146,7 +154,12 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
         const startedAt = Date.now();
         let result: ApiResult<unknown>;
         try {
-          result = await tool.handler(args ?? {}, { client, config });
+          const scopedClient = client.withSignal(extra?.signal);
+          result = await tool.handler(args ?? {}, {
+            client: scopedClient,
+            config,
+            signal: extra?.signal,
+          });
         } catch (err) {
           const raw = thrownMessage(err);
           log('error', `tool ${tool.name} threw`, logMeta({ message: raw }, secrets));
