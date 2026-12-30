@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-30
+
 ### Added
 
 - `get_delivery_queue` and `get_release_review` accept a release's `public_id`
@@ -15,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or reuse a short URL and to update the landing page configuration.
 - In the `flags` view of `query_artificial_streaming`, `filters.release_id`
   accepts a release ULID or numeric ID.
+
+### Changed
+
+- Upgraded from `@modelcontextprotocol/sdk` (`^1.32.3`) to MCP SDK v2
+  (`@modelcontextprotocol/server@^2.6.0`) and `zod` from `^3.25.76` to
+  `^4.6.7`, removing the unused `@hono/node-server` dependency.
+- Calling an unregistered or gated-off tool now returns a JSON-RPC protocol
+  error (`Tool <name> not found`) instead of an `isError` tool result, matching
+  MCP SDK v2 behavior (with configured API tokens masked in error messages).
+
+### Security
+
+- Eliminated High-severity `zod` advisory `GHSA-mrhx-c7xc-m3w5` from production
+  dependencies (`npm audit --omit=dev` reports 0 vulnerabilities).
 
 ## [0.11.0] - 2026-12-23
 
