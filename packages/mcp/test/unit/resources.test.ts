@@ -147,4 +147,45 @@ describe('registerReferenceResources', () => {
     expect(body.error.code).toBe('NOT_CONNECTED');
     expect(body.error.message).toContain('setup');
   });
+
+  it('caps an oversized resource payload at 400,000 characters with RESULT_TOO_LARGE', async () => {
+    const { config, server, calls } = harness();
+    const hugeFetch = vi.fn(
+      async () => new Response(JSON.stringify({ blob: 'x'.repeat(500_000) }), { status: 200 }),
+    );
+    const bigClient = new LabelGridClient({
+      baseUrl: 'https://api.example.test/api/public',
+      token: 'tok',
+      fetchFn: hugeFetch as unknown as typeof fetch,
+      version: 't',
+    });
+    registerReferenceResources(server, config, bigClient);
+    const genres = calls.find((c) => c.uri === 'labelgrid://reference/genres');
+    if (!genres) throw new Error('genres resource not registered');
+    const result = await genres.read();
+    expect(result.contents[0].text.length).toBeLessThanOrEqual(400_000);
+    const body = JSON.parse(result.contents[0].text);
+    expect(body.error.code).toBe('RESULT_TOO_LARGE');
+  });
+
+  it('bounds an oversized upstream error payload on resource read', async () => {
+    const { config, server, calls } = harness();
+    const hugeErrFetch = vi.fn(
+      async () => new Response(JSON.stringify({ message: 'e'.repeat(500_000) }), { status: 500 }),
+    );
+    const errClient = new LabelGridClient({
+      baseUrl: 'https://api.example.test/api/public',
+      token: 'tok',
+      fetchFn: hugeErrFetch as unknown as typeof fetch,
+      version: 't',
+    });
+    registerReferenceResources(server, config, errClient);
+    const genres = calls.find((c) => c.uri === 'labelgrid://reference/genres');
+    if (!genres) throw new Error('genres resource not registered');
+    const result = await genres.read();
+    expect(result.contents[0].text.length).toBeLessThanOrEqual(400_000);
+    const body = JSON.parse(result.contents[0].text);
+    expect(body.error.code).toBe('SERVER_ERROR');
+    expect(body.error.message).toContain('[truncated]');
+  });
 });

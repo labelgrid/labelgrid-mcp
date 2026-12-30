@@ -1057,3 +1057,144 @@ describe('LabelGridClient exchange', () => {
     }
   });
 });
+
+describe('mutation-safe errors, getRaw redirects, and caller cancellation', () => {
+  it('uses write-safe TIMEOUT wording on mutations and never prints 0 seconds for sub-second timeouts', async () => {
+    const hangingFetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })) as unknown as typeof fetch;
+    const client = new LabelGridClient({
+      baseUrl: BASE,
+      token: 'tok',
+      fetchFn: hangingFetch,
+      version: VERSION,
+      timeoutMs: 25,
+    });
+    const read = await client.get('/releases');
+    expect('error' in read && read.error.code).toBe('TIMEOUT');
+    if ('error' in read) {
+      expect(read.error.message).toContain('25ms');
+      expect(read.error.message).not.toContain('0 seconds');
+      expect(read.error.message).toContain('Try again');
+    }
+
+    const write = await client.post('/releases/1/distribute');
+    expect('error' in write && write.error.code).toBe('TIMEOUT');
+    if ('error' in write) {
+      expect(write.error.message).toContain('25ms');
+      expect(write.error.message).not.toContain('0 seconds');
+      expect(write.error.message).not.toContain('Try again');
+      expect(write.error.message).toContain('may already have completed');
+    }
+  });
+
+  it('uses write-safe RESPONSE_TOO_LARGE wording on mutations and cancels the Content-Length body', async () => {
+    let cancelled = false;
+    const body = {
+      cancel: async () => {
+        cancelled = true;
+      },
+    };
+    const res = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'Content-Length': '10000001' }),
+      body,
+    } as unknown as Response;
+    const fetchFn = vi.fn(async () => res);
+    const r = await makeClient(fetchFn as unknown as typeof fetch).post('/releases/1/distribute');
+    expect(cancelled).toBe(true);
+    expect('error' in r && r.error.code).toBe('RESPONSE_TOO_LARGE');
+    if ('error' in r) {
+      expect(r.error.message).toContain('may already have completed');
+      expect(r.error.message).toContain('status 200');
+    }
+  });
+
+  it('getRaw sends redirect: manual and refuses 3xx redirects as DOWNLOAD_FAILED without leaking Location', async () => {
+    let cancelled = false;
+    const res = {
+      ok: false,
+      status: 302,
+      type: 'default',
+      headers: new Headers({ Location: 'https://login.example.test/signin?secret=abc' }),
+      body: {
+        cancel: async () => {
+          cancelled = true;
+        },
+      },
+    } as unknown as Response;
+    const fetchFn = vi.fn(async () => res);
+    const r = await makeClient(fetchFn as unknown as typeof fetch).getRaw(
+      '/statements/INV-1/invoice',
+    );
+    expect(lastInit(fetchFn).redirect).toBe('manual');
+    expect(cancelled).toBe(true);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.code).toBe('DOWNLOAD_FAILED');
+      expect(r.error.status).toBe(302);
+      expect(r.error.message).not.toContain('signin');
+      expect(r.error.message).not.toContain('secret=abc');
+    }
+  });
+
+  it('withSignal propagates caller abort to get, post, getRaw, and raw', async () => {
+    const hangingFetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })) as unknown as typeof fetch;
+    const base = new LabelGridClient({
+      baseUrl: BASE,
+      token: 'tok',
+      fetchFn: hangingFetch,
+      version: VERSION,
+      timeoutMs: 30_000,
+      rawTimeoutMs: 30_000,
+    });
+
+    const c1 = new AbortController();
+    const getPromise = base.withSignal(c1.signal).get('/me');
+    c1.abort(new DOMException('cancelled', 'AbortError'));
+    const getResult = await getPromise;
+    expect('error' in getResult && getResult.error.code).toBe('CANCELLED');
+
+    const c2 = new AbortController();
+    const postPromise = base.withSignal(c2.signal).post('/releases/1/distribute');
+    c2.abort(new DOMException('cancelled', 'AbortError'));
+    const postResult = await postPromise;
+    expect('error' in postResult && postResult.error.code).toBe('CANCELLED');
+    if ('error' in postResult) {
+      expect(postResult.error.message).toContain('may already have completed');
+    }
+
+    const c3 = new AbortController();
+    const rawGetPromise = base.withSignal(c3.signal).getRaw('/statements/1/invoice');
+    c3.abort(new DOMException('cancelled', 'AbortError'));
+    const rawGetResult = await rawGetPromise;
+    expect(rawGetResult.ok).toBe(false);
+    if (!rawGetResult.ok) expect(rawGetResult.error.code).toBe('CANCELLED');
+
+    const c4 = new AbortController();
+    const rawPromise = base
+      .withSignal(c4.signal)
+      .raw('https://storage.example.test/put', { method: 'PUT', body: 'x' });
+    c4.abort(new DOMException('cancelled', 'AbortError'));
+    await expect(rawPromise).rejects.toBeDefined();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'postMultipart refuses /dev/null even when maxBytes and expectIdentity are omitted',
+    async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(201, { ok: true }));
+      const r = await makeClient(fetchFn as unknown as typeof fetch).postMultipart(
+        '/x',
+        '/dev/null',
+        'file',
+      );
+      expect('error' in r && r.error.code).toBe('FILE_NOT_FOUND');
+      expect(fetchFn).not.toHaveBeenCalled();
+    },
+  );
+});

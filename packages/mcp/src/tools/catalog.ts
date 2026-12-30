@@ -15,9 +15,11 @@ import { statSync } from 'node:fs';
 import {
   type ApiError,
   type ApiResult,
+  DEFAULT_MULTIPART_MAX_BYTES,
   ENTITIES,
   ENTITY_NAMES,
   type EntityName,
+  type FileIdentity,
   IDEMPOTENCY_KEY_PATTERN,
   REPLACEMENT_ENTITIES,
   assertAllowedExtension,
@@ -247,14 +249,45 @@ const uploadImage: ToolDef = {
     if (err) return { error: err };
     const ext = assertAllowedExtension(args.file_path as string, IMAGE_EXTS);
     if ('error' in ext) return { error: ext.error };
+    let identity: FileIdentity;
+    try {
+      const st = statSync(ext.realPath, { bigint: true });
+      if (!st.isFile()) {
+        return {
+          error: {
+            code: 'FILE_NOT_FOUND',
+            message: `No readable file at ${ext.realPath}.`,
+            status: 0,
+          },
+        };
+      }
+      identity = { dev: st.dev, ino: st.ino };
+    } catch {
+      return {
+        error: {
+          code: 'FILE_NOT_FOUND',
+          message: `No readable file at ${ext.realPath}.`,
+          status: 0,
+        },
+      };
+    }
+    const uploadOpts = { maxBytes: DEFAULT_MULTIPART_MAX_BYTES, expectIdentity: identity };
     const target = args.target as string;
     if (target === 'artist_photo') {
-      return client.postMultipart(`/artists/${args.id}/photo`, ext.realPath, 'file');
+      return client.postMultipart(
+        `/artists/${args.id}/photo`,
+        ext.realPath,
+        'file',
+        undefined,
+        uploadOpts,
+      );
     }
     return client.postMultipart(
       `/labels/${args.id}/images/${LABEL_IMAGE_TYPES[target]}`,
       ext.realPath,
       'file',
+      undefined,
+      uploadOpts,
     );
   },
 };

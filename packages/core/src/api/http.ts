@@ -10,12 +10,55 @@
 
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { open, readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { contentType } from './content-types.js';
 
 /** Hard ceiling on a single response body, in bytes/characters. */
 const MAX_RESPONSE_BYTES = 10_000_000;
+
+/**
+ * Default byte ceiling for buffered multipart uploads when a caller does not
+ * pass a tighter endpoint limit (100 MiB). Large audio/video binaries use the
+ * streaming presigned-URL flow in `upload.ts` instead.
+ */
+export const DEFAULT_MULTIPART_MAX_BYTES = 100 * 1024 * 1024;
+
+function isReadOnlyMethod(method: string): boolean {
+  const upper = method.toUpperCase();
+  return upper === 'GET' || upper === 'HEAD';
+}
+
+function formatTimeout(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = Math.round(ms / 1000);
+  return `${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
+}
+
+function timeoutMessage(method: string, timeoutMs: number, whileReading: boolean): string {
+  const duration = formatTimeout(timeoutMs);
+  const phase = whileReading ? ' while reading the response' : '';
+  if (isReadOnlyMethod(method)) {
+    return `The request timed out after ${duration}${phase}. Try again, or narrow the request.`;
+  }
+  return `The ${method.toUpperCase()} request timed out after ${duration}${phase}. The change may already have completed; check state before retrying, or reuse the same idempotency key if supported.`;
+}
+
+function cancelledMessage(method: string): string {
+  if (isReadOnlyMethod(method)) return 'The request was cancelled.';
+  return `The ${method.toUpperCase()} request was cancelled. The change may already have completed; check state before retrying.`;
+}
+
+function responseTooLargeMessage(method: string, status: number, declaredLength?: number): string {
+  const head =
+    declaredLength !== undefined
+      ? `The response is ${declaredLength} bytes, over the ${MAX_RESPONSE_BYTES}-byte limit.`
+      : `The response body exceeds the ${MAX_RESPONSE_BYTES}-byte limit.`;
+  if (isReadOnlyMethod(method)) {
+    return `${head} Narrow the request with pagination or filters.`;
+  }
+  return `${head} The ${method.toUpperCase()} request may already have completed (status ${status}); check state before retrying.`;
+}
 
 export type ApiError = {
   code: string;
@@ -59,6 +102,8 @@ type RequestOpts = {
   idempotency?: boolean;
   /** A caller-supplied idempotency key; when absent a fresh UUID is generated. */
   idempotencyKey?: string;
+  /** Optional caller abort signal, composed with the client timeout. */
+  signal?: AbortSignal;
 };
 
 type SendOpts = RequestOpts & { headers?: Record<string, string>; rawBody?: BodyInit };
@@ -392,6 +437,7 @@ export class LabelGridClient {
   private readonly userAgent: string;
   private readonly timeoutMs: number;
   private readonly rawTimeoutMs: number;
+  private readonly signal?: AbortSignal;
 
   constructor(opts: {
     baseUrl: string;
@@ -404,6 +450,8 @@ export class LabelGridClient {
     timeoutMs?: number;
     /** Timeout for raw transfers like presigned uploads (default 10min). */
     rawTimeoutMs?: number;
+    /** Optional default abort signal applied to every request from this client. */
+    signal?: AbortSignal;
   }) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.token = opts.token;
@@ -412,6 +460,42 @@ export class LabelGridClient {
     this.userAgent = opts.userAgent ?? `labelgrid-mcp/${opts.version}`;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.rawTimeoutMs = opts.rawTimeoutMs ?? 600_000;
+    this.signal = opts.signal;
+  }
+
+  /**
+   * Returns a view of this client bound to `signal` so caller cancellation
+   * (such as MCP `notifications/cancelled`) aborts in-flight requests and raw
+   * transfers while preserving request timeouts.
+   */
+  withSignal(signal?: AbortSignal): LabelGridClient {
+    if (signal === undefined) return this;
+    const composed = this.signal !== undefined ? AbortSignal.any([this.signal, signal]) : signal;
+    return new LabelGridClient({
+      baseUrl: this.baseUrl,
+      token: this.token,
+      fetchFn: this.fetchFn,
+      version: this.version,
+      userAgent: this.userAgent,
+      timeoutMs: this.timeoutMs,
+      rawTimeoutMs: this.rawTimeoutMs,
+      signal: composed,
+    });
+  }
+
+  private composeSignal(
+    timeoutMs: number,
+    extra?: AbortSignal,
+  ): { signal: AbortSignal; timeoutSignal: AbortSignal; callerSignals: AbortSignal[] } {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const callerSignals: AbortSignal[] = [];
+    if (this.signal !== undefined) callerSignals.push(this.signal);
+    if (extra !== undefined) callerSignals.push(extra);
+    const signal =
+      callerSignals.length === 0
+        ? timeoutSignal
+        : AbortSignal.any([timeoutSignal, ...callerSignals]);
+    return { signal, timeoutSignal, callerSignals };
   }
 
   private authHeaders(): Record<string, string> {
@@ -459,7 +543,11 @@ export class LabelGridClient {
     // gets the longer transfer timeout so a large file on a slow uplink is not
     // aborted at the 60s JSON deadline.
     const effectiveTimeoutMs = opts.rawBody !== undefined ? this.rawTimeoutMs : this.timeoutMs;
-    const init: RequestInit = { method, headers, signal: AbortSignal.timeout(effectiveTimeoutMs) };
+    const { signal, timeoutSignal, callerSignals } = this.composeSignal(
+      effectiveTimeoutMs,
+      opts.signal,
+    );
+    const init: RequestInit = { method, headers, signal };
     if (opts.rawBody !== undefined) {
       init.body = opts.rawBody;
     } else if (opts.body !== undefined) {
@@ -471,24 +559,15 @@ export class LabelGridClient {
     try {
       res = await this.fetchFn(url, init);
     } catch (err) {
-      if (
-        err instanceof DOMException &&
-        (err.name === 'TimeoutError' || err.name === 'AbortError')
-      ) {
-        return {
-          error: {
-            code: 'TIMEOUT',
-            message: `The request timed out after ${Math.round(effectiveTimeoutMs / 1000)} seconds. Try again, or narrow the request.`,
-            status: 0,
-          },
-        };
-      }
       return {
-        error: {
-          code: 'NETWORK_ERROR',
-          message: err instanceof Error ? err.message : 'Network request failed.',
-          status: 0,
-        },
+        error: this.mapRequestError(
+          err,
+          method,
+          effectiveTimeoutMs,
+          timeoutSignal,
+          callerSignals,
+          false,
+        ),
       };
     }
     onResponse(res);
@@ -496,10 +575,15 @@ export class LabelGridClient {
     // Cheap pre-check: bound the response before reading when the length is known.
     const declaredLength = Number.parseInt(res.headers.get('Content-Length') ?? '', 10);
     if (!Number.isNaN(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // best-effort cleanup — the size bound is what matters here.
+      }
       return {
         error: {
           code: 'RESPONSE_TOO_LARGE',
-          message: `The response is ${declaredLength} bytes, over the ${MAX_RESPONSE_BYTES}-byte limit. Narrow the request with pagination or filters.`,
+          message: responseTooLargeMessage(method, res.status, declaredLength),
           status: res.status,
         },
       };
@@ -508,7 +592,7 @@ export class LabelGridClient {
     const tooLarge: ApiResult<T> = {
       error: {
         code: 'RESPONSE_TOO_LARGE',
-        message: `The response body exceeds the ${MAX_RESPONSE_BYTES}-byte limit. Narrow the request with pagination or filters.`,
+        message: responseTooLargeMessage(method, res.status),
         status: res.status,
       },
     };
@@ -517,29 +601,20 @@ export class LabelGridClient {
     // read: accumulate chunks with a running byte counter and abort the moment
     // the counter crosses the ceiling — never buffering the whole oversized body.
     // The request timeout keeps running while the body streams, so a read can
-    // also abort here — map that to the same structured TIMEOUT.
+    // also abort here — map that to the same structured TIMEOUT/CANCELLED.
     let read: { text: string; bytes: number } | { error: ApiError };
     try {
       read = await this.readBody(res, tooLarge as { error: ApiError });
     } catch (err) {
-      if (
-        err instanceof DOMException &&
-        (err.name === 'TimeoutError' || err.name === 'AbortError')
-      ) {
-        return {
-          error: {
-            code: 'TIMEOUT',
-            message: `The request timed out after ${Math.round(effectiveTimeoutMs / 1000)} seconds while reading the response. Try again, or narrow the request.`,
-            status: 0,
-          },
-        };
-      }
       return {
-        error: {
-          code: 'NETWORK_ERROR',
-          message: err instanceof Error ? err.message : 'Reading the response failed.',
-          status: 0,
-        },
+        error: this.mapRequestError(
+          err,
+          method,
+          effectiveTimeoutMs,
+          timeoutSignal,
+          callerSignals,
+          true,
+        ),
       };
     }
     if ('error' in read) {
@@ -702,17 +777,16 @@ export class LabelGridClient {
     }
     let bytes: Buffer;
     try {
-      if (maxBytes === undefined && opts?.expectIdentity === undefined) {
-        bytes = await readFile(filePath);
-      } else {
-        const bounded = await readBoundedFile(
-          filePath,
-          maxBytes ?? Number.MAX_SAFE_INTEGER,
-          opts?.expectIdentity,
-        );
-        if ('error' in bounded) return { error: bounded.error };
-        bytes = bounded.bytes;
-      }
+      // Every multipart upload reads through one O_NOFOLLOW | O_NONBLOCK handle
+      // with a byte ceiling (defaulting to DEFAULT_MULTIPART_MAX_BYTES), so a
+      // FIFO cannot hang the server and oversized files are rejected locally.
+      const bounded = await readBoundedFile(
+        filePath,
+        maxBytes ?? DEFAULT_MULTIPART_MAX_BYTES,
+        opts?.expectIdentity,
+      );
+      if ('error' in bounded) return { error: bounded.error };
+      bytes = bounded.bytes;
     } catch (err) {
       return {
         error: {
@@ -759,12 +833,9 @@ export class LabelGridClient {
    * Bearer token would break the signature.
    */
   raw(url: string, init: RequestInit): Promise<Response> {
-    const timeoutSignal = AbortSignal.timeout(this.rawTimeoutMs);
     // Compose, never replace: spreading `...init` last would let a caller-supplied
-    // signal silently drop the transfer timeout. AbortSignal.any aborts when
-    // EITHER the caller's signal or the timeout fires, so the timeout always holds.
-    const signal =
-      init.signal != null ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+    // signal silently drop the transfer timeout or the client cancellation signal.
+    const { signal } = this.composeSignal(this.rawTimeoutMs, init.signal ?? undefined);
     return this.fetchFn(url, { ...init, signal });
   }
 
@@ -772,22 +843,49 @@ export class LabelGridClient {
    * Authenticated raw GET for file-body downloads (statement CSV/PDF): sends the
    * same auth headers as the JSON path but returns the live {@link Response} on
    * success so the caller streams the body to disk, never buffering a large file
-   * in memory. A non-2xx is read and normalized to the same structured
-   * {@link ApiError} as the JSON path; a network/timeout failure maps to the same
-   * NETWORK_ERROR/TIMEOUT. Uses the longer raw transfer timeout, since a download
-   * is a byte transfer, not a JSON call.
+   * in memory. Redirects are refused (`redirect: 'manual'`) so an upstream 302
+   * (e.g. to a sign-in page) is never followed or saved as a download. A non-2xx
+   * is read and normalized to the same structured {@link ApiError} as the JSON
+   * path; a network/timeout/cancel failure maps to NETWORK_ERROR/TIMEOUT/CANCELLED.
    */
   async getRaw(path: string, query?: Record<string, unknown>): Promise<RawResult> {
     const url = `${this.baseUrl}${path}${buildQuery(query)}`;
+    const { signal, timeoutSignal, callerSignals } = this.composeSignal(this.rawTimeoutMs);
     let res: Response;
     try {
       res = await this.fetchFn(url, {
         method: 'GET',
         headers: this.authHeaders(),
-        signal: AbortSignal.timeout(this.rawTimeoutMs),
+        redirect: 'manual',
+        signal,
       });
     } catch (err) {
-      return { ok: false, error: this.mapFetchError(err) };
+      return {
+        ok: false,
+        error: this.mapRequestError(
+          err,
+          'GET',
+          this.rawTimeoutMs,
+          timeoutSignal,
+          callerSignals,
+          false,
+        ),
+      };
+    }
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // best-effort cleanup
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'DOWNLOAD_FAILED',
+          message: `Download refused an unexpected HTTP ${res.status} redirect.`,
+          status: res.status,
+        },
+      };
     }
     if (res.ok) return { ok: true, res };
     // Read and normalize the error body exactly as the JSON path does.
@@ -807,18 +905,36 @@ export class LabelGridClient {
     return { ok: false, error: normalizeError(res, body) };
   }
 
-  /** Maps a fetch rejection (abort/timeout vs other) to a structured error. */
-  private mapFetchError(err: unknown): ApiError {
-    if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+  /** Maps a fetch or body-read rejection (cancel vs timeout vs network) to a structured error. */
+  private mapRequestError(
+    err: unknown,
+    method: string,
+    timeoutMs: number,
+    timeoutSignal: AbortSignal,
+    callerSignals: readonly AbortSignal[],
+    whileReading: boolean,
+  ): ApiError {
+    if (!timeoutSignal.aborted && callerSignals.some((s) => s.aborted)) {
       return {
-        code: 'TIMEOUT',
-        message: `The request timed out after ${Math.round(this.rawTimeoutMs / 1000)} seconds. Try again, or narrow the request.`,
+        code: 'CANCELLED',
+        message: cancelledMessage(method),
         status: 0,
       };
     }
+    if (
+      timeoutSignal.aborted ||
+      (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError'))
+    ) {
+      return {
+        code: 'TIMEOUT',
+        message: timeoutMessage(method, timeoutMs, whileReading),
+        status: 0,
+      };
+    }
+    const fallback = whileReading ? 'Reading the response failed.' : 'Network request failed.';
     return {
       code: 'NETWORK_ERROR',
-      message: err instanceof Error ? err.message : 'Network request failed.',
+      message: err instanceof Error ? err.message : fallback,
       status: 0,
     };
   }

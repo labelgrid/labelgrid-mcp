@@ -287,6 +287,57 @@ describe('buildServer tool invocation', () => {
     },
   );
 
+  it('bounds oversized SDK/Zod validation errors on get_analytics in both connected and setup mode', async () => {
+    for (const cfg of [config(), config({ setupMode: true, token: null, writes: false })]) {
+      const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+      const client = await connectWithTools(cfg, fetchFn as unknown as typeof fetch, allTools());
+      const result = await client.callTool({
+        name: 'get_analytics',
+        arguments: {
+          start_date: '2026-01-01',
+          end_date: '2026-01-31',
+          metrics: Array.from({ length: 200 }, () => 'bad_metric'),
+        },
+      });
+      expect(result.isError).toBe(true);
+      const text = (result.content as Array<{ text: string }>)[0].text;
+      expect(text.length).toBeLessThanOrEqual(16_000);
+      expect(text).toContain('[truncated]');
+      expect(fetchFn).not.toHaveBeenCalled();
+    }
+  });
+
+  it('propagates client notifications/cancelled to abort an in-flight upstream request', async () => {
+    let upstreamAborted = false;
+    let startedResolve: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    const slowFetch = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          startedResolve?.();
+          init?.signal?.addEventListener('abort', () => {
+            upstreamAborted = true;
+            reject(init.signal?.reason ?? new DOMException('aborted', 'AbortError'));
+          });
+        }),
+    );
+    const client = await connect(config(), slowFetch as unknown as typeof fetch);
+    const controller = new AbortController();
+    const callPromise = client.callTool(
+      { name: 'get_account', arguments: { view: 'profile' } },
+      undefined,
+      { signal: controller.signal },
+    );
+    await started;
+    controller.abort();
+    await expect(callPromise).rejects.toBeDefined();
+    // Wait a tick for the notification to reach the server and fire the fetch signal.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(upstreamAborted).toBe(true);
+  });
+
   it('masks the configured API token in every result text, returned or thrown', async () => {
     const secret = 'tok_secret_value_9f3a';
     const base = accountTools[0];

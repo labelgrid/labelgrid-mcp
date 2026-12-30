@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -606,6 +607,21 @@ describe('upload_image', () => {
     expect('error' in r && r.error.code).toBe('FILE_TYPE_NOT_ALLOWED');
     expect(fetchFn).not.toHaveBeenCalled();
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses a FIFO immediately with FILE_NOT_FOUND and no HTTP call',
+    async () => {
+      const fifo = join(dir, 'hang.png');
+      execFileSync('mkfifo', [fifo]);
+      const { fetchFn, ctx } = harness();
+      const r = await byName('upload_image').handler(
+        { target: 'label_logo', id: 4, file_path: fifo },
+        ctx,
+      );
+      expect('error' in r && r.error.code).toBe('FILE_NOT_FOUND');
+      expect(fetchFn).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('get_asset', () => {

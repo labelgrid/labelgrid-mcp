@@ -12,8 +12,18 @@
 import { type ApiResult, maskDeep, maskFields, maskValues, redactSecrets } from '@labelgrid/core';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { MAX_TOOL_TEXT } from './tools/types.js';
 
 const MASK = '[redacted]';
+
+/**
+ * Character ceiling for plain-text error messages produced by the MCP SDK
+ * (such as Zod input validation diagnostics on large enums) and JSON-RPC
+ * `error.message` strings. Our own structured JSON tool errors stay governed by
+ * {@link MAX_TOOL_TEXT} (400,000 characters).
+ */
+export const MAX_SDK_ERROR_TEXT = 16_000;
+const TRUNCATED_SUFFIX = ' [truncated]';
 
 /**
  * The spellings of each token that text built here can hold: the value, its
@@ -137,8 +147,79 @@ export function logMeta(meta: unknown, secrets: readonly string[]): unknown {
 
 type SendFn = Transport['send'];
 
-/** The unpatched `send` of each transport, so a second patch never stacks. */
+/** The unpatched `send` of each transport for masking, so a second patch never stacks. */
 const unpatched = new WeakMap<Transport, SendFn>();
+/** The unpatched `send` of each transport for error-size bounding. */
+const unbounded = new WeakMap<Transport, SendFn>();
+
+function capText(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  return `${text.slice(0, Math.max(0, limit - TRUNCATED_SUFFIX.length))}${TRUNCATED_SUFFIX}`;
+}
+
+/**
+ * Bounds outgoing error payloads so SDK-generated diagnostics (for example Zod
+ * validation errors on large enums) can never exceed the wire ceiling.
+ * Structured JSON tool results produced by {@link toToolResult} remain subject
+ * only to {@link MAX_TOOL_TEXT} so valid recovery payloads stay intact.
+ */
+function boundMessage(message: JSONRPCMessage): JSONRPCMessage {
+  const m = message as Record<string, unknown>;
+  const error = m.error as Record<string, unknown> | undefined;
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    typeof error.message === 'string' &&
+    error.message.length > MAX_SDK_ERROR_TEXT
+  ) {
+    return {
+      ...m,
+      error: { ...error, message: capText(error.message, MAX_SDK_ERROR_TEXT) },
+    } as unknown as JSONRPCMessage;
+  }
+  const result = m.result as Record<string, unknown> | undefined;
+  if (
+    result !== null &&
+    typeof result === 'object' &&
+    result.isError === true &&
+    Array.isArray(result.content)
+  ) {
+    let changed = false;
+    const content = result.content.map((item: unknown) => {
+      const i = item as { type?: unknown; text?: unknown };
+      if (i === null || i.type !== 'text' || typeof i.text !== 'string') return item;
+      const limit = i.text.startsWith('{') ? MAX_TOOL_TEXT : MAX_SDK_ERROR_TEXT;
+      if (i.text.length <= limit) return item;
+      changed = true;
+      return { ...i, text: capText(i.text, limit) };
+    });
+    if (changed) {
+      return { ...m, result: { ...result, content } } as unknown as JSONRPCMessage;
+    }
+  }
+  return message;
+}
+
+/**
+ * Patches a transport's `send` so outgoing SDK error payloads stay bounded.
+ * Mirrors {@link maskOutgoing}: idempotent per transport and returns a restore
+ * callback.
+ */
+export function boundOutgoing(transport: Transport): () => void {
+  const hadOwn = Object.hasOwn(transport, 'send');
+  const previous = transport.send;
+  const original = unbounded.get(transport) ?? previous;
+  unbounded.set(transport, original);
+  const installed: SendFn = (message, options) =>
+    original.call(transport, boundMessage(message), options);
+  transport.send = installed;
+  return () => {
+    if (transport.send !== installed) return;
+    if (hadOwn) transport.send = previous;
+    else Reflect.deleteProperty(transport, 'send');
+    if (previous === original) unbounded.delete(transport);
+  };
+}
 
 /** A copy of an outgoing message with the tokens masked in its error fields only. */
 function maskMessage(message: JSONRPCMessage, secrets: readonly string[]): JSONRPCMessage {

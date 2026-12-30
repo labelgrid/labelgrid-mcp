@@ -19,7 +19,7 @@ export type ToolAnnotations = {
   idempotentHint?: boolean;
 };
 
-export type ToolContext = { client: LabelGridClient; config: Config };
+export type ToolContext = { client: LabelGridClient; config: Config; signal?: AbortSignal };
 
 export type ToolDef = {
   name: string;

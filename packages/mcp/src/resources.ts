@@ -15,6 +15,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ReadResourceResult } from '@modelcontextprotocol/sdk/types.js';
 import type { Config } from './config.js';
 import { maskResult, tokenSpellings } from './mask.js';
+import { MAX_TOOL_TEXT, toToolResult } from './tools/types.js';
 
 /** The reference dataset types as a tuple, for the tool's zod enum. */
 export const REFERENCE_TYPES = [
@@ -90,8 +91,31 @@ export function referenceUri(type: ReferenceType): string {
 }
 
 function asJsonText(uri: string, value: unknown): ReadResourceResult {
+  const text = JSON.stringify(value, null, 2);
+  if (text.length > MAX_TOOL_TEXT) {
+    return {
+      contents: [
+        {
+          uri,
+          mimeType: 'application/json',
+          text: JSON.stringify(
+            {
+              error: {
+                code: 'RESULT_TOO_LARGE',
+                message:
+                  'Resource exceeded the 400,000-character limit; resource data was omitted.',
+                status: 0,
+              },
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
   return {
-    contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(value, null, 2) }],
+    contents: [{ uri, mimeType: 'application/json', text }],
   };
 }
 
@@ -116,7 +140,7 @@ export function registerReferenceResources(
         description: dataset.description,
         mimeType: 'application/json',
       },
-      async (): Promise<ReadResourceResult> => {
+      async (_uri, extra): Promise<ReadResourceResult> => {
         if (config.setupMode) {
           return asJsonText(uri, {
             error: {
@@ -129,8 +153,18 @@ export function registerReferenceResources(
           });
         }
         // The token is masked in the data or the error before the text is built.
-        const result = maskResult(await client.get(dataset.path), secrets);
-        return asJsonText(uri, 'data' in result ? result.data : { error: result.error });
+        const result = maskResult(
+          await client.withSignal(extra?.signal).get(dataset.path),
+          secrets,
+        );
+        if ('error' in result) {
+          return {
+            contents: [
+              { uri, mimeType: 'application/json', text: toToolResult(result).content[0].text },
+            ],
+          };
+        }
+        return asJsonText(uri, result.data);
       },
     );
   }
