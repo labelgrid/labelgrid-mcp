@@ -25,8 +25,13 @@ export class Buf {
 
 export type Call = { method: string; args: unknown[] };
 
-/** What client.exchange answers: the result, the HTTP status, and the replay mark. */
-export type ExchangeReply = { result: ApiResult<unknown>; status: number; replayed?: boolean };
+/** What client.exchange answers: the result, the HTTP status, the replay mark and the ETag. */
+export type ExchangeReply = {
+  result: ApiResult<unknown>;
+  status: number;
+  replayed?: boolean;
+  etag?: string;
+};
 
 export type StubCfg = {
   /** The result every JSON-path method returns (default { data: { ok: true } }). */
@@ -47,6 +52,8 @@ export type StubCfg = {
     path: string,
     opts?: unknown,
   ) => ExchangeReply | undefined | Promise<ExchangeReply | undefined>;
+  /** The ETag of a successful exchange that `exchange` does not answer. */
+  etagFor?: (method: string, path: string) => string | undefined;
 };
 
 export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: Call[] } {
@@ -69,7 +76,8 @@ export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: C
       calls.push({ method: 'exchange', args: [method, path, opts] });
       const reply = await cfg.exchange?.(method, path, opts);
       if (reply !== undefined) {
-        return { result: reply.result, status: reply.status, replayed: reply.replayed ?? false };
+        const { result, status, replayed = false, etag } = reply;
+        return { result, status, replayed, ...(etag !== undefined ? { etag } : {}) };
       }
       const result = pick(method.toLowerCase(), path);
       const verb = method.toUpperCase();
@@ -81,7 +89,8 @@ export function makeStubClient(cfg: StubCfg = {}): { client: CliClient; calls: C
             : verb === 'POST'
               ? 201
               : 200;
-      return { result, status, replayed: false };
+      const etag = 'error' in result ? undefined : cfg.etagFor?.(verb, path);
+      return { result, status, replayed: false, ...(etag !== undefined ? { etag } : {}) };
     },
     postMultipart: async (
       path: string,

@@ -10,6 +10,7 @@ const MONTH = '2026-01';
 const QUARTER = 'Q12026';
 const EXPENSE_ID = 41;
 const KEY = 'expense-key-0001';
+const ETAG = `"${'0a'.repeat(32)}"`;
 
 type Call = { url: URL; init: RequestInit };
 type Responder = (call: Call) => Response | Promise<Response>;
@@ -514,7 +515,7 @@ describe('manage_artist_expense', () => {
   it('update sends only the fields supplied', async () => {
     const { calls, ctx } = harness(() => raw(200, expenseText({ amount: '500' })));
     const result = await manage.handler(
-      { action: 'update', expense_id: EXPENSE_ID, amount: 500 },
+      { action: 'update', expense_id: EXPENSE_ID, etag: ETAG, amount: 500 },
       ctx,
     );
     expect(dataOf(result).amount).toBe(500);
@@ -533,7 +534,7 @@ describe('manage_artist_expense', () => {
     });
     const { calls, ctx } = harness(() => raw(200, moved));
     const result = await manage.handler(
-      { action: 'update', expense_id: EXPENSE_ID, release_id: 'R1', account_id: null },
+      { action: 'update', expense_id: EXPENSE_ID, etag: ETAG, release_id: 'R1', account_id: null },
       ctx,
     );
     expect(dataOf(result).release_id).toBe('R1');
@@ -553,7 +554,7 @@ describe('manage_artist_expense', () => {
     );
     dataOf(
       await manage.handler(
-        { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: 33.33 },
+        { action: 'update', expense_id: EXPENSE_ID, etag: ETAG, artist_split_percentage: 33.33 },
         ctx,
       ),
     );
@@ -570,7 +571,7 @@ describe('manage_artist_expense', () => {
     const cleared = harness(() => raw(200, expenseText({ artist_split_percentage: 'null' })));
     dataOf(
       await manage.handler(
-        { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: null },
+        { action: 'update', expense_id: EXPENSE_ID, etag: ETAG, artist_split_percentage: null },
         cleared.ctx,
       ),
     );
@@ -578,7 +579,7 @@ describe('manage_artist_expense', () => {
     const kept = harness(() => raw(200, expenseText({ artist_split_percentage: '50' })));
     const error = errorOf(
       await manage.handler(
-        { action: 'update', expense_id: EXPENSE_ID, artist_split_percentage: null },
+        { action: 'update', expense_id: EXPENSE_ID, etag: ETAG, artist_split_percentage: null },
         kept.ctx,
       ),
     );
@@ -587,7 +588,7 @@ describe('manage_artist_expense', () => {
     const description = harness(() => raw(200, expenseText({ description: 'null' })));
     dataOf(
       await manage.handler(
-        { action: 'update', expense_id: EXPENSE_ID, description: null },
+        { action: 'update', expense_id: EXPENSE_ID, etag: ETAG, description: null },
         description.ctx,
       ),
     );
@@ -639,7 +640,7 @@ describe('manage_artist_expense', () => {
   it('an update the response does not show is UNKNOWN_OUTCOME', async () => {
     const { ctx } = harness(() => raw(200, expenseText()));
     const error = errorOf(
-      await manage.handler({ action: 'update', expense_id: EXPENSE_ID, amount: 500 }, ctx),
+      await manage.handler({ action: 'update', expense_id: EXPENSE_ID, etag: ETAG, amount: 500 }, ctx),
     );
     expect(error.code).toBe('UNKNOWN_OUTCOME');
     expect(error.message).toContain('amount');
@@ -649,7 +650,7 @@ describe('manage_artist_expense', () => {
   it('delete → DELETE; a 204 is done; a 200 with a body is UNKNOWN_OUTCOME; a 422 passes through', async () => {
     const ok = harness(() => new Response(null, { status: 204 }));
     expect(
-      dataOf(await manage.handler({ action: 'delete', expense_id: EXPENSE_ID }, ok.ctx)),
+      dataOf(await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, ok.ctx)),
     ).toEqual({
       deleted: true,
       expense_id: EXPENSE_ID,
@@ -657,13 +658,13 @@ describe('manage_artist_expense', () => {
     expect(ok.calls[0].init.method).toBe('DELETE');
     const body = harness(() => raw(200, '{"deleted":true}'));
     expect(
-      errorOf(await manage.handler({ action: 'delete', expense_id: EXPENSE_ID }, body.ctx)).code,
+      errorOf(await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, body.ctx)).code,
     ).toBe('UNKNOWN_OUTCOME');
     const refusedDelete = harness(() =>
       raw(422, '{"message":"Committed expenses cannot be deleted."}'),
     );
     const error = errorOf(
-      await manage.handler({ action: 'delete', expense_id: EXPENSE_ID }, refusedDelete.ctx),
+      await manage.handler({ action: 'delete', expense_id: EXPENSE_ID, etag: ETAG }, refusedDelete.ctx),
     );
     expect(error.code).toBe('VALIDATION_FAILED');
   });
@@ -684,7 +685,7 @@ describe('manage_artist_expense', () => {
 describe('commit_artist_expense', () => {
   it('→ PATCH with exactly {"commit":true}; returns the committed record', async () => {
     const { calls, ctx } = harness(() => raw(200, expenseText({ committed: 'true' })));
-    const result = await commit.handler({ expense_id: EXPENSE_ID }, ctx);
+    const result = await commit.handler({ expense_id: EXPENSE_ID, etag: ETAG }, ctx);
     expect(dataOf(result).committed).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0].init.method).toBe('PATCH');
@@ -701,7 +702,7 @@ describe('commit_artist_expense', () => {
     ];
     for (const responder of responders) {
       const { ctx } = harness(responder);
-      const error = errorOf(await commit.handler({ expense_id: EXPENSE_ID }, ctx));
+      const error = errorOf(await commit.handler({ expense_id: EXPENSE_ID, etag: ETAG }, ctx));
       expect(error.code).toBe('UNKNOWN_OUTCOME');
       expect(error.message).toContain(
         `query_artist_royalties (view expense, expense_id ${EXPENSE_ID})`,
@@ -711,7 +712,7 @@ describe('commit_artist_expense', () => {
 
   it('passes a 422 through', async () => {
     const { ctx } = harness(() => raw(422, '{"message":"This expense is already committed."}'));
-    expect(errorOf(await commit.handler({ expense_id: EXPENSE_ID }, ctx)).message).toBe(
+    expect(errorOf(await commit.handler({ expense_id: EXPENSE_ID, etag: ETAG }, ctx)).message).toBe(
       'This expense is already committed.',
     );
   });
@@ -721,5 +722,62 @@ describe('commit_artist_expense', () => {
     await refused(commit, {}, 'expense_id');
     await refused(commit, { expense_id: EXPENSE_ID, amount: 1 }, 'amount');
     await refused(commit, { expense_id: EXPENSE_ID, commit: true }, 'commit');
+  });
+});
+
+describe('expense writes need the etag of a read', () => {
+  const updateArgs = { action: 'update', expense_id: EXPENSE_ID, amount: 500 };
+  const deleteArgs = { action: 'delete', expense_id: EXPENSE_ID };
+  const commitArgs = { expense_id: EXPENSE_ID };
+  const targets: Array<[ToolDef, Record<string, unknown>]> = [
+    [manage, updateArgs],
+    [manage, deleteArgs],
+    [commit, commitArgs],
+  ];
+
+  it('view expense returns the record with its etag, or null when the read has none', async () => {
+    for (const [headers, etag] of [
+      [{ ETag: ETAG }, ETAG],
+      [{}, null],
+    ] as Array<[Record<string, string>, string | null]>) {
+      const { ctx } = harness(() => raw(200, expenseText(), headers));
+      const data = dataOf(await query.handler({ view: 'expense', expense_id: EXPENSE_ID }, ctx));
+      expect(data).toEqual({ ...JSON.parse(expenseText()), etag });
+    }
+  });
+
+  it('update, delete and commit without a usable etag are refused and name the read', async () => {
+    for (const [t, args] of targets) {
+      for (const etag of [undefined, null, '', '*']) {
+        const error = await refused(t, { ...args, etag }, 'view expense');
+        expect(error.message).toContain('stop and report it');
+      }
+    }
+    await refused(
+      manage,
+      {
+        action: 'create',
+        idempotency_key: KEY,
+        date: '2026-01-02',
+        category: 'Expense',
+        amount: 5,
+        account_id: ACCOUNT,
+        etag: ETAG,
+      },
+      'etag',
+    );
+  });
+
+  it('the etag is sent as If-Match, and a 412 is an error after one request', async () => {
+    for (const [t, args] of targets) {
+      const { calls, ctx } = harness(() =>
+        raw(412, '{"message":"Changed.","error_code":"PRECONDITION_FAILED"}'),
+      );
+      const error = errorOf(await t.handler({ ...args, etag: ETAG }, ctx));
+      expect(error.code).toBe('PRECONDITION_FAILED');
+      expect(error.message).toContain('this request wrote nothing');
+      expect(calls).toHaveLength(1);
+      expect(new Headers(calls[0].init.headers).get('If-Match')).toBe(ETAG);
+    }
   });
 });

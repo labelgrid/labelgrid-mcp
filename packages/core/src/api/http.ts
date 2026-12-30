@@ -162,9 +162,15 @@ type SendOpts = RequestOpts & { headers?: Record<string, string>; rawBody?: Body
 /**
  * One request's result with the HTTP status (0 when no response arrived) and
  * whether the response, success or error, was marked as a replay
- * (`Idempotency-Replayed: true`; false when no response arrived).
+ * (`Idempotency-Replayed: true`; false when no response arrived). `etag` is the
+ * response's `ETag` header exactly as received, absent when it had none.
  */
-export type Exchange<T = unknown> = { result: ApiResult<T>; status: number; replayed: boolean };
+export type Exchange<T = unknown> = {
+  result: ApiResult<T>;
+  status: number;
+  replayed: boolean;
+  etag?: string;
+};
 
 /**
  * A multipart POST's result. `replayed` is present, and true, only on a success
@@ -568,17 +574,19 @@ export class LabelGridClient {
   /**
    * Sends one request and returns its result together with the HTTP status (0
    * when no response arrived) and whether the response, success or error,
-   * carried `Idempotency-Replayed: true`. For callers that must prove a write from its
-   * response; the verbs below return the result alone.
+   * carried `Idempotency-Replayed: true`, and its `ETag` when it had one. For
+   * callers that must prove a write from its response or make one conditional; the verbs below return the result alone.
    */
   async exchange<T>(method: string, path: string, opts: SendOpts = {}): Promise<Exchange<T>> {
     let status = 0;
     let replayed = false;
+    let etag: string | undefined;
     const result = await this.dispatch<T>(method, path, opts, (res) => {
       status = res.status;
+      etag = res.headers.get('ETag') ?? undefined;
       replayed = res.headers.get('Idempotency-Replayed')?.trim().toLowerCase() === 'true';
     });
-    return { result, status, replayed };
+    return { result, status, replayed, ...(etag !== undefined ? { etag } : {}) };
   }
 
   private async dispatch<T>(

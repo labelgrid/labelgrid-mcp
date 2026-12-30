@@ -14,6 +14,8 @@ import {
   ARTIST_EXPENSE_CATEGORIES,
   type ApiResult,
   EXPENSE_DATE_PATTERN,
+  EXPENSE_ETAG_PATTERN,
+  type ExpensePrecondition,
   type ExpenseReadBack,
   IDEMPOTENCY_KEY_PATTERN,
   RELEASE_REF_PATTERN,
@@ -23,9 +25,11 @@ import {
   createArtistExpense,
   deleteArtistExpense,
   isArtistAccountId,
+  readArtistExpense,
   statementPeriodType,
   updateArtistExpense,
   withAccessHint,
+  withExpenseEtag,
 } from '@labelgrid/core';
 import { type Command, Option } from 'commander';
 import { confirmOrAbort } from '../confirm.js';
@@ -312,9 +316,15 @@ function noteChanges(
   }
 }
 
-/** Reads the expense and proves it as a preview, or fails with what it lacks. */
-async function readPreview(ctx: CommandContext, expenseId: number): Promise<Preview> {
-  const read = withAccessHint(await ctx.client.get(artistRoyaltyPaths.expense(expenseId)));
+/**
+ * Reads the expense and proves it as a preview, or fails with what it lacks.
+ * `etag` is the one of that same response, absent when it had no usable one.
+ */
+async function readPreview(
+  ctx: CommandContext,
+  expenseId: number,
+): Promise<Preview & { etag?: string }> {
+  const { result: read, etag } = await readArtistExpense(ctx.client, expenseId);
   if ('error' in read) fail(ctx, read.error);
   const proved = provePreview(read.data, expenseId);
   if ('alreadyCommitted' in proved) {
@@ -331,7 +341,29 @@ async function readPreview(ctx: CommandContext, expenseId: number): Promise<Prev
       status: 0,
     });
   }
-  return proved;
+  return etag === undefined ? proved : { ...proved, etag };
+}
+
+/** Whether two ETags name the same record; a weakened one still does. */
+function sameEtag(a: string, b: string): boolean {
+  return a.replace(/^W\//, '') === b.replace(/^W\//, '');
+}
+
+const IF_MATCH_HELP =
+  'the etag that `expense <id>` printed; the write is refused if the expense changed since that read. Without it no such check is made';
+
+/** The precondition from --if-match, or undefined when it was not given. */
+function ifMatchOption(cmd: Command, value: string | undefined): ExpensePrecondition | undefined {
+  if (value === undefined) return undefined;
+  return {
+    ifMatch: requirePattern(
+      cmd,
+      '--if-match',
+      value,
+      EXPENSE_ETAG_PATTERN,
+      `the etag from \`${GROUP} expense <id>\` with its double quotes, inside single quotes and without backslashes (from --json output, take it with \`jq -r .etag\`)`,
+    ),
+  };
 }
 
 type ExpenseFlags = {
@@ -584,11 +616,11 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
 
   group
     .command('expense <id>')
-    .description('Retrieve one artist expense')
+    .description('Retrieve one artist expense, with the etag that --if-match takes')
     .action(async (id: string, _opts: unknown, cmd: Command) => {
       const expenseId = requireExpenseId(cmd, 'id', id);
       const ctx = context(resolved, cmd);
-      show(ctx, await ctx.client.get(artistRoyaltyPaths.expense(expenseId)));
+      show(ctx, withExpenseEtag(await readArtistExpense(ctx.client, expenseId)));
     });
 
   group
@@ -663,6 +695,7 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
     .option('--clear-split', 'remove the split percentage')
     .option('--description <text>', 'description')
     .option('--clear-description', 'remove the description')
+    .option('--if-match <etag>', IF_MATCH_HELP)
     .action(
       async (
         id: string,
@@ -671,6 +704,7 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
           clearRelease?: boolean;
           clearSplit?: boolean;
           clearDescription?: boolean;
+          ifMatch?: string;
         },
         cmd: Command,
       ) => {
@@ -697,32 +731,51 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
             `Pass at least one field to change. To commit an expense, use \`${GROUP} commit-expense\`.`,
           );
         }
+        const precondition = ifMatchOption(cmd, opts.ifMatch);
         const ctx = context(resolved, cmd);
-        show(ctx, await updateArtistExpense(ctx.client, expenseId, body, READ_BACK));
+        show(ctx, await updateArtistExpense(ctx.client, expenseId, body, READ_BACK, precondition));
       },
     );
 
   group
     .command('delete-expense <id>')
     .description('Delete an artist expense that is not committed (prompts; --yes skips)')
-    .action(async (id: string, _opts: unknown, cmd: Command) => {
+    .option('--if-match <etag>', IF_MATCH_HELP)
+    .action(async (id: string, opts: { ifMatch?: string }, cmd: Command) => {
       const expenseId = requireExpenseId(cmd, 'id', id);
+      const precondition = ifMatchOption(cmd, opts.ifMatch);
       const ctx = context(resolved, cmd);
       await confirmOrAbort(ctx.out, `delete artist expense ${expenseId}`, ctx.yes, ctx.readLine);
-      show(ctx, await deleteArtistExpense(ctx.client, expenseId, READ_BACK));
+      show(ctx, await deleteArtistExpense(ctx.client, expenseId, READ_BACK, precondition));
     });
 
   group
     .command('commit-expense <id>')
     .description(
-      "Commit an artist expense as stored: applies it to the artist's balance and cannot be undone. Reads it and prompts first, then reads it again and stops if its terms changed, which narrows but does not close the window before the commit; --yes sends the commit directly, without the reads or the prompt",
+      "Commit an artist expense as stored: applies it to the artist's balance and cannot be undone. Reads it and prompts first, then commits only if the expense is still the one shown; that check does not cover the artists or royalty splits of its release. --yes sends the commit directly, without the reads or the prompt, and checks nothing unless --if-match is given",
     )
-    .action(async (id: string, _opts: unknown, cmd: Command) => {
+    .option('--if-match <etag>', `with --yes: ${IF_MATCH_HELP}`)
+    .action(async (id: string, opts: { ifMatch?: string }, cmd: Command) => {
       const expenseId = requireExpenseId(cmd, 'id', id);
+      let precondition = ifMatchOption(cmd, opts.ifMatch);
       const ctx = context(resolved, cmd);
+      if (precondition !== undefined && !ctx.yes) {
+        cmd.error(
+          'Pass --if-match only with --yes. Without --yes the commit is tied to the expense the prompt shows.',
+        );
+      }
       let preview: Preview | undefined;
       if (!ctx.yes) {
-        preview = await readPreview(ctx, expenseId);
+        const first = await readPreview(ctx, expenseId);
+        const shownEtag = first.etag;
+        if (shownEtag === undefined) {
+          fail(ctx, {
+            code: 'PREVIEW_INCOMPLETE',
+            message: `The API returned no usable ETag with expense ${expenseId}, so the commit could not be tied to the terms shown and nothing was committed.`,
+            status: 0,
+          });
+        }
+        preview = first;
         const s = ctx.out.secrets;
         const shown = termsText(expenseId, preview, s);
         const action = commitPrompt(expenseId, preview.recipient, s);
@@ -748,13 +801,18 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
           });
         }
         await confirmOrAbort(ctx.out, action, false, ctx.readLine);
-        // Read again and compare: a change during the prompt stops the commit.
-        // The commit itself carries no precondition, so this narrows the
-        // window; it does not close it.
+        // Read again and compare: a change during the prompt stops the commit
+        // and names what changed. The commit then carries the ETag of the
+        // first read, the record the person approved, so the API refuses it
+        // when the expense changed at any point after that read. The ETag does
+        // not cover the artists or royalty splits of the expense's release.
         const current = await readPreview(ctx, expenseId);
         const stale = changedTerms(preview, current.expense, current.recipient);
         noteChanges(ctx, stale, preview.expense, current.expense, 'after the preview');
-        if (stale.length > 0) {
+        if (
+          stale.length > 0 ||
+          (current.etag !== undefined && !sameEtag(current.etag, shownEtag))
+        ) {
           fail(ctx, {
             code: 'PREVIEW_STALE',
             message:
@@ -762,8 +820,9 @@ export function registerArtistRoyalties(program: Command, resolved: Resolved): v
             status: 0,
           });
         }
+        precondition = { ifMatch: shownEtag };
       }
-      const result = await commitArtistExpense(ctx.client, expenseId, READ_BACK);
+      const result = await commitArtistExpense(ctx.client, expenseId, READ_BACK, precondition);
       // With --yes there is no approved preview to compare with.
       if (preview === undefined || 'error' in result) {
         show(ctx, result);
