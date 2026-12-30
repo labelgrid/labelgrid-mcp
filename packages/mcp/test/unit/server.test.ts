@@ -238,6 +238,129 @@ describe('buildServer reference resources honor the toolset gate', () => {
   });
 });
 
+describe('get_catalog_item release lookups', () => {
+  const publicId = '01AbcDEfghJKMnpqrsTVwxyZ12';
+  const release = { id: 42, public_id: publicId, title: 'Night Drive', description: 'Single' };
+  const payload = (result: { content: unknown }) =>
+    JSON.parse((result.content as Array<{ text: string }>)[0].text);
+
+  it.each([42, publicId, publicId.toLowerCase(), '00000000000000000000000042'])(
+    'sends %s unchanged in one GET and keeps both identifiers by default',
+    async (id) => {
+      const fetchFn = vi.fn<typeof fetch>(async () => jsonResponse(200, release));
+      const client = await connectWithTools(config(), fetchFn, allTools());
+      const result = await client.callTool({
+        name: 'get_catalog_item',
+        arguments: { entity: 'release', id },
+      });
+      expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+        `${config().baseUrl}/releases/${id}`,
+        expect.objectContaining({ method: 'GET' }),
+      );
+      expect(result.isError).toBeFalsy();
+      expect(payload(result)).toEqual({
+        id: 42,
+        public_id: publicId,
+        title: release.title,
+        _projection: 'concise',
+      });
+    },
+  );
+
+  it('uses the public_id from concise search to fetch a detailed release', async () => {
+    const fetchFn = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(200, { data: [release] }))
+      .mockResolvedValueOnce(jsonResponse(200, release));
+    const client = await connectWithTools(config(), fetchFn, allTools());
+    const search = await client.callTool({
+      name: 'search_catalog',
+      arguments: { entity: 'release' },
+    });
+    const [row] = payload(search).data;
+    expect(row).toEqual({ id: 42, public_id: publicId, title: release.title });
+    const detail = await client.callTool({
+      name: 'get_catalog_item',
+      arguments: { entity: 'release', id: row.public_id, response_format: 'detailed' },
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(fetchFn).toHaveBeenLastCalledWith(
+      `${config().baseUrl}/releases/${publicId}`,
+      expect.objectContaining({ method: 'GET' }),
+    );
+    expect(detail.isError).toBeFalsy();
+    expect(payload(detail)).toEqual(release);
+  });
+
+  it.each([
+    [401, 'TOKEN_INVALID'],
+    [403, 'FORBIDDEN'],
+    [404, 'NOT_FOUND'],
+  ] as const)('keeps the HTTP %i error mapping for public IDs', async (status, code) => {
+    const fetchFn = vi.fn<typeof fetch>(async () => jsonResponse(status, { message: 'Denied' }));
+    const client = await connectWithTools(config(), fetchFn, allTools());
+    const result = await client.callTool({
+      name: 'get_catalog_item',
+      arguments: { entity: 'release', id: publicId },
+    });
+    expect(result.isError).toBe(true);
+    expect(payload(result)).toMatchObject({ error: { code, status, message: 'Denied' } });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects release ULIDs for every other entity before sending a request', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(config(), fetchFn, allTools());
+    for (const entity of ['label', 'artist', 'writer', 'publisher', 'track']) {
+      const result = await client.callTool({
+        name: 'get_catalog_item',
+        arguments: { entity, id: publicId },
+      });
+      expect(result.isError, entity).toBe(true);
+      expect(payload(result)).toMatchObject({
+        error: { code: 'INVALID_SELECTOR', status: 0 },
+      });
+    }
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('rejects malformed release IDs before sending a request', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(config(), fetchFn, allTools());
+    for (const id of [
+      0,
+      -1,
+      1.5,
+      '42',
+      publicId.slice(1),
+      `${publicId}0`,
+      `8${publicId.slice(1)}`,
+      `${publicId.slice(0, 25)}I`,
+      `${publicId}/tracks`,
+    ]) {
+      const result = await client.callTool({
+        name: 'get_catalog_item',
+        arguments: { entity: 'release', id },
+      });
+      expect(result.isError, String(id)).toBe(true);
+    }
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('keeps release updates and deletes numeric-only', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () => jsonResponse(200, {}));
+    const client = await connectWithTools(config(), fetchFn, allTools());
+    const lookup = { entity: 'release', id: publicId };
+    for (const call of [
+      { name: 'update_catalog_item', arguments: { ...lookup, fields: { title: 'Day' } } },
+      { name: 'delete_catalog_item', arguments: lookup },
+    ]) {
+      expect((await client.callTool(call)).isError, call.name).toBe(true);
+    }
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
 describe('buildServer tool invocation', () => {
   it('returns the JSON payload from a successful get_account call', async () => {
     const account = { id: 8675309, name: 'sandbox account' };

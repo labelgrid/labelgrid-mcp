@@ -26,6 +26,7 @@ import {
 } from '@labelgrid/core';
 import { z } from 'zod';
 import { applyCatalogProjection } from '../projection.js';
+import { releaseRef } from './releases.js';
 import { type ToolDef, keyedPost } from './types.js';
 
 /** Accepted image extensions for the catalog image uploads. */
@@ -106,14 +107,23 @@ const getCatalogItem: ToolDef = {
   gate: 'read',
   title: 'Get a catalog item',
   description:
-    'Retrieve one catalog entity by id, with full detail (e.g. a release’s metadata and track listing, a track’s contributors and royalty splits, a writer’s PRO/IPI).',
+    'Get a catalog item by numeric ID. For a release, you can also pass its `public_id` (ULID) from `search_catalog` as `id`. Use `response_format: detailed` for the full record.',
   inputShape: {
     entity: entityArg,
-    id: idArg,
+    id: releaseRef.describe('The numeric ID or, for releases only, the public_id (ULID).'),
     response_format: responseFormat,
   },
   annotations: { readOnlyHint: true },
   handler: async (args, { client }) => {
+    if (typeof args.id === 'string' && args.entity !== 'release') {
+      return {
+        error: {
+          code: 'INVALID_SELECTOR',
+          message: 'Only releases accept a public_id (ULID). Use a numeric ID for other entities.',
+          status: 0,
+        },
+      };
+    }
     const spec = ENTITIES[args.entity as EntityName];
     const result = await client.get(`${spec.path}/${args.id}`);
     return applyCatalogProjection(result, 'get_catalog_item', args.entity, args.response_format);
