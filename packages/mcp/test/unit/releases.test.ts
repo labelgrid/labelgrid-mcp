@@ -285,7 +285,7 @@ describe('get_release_review', () => {
   it('get_release_review names the document fields and excludes answered issues', () => {
     const desc = byName('get_release_review').description;
     expect(desc).toContain(
-      '`accepts_document` true: the issue takes a document of a type in `accepted_document_types` (upload_review_document), except when its level is answered.',
+      '`accepts_document` true: unless answered, it takes a document of a type in `accepted_document_types` (upload_review_document).',
     );
     expect(desc).toContain('its issues carry the same fields');
   });

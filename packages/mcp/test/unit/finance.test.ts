@@ -473,7 +473,7 @@ describe('download_statement format=csv', () => {
     const { description } = byName('download_statement');
     expect(description).toContain('`previous_export_failed: true`');
     expect(description).toContain(
-      'Still pending after 30 minutes: stop polling and tell the user it is still queued or running; the same call later checks it, or can queue a new export if it has not started within six hours.',
+      "Still pending after 30 minutes: stop polling and tell the user it is still queued or running; the result's message says what a later call does.",
     );
     expect(description).toContain(
       'if it comes back again, stop and tell the user to contact support',

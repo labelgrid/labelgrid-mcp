@@ -88,7 +88,7 @@ const getReleaseReview: ToolDef = {
   title: 'Get release review results',
   description:
     'Read a release review by `public_id` (ULID) or numeric ID. Pick one `view`: ' +
-    '`issues`: code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (answer it; a note only when `allow_user_note` is true), informational. `accepts_document` true: the issue takes a document of a type in `accepted_document_types` (upload_review_document), except when its level is answered. ' +
+    '`issues`: code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (answer it; a note only when `allow_user_note` is true), informational. `accepts_document` true: unless answered, it takes a document of a type in `accepted_document_types` (upload_review_document). ' +
     '`quality_report`: check Preflight QC before distribution (optional add-on, 403 without it); its issues carry the same fields. ' +
     '`documents`: files and requests an upload can answer. ' +
     '`document_download`: get a temporary link for `review_document_id`. Download the file without the LabelGrid token. ' +
