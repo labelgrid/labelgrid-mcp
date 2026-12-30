@@ -265,14 +265,13 @@ const manageArtistExpense: ToolDef = {
   gate: 'safe_write',
   title: 'Manage an artist expense',
   description:
-    'Create, edit or delete an artist expense that is not committed. ' +
-    '`create`: `idempotency_key` (your own; reuse it only to retry this same create), `date`, `category`, `amount`, and `account_id` or `release_id`. ' +
-    '`update`: `expense_id`, `etag` and only the fields to change; to move an expense from an account to a release, send `release_id` with `account_id: null`; `null` clears `artist_split_percentage` or `description`. ' +
+    'Create an artist expense; edit or delete one until committed. ' +
+    '`create`: `idempotency_key` (your own; reuse it only to retry this create), `date`, `category`, `amount`, and `account_id` or `release_id`. ' +
+    '`update`: `expense_id`, `etag` (from view `expense`) and only the fields to change; to move one from an account to a release, send `release_id` with `account_id: null`; `null` clears `artist_split_percentage` or `description`. ' +
     '`delete`: `expense_id` and `etag`. ' +
-    '`etag`: from query_artist_royalties view expense. ' +
-    '`amount`: not zero, at most 2 decimals, negative only for Adjustment. ' +
+    '`amount`: nonzero, at most 2 decimals, negative only for Adjustment. ' +
     'On UNKNOWN_OUTCOME, do what it says before any retry. ' +
-    'A committed expense cannot be edited or deleted. Committing is commit_artist_expense.',
+    'Committing is commit_artist_expense.',
   inputShape: {
     action: z.enum(['create', 'update', 'delete']),
     expense_id: expenseId.optional(),
@@ -360,9 +359,9 @@ const commitArtistExpenseTool: ToolDef = {
   gate: 'expense_commit',
   title: 'Commit an artist expense',
   description:
-    "Commit an artist expense as it is stored now: applies it to the artist's balance. FINAL: a committed expense cannot be edited, committed again or deleted. " +
-    'Read it first (query_artist_royalties view expense) and send its `etag`. Its `account` receives it; with no `account`, the artists on its `release` when it is committed do, whatever list it appeared in. ' +
-    'If the outcome is unknown, read it again before retrying.',
+    "Commit an artist expense, as stored now, to the artist's balance. FINAL: it cannot then be edited, recommitted or deleted. " +
+    'Read it first (query_artist_royalties view expense), send its `etag`. Its `account` receives it; with no `account`, the artists on its `release` at commit do, whatever list showed it. ' +
+    'On an unknown outcome, read it again before a retry.',
   inputShape: {
     expense_id: expenseId,
     etag,
@@ -373,7 +372,9 @@ const commitArtistExpenseTool: ToolDef = {
   handler: async (args, { client }) => {
     const extra = foreignKey(args, ['expense_id', 'etag']);
     if (extra !== undefined) {
-      return refuse(`commit_artist_expense takes only \`expense_id\` and \`etag\`, not \`${extra}\`.`);
+      return refuse(
+        `commit_artist_expense takes only \`expense_id\` and \`etag\`, not \`${extra}\`.`,
+      );
     }
     if (!isExpenseId(args.expense_id)) {
       return refuse('commit_artist_expense requires `expense_id`: a positive integer.');

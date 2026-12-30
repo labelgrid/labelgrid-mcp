@@ -140,7 +140,7 @@ type ExchangeOpts = {
   idempotencyKey?: string;
 };
 
-/** An expense ETag as the API makes it: a quoted SHA-256, with `W/` when an intermediary weakened it. */
+/** An expense ETag as the API makes it: a quoted hash of 64 hex digits, with `W/` when an intermediary weakened it. */
 export const EXPENSE_ETAG_PATTERN = /^(?:W\/)?"[0-9a-f]{64}"$/;
 
 /** Whether a value is one expense ETag, with its quotes. */
