@@ -60,6 +60,57 @@ function responseTooLargeMessage(method: string, status: number, declaredLength?
   return `${head} The ${method.toUpperCase()} request may already have completed (status ${status}); check state before retrying.`;
 }
 
+const signalToController = new WeakMap<AbortSignal, AbortController>();
+const signalFinalizer = new FinalizationRegistry<Array<() => void>>((cleanups) => {
+  for (const cleanup of cleanups) cleanup();
+  cleanups.length = 0;
+});
+
+/**
+ * Combines multiple AbortSignals into one. Uses native `AbortSignal.any()`
+ * when available (Node 20.3+), falling back to an `AbortController` with
+ * explicit disposal and WeakRef/FinalizationRegistry cleanup for Node 20.0–20.2
+ * compatibility so completed scopes never retain listeners on long-lived signals.
+ */
+function combineSignals(signals: readonly AbortSignal[]): {
+  signal: AbortSignal;
+  dispose: () => void;
+} {
+  if (signals.length === 1) return { signal: signals[0], dispose: () => {} };
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([...signals]), dispose: () => {} };
+  }
+  const controller = new AbortController();
+  for (const s of signals) {
+    if (s.aborted) {
+      controller.abort(s.reason);
+      return { signal: controller.signal, dispose: () => {} };
+    }
+  }
+  const combinedSignal = controller.signal;
+  signalToController.set(combinedSignal, controller);
+  const weakController = new WeakRef(controller);
+  const cleanups: Array<() => void> = [];
+  const unregisterToken = {};
+  const dispose = (): void => {
+    for (const cleanup of cleanups) cleanup();
+    cleanups.length = 0;
+    signalFinalizer.unregister(unregisterToken);
+  };
+  const onAbort = (source: AbortSignal): void => {
+    const target = weakController.deref();
+    dispose();
+    target?.abort(source.reason);
+  };
+  for (const s of signals) {
+    const listener = (): void => onAbort(s);
+    s.addEventListener('abort', listener, { once: true });
+    cleanups.push(() => s.removeEventListener('abort', listener));
+  }
+  signalFinalizer.register(combinedSignal, cleanups, unregisterToken);
+  return { signal: combinedSignal, dispose };
+}
+
 export type ApiError = {
   code: string;
   message: string;
@@ -437,7 +488,7 @@ export class LabelGridClient {
   private readonly userAgent: string;
   private readonly timeoutMs: number;
   private readonly rawTimeoutMs: number;
-  private readonly signal?: AbortSignal;
+  private signals: readonly AbortSignal[];
 
   constructor(opts: {
     baseUrl: string;
@@ -460,7 +511,7 @@ export class LabelGridClient {
     this.userAgent = opts.userAgent ?? `labelgrid-mcp/${opts.version}`;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.rawTimeoutMs = opts.rawTimeoutMs ?? 600_000;
-    this.signal = opts.signal;
+    this.signals = opts.signal !== undefined ? [opts.signal] : [];
   }
 
   /**
@@ -470,8 +521,7 @@ export class LabelGridClient {
    */
   withSignal(signal?: AbortSignal): LabelGridClient {
     if (signal === undefined) return this;
-    const composed = this.signal !== undefined ? AbortSignal.any([this.signal, signal]) : signal;
-    return new LabelGridClient({
+    const next = new LabelGridClient({
       baseUrl: this.baseUrl,
       token: this.token,
       fetchFn: this.fetchFn,
@@ -479,23 +529,28 @@ export class LabelGridClient {
       userAgent: this.userAgent,
       timeoutMs: this.timeoutMs,
       rawTimeoutMs: this.rawTimeoutMs,
-      signal: composed,
     });
+    next.signals = [...this.signals, signal];
+    return next;
   }
 
   private composeSignal(
     timeoutMs: number,
     extra?: AbortSignal,
-  ): { signal: AbortSignal; timeoutSignal: AbortSignal; callerSignals: AbortSignal[] } {
+  ): {
+    signal: AbortSignal;
+    timeoutSignal: AbortSignal;
+    callerSignals: AbortSignal[];
+    dispose: () => void;
+  } {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const callerSignals: AbortSignal[] = [];
-    if (this.signal !== undefined) callerSignals.push(this.signal);
+    const callerSignals: AbortSignal[] = [...this.signals];
     if (extra !== undefined) callerSignals.push(extra);
-    const signal =
-      callerSignals.length === 0
-        ? timeoutSignal
-        : AbortSignal.any([timeoutSignal, ...callerSignals]);
-    return { signal, timeoutSignal, callerSignals };
+    if (callerSignals.length === 0) {
+      return { signal: timeoutSignal, timeoutSignal, callerSignals, dispose: () => {} };
+    }
+    const { signal, dispose } = combineSignals([timeoutSignal, ...callerSignals]);
+    return { signal, timeoutSignal, callerSignals, dispose };
   }
 
   private authHeaders(): Record<string, string> {
@@ -543,7 +598,7 @@ export class LabelGridClient {
     // gets the longer transfer timeout so a large file on a slow uplink is not
     // aborted at the 60s JSON deadline.
     const effectiveTimeoutMs = opts.rawBody !== undefined ? this.rawTimeoutMs : this.timeoutMs;
-    const { signal, timeoutSignal, callerSignals } = this.composeSignal(
+    const { signal, timeoutSignal, callerSignals, dispose } = this.composeSignal(
       effectiveTimeoutMs,
       opts.signal,
     );
@@ -555,92 +610,96 @@ export class LabelGridClient {
       init.body = JSON.stringify(opts.body);
     }
 
-    let res: Response;
     try {
-      res = await this.fetchFn(url, init);
-    } catch (err) {
-      return {
-        error: this.mapRequestError(
-          err,
-          method,
-          effectiveTimeoutMs,
-          timeoutSignal,
-          callerSignals,
-          false,
-        ),
-      };
-    }
-    onResponse(res);
-
-    // Cheap pre-check: bound the response before reading when the length is known.
-    const declaredLength = Number.parseInt(res.headers.get('Content-Length') ?? '', 10);
-    if (!Number.isNaN(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+      let res: Response;
       try {
-        await res.body?.cancel();
-      } catch {
-        // best-effort cleanup — the size bound is what matters here.
+        res = await this.fetchFn(url, init);
+      } catch (err) {
+        return {
+          error: this.mapRequestError(
+            err,
+            method,
+            effectiveTimeoutMs,
+            timeoutSignal,
+            callerSignals,
+            false,
+          ),
+        };
       }
-      return {
+      onResponse(res);
+
+      // Cheap pre-check: bound the response before reading when the length is known.
+      const declaredLength = Number.parseInt(res.headers.get('Content-Length') ?? '', 10);
+      if (!Number.isNaN(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // best-effort cleanup — the size bound is what matters here.
+        }
+        return {
+          error: {
+            code: 'RESPONSE_TOO_LARGE',
+            message: responseTooLargeMessage(method, res.status, declaredLength),
+            status: res.status,
+          },
+        };
+      }
+
+      const tooLarge: ApiResult<T> = {
         error: {
           code: 'RESPONSE_TOO_LARGE',
-          message: responseTooLargeMessage(method, res.status, declaredLength),
+          message: responseTooLargeMessage(method, res.status),
           status: res.status,
         },
       };
-    }
 
-    const tooLarge: ApiResult<T> = {
-      error: {
-        code: 'RESPONSE_TOO_LARGE',
-        message: responseTooLargeMessage(method, res.status),
-        status: res.status,
-      },
-    };
-
-    // A chunked/streamed response carries no Content-Length, so bound it AS we
-    // read: accumulate chunks with a running byte counter and abort the moment
-    // the counter crosses the ceiling — never buffering the whole oversized body.
-    // The request timeout keeps running while the body streams, so a read can
-    // also abort here — map that to the same structured TIMEOUT/CANCELLED.
-    let read: { text: string; bytes: number } | { error: ApiError };
-    try {
-      read = await this.readBody(res, tooLarge as { error: ApiError });
-    } catch (err) {
-      return {
-        error: this.mapRequestError(
-          err,
-          method,
-          effectiveTimeoutMs,
-          timeoutSignal,
-          callerSignals,
-          true,
-        ),
-      };
-    }
-    if ('error' in read) {
-      return read; // the bounded reader returned the too-large error result
-    }
-    const { text, bytes } = read;
-    let body: unknown = null;
-    if (text.length > 0) {
+      // A chunked/streamed response carries no Content-Length, so bound it AS we
+      // read: accumulate chunks with a running byte counter and abort the moment
+      // the counter crosses the ceiling — never buffering the whole oversized body.
+      // The request timeout keeps running while the body streams, so a read can
+      // also abort here — map that to the same structured TIMEOUT/CANCELLED.
+      let read: { text: string; bytes: number } | { error: ApiError };
       try {
-        body = JSON.parse(text);
-      } catch {
-        body = text;
+        read = await this.readBody(res, tooLarge as { error: ApiError });
+      } catch (err) {
+        return {
+          error: this.mapRequestError(
+            err,
+            method,
+            effectiveTimeoutMs,
+            timeoutSignal,
+            callerSignals,
+            true,
+          ),
+        };
       }
-    }
+      if ('error' in read) {
+        return read; // the bounded reader returned the too-large error result
+      }
+      const { text, bytes } = read;
+      let body: unknown = null;
+      if (text.length > 0) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          body = text;
+        }
+      }
 
-    if (res.ok) {
-      if (
-        res.status === 201 &&
-        bytes === 0 &&
-        res.headers.get('Idempotency-Response-Unavailable')?.trim().toLowerCase() === 'true'
-      ) {
-        return { data: null, replayUnavailable: true };
+      if (res.ok) {
+        if (
+          res.status === 201 &&
+          bytes === 0 &&
+          res.headers.get('Idempotency-Response-Unavailable')?.trim().toLowerCase() === 'true'
+        ) {
+          return { data: null, replayUnavailable: true };
+        }
+        return { data: body as T };
       }
-      return { data: body as T };
+      return { error: normalizeError(res, body) };
+    } finally {
+      dispose();
     }
-    return { error: normalizeError(res, body) };
   }
 
   /**
@@ -835,8 +894,11 @@ export class LabelGridClient {
   raw(url: string, init: RequestInit): Promise<Response> {
     // Compose, never replace: spreading `...init` last would let a caller-supplied
     // signal silently drop the transfer timeout or the client cancellation signal.
-    const { signal } = this.composeSignal(this.rawTimeoutMs, init.signal ?? undefined);
-    return this.fetchFn(url, { ...init, signal });
+    const { signal, dispose } = this.composeSignal(this.rawTimeoutMs, init.signal ?? undefined);
+    return this.fetchFn(url, { ...init, signal }).catch((err) => {
+      dispose();
+      throw err;
+    });
   }
 
   /**
@@ -850,59 +912,67 @@ export class LabelGridClient {
    */
   async getRaw(path: string, query?: Record<string, unknown>): Promise<RawResult> {
     const url = `${this.baseUrl}${path}${buildQuery(query)}`;
-    const { signal, timeoutSignal, callerSignals } = this.composeSignal(this.rawTimeoutMs);
-    let res: Response;
+    const { signal, timeoutSignal, callerSignals, dispose } = this.composeSignal(this.rawTimeoutMs);
+    let keepAlive = false;
     try {
-      res = await this.fetchFn(url, {
-        method: 'GET',
-        headers: this.authHeaders(),
-        redirect: 'manual',
-        signal,
-      });
-    } catch (err) {
-      return {
-        ok: false,
-        error: this.mapRequestError(
-          err,
-          'GET',
-          this.rawTimeoutMs,
-          timeoutSignal,
-          callerSignals,
-          false,
-        ),
-      };
-    }
-    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      let res: Response;
       try {
-        await res.body?.cancel();
-      } catch {
-        // best-effort cleanup
+        res = await this.fetchFn(url, {
+          method: 'GET',
+          headers: this.authHeaders(),
+          redirect: 'manual',
+          signal,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          error: this.mapRequestError(
+            err,
+            'GET',
+            this.rawTimeoutMs,
+            timeoutSignal,
+            callerSignals,
+            false,
+          ),
+        };
       }
-      return {
-        ok: false,
-        error: {
-          code: 'DOWNLOAD_FAILED',
-          message: `Download refused an unexpected HTTP ${res.status} redirect.`,
-          status: res.status,
-        },
-      };
-    }
-    if (res.ok) return { ok: true, res };
-    // Read and normalize the error body exactly as the JSON path does.
-    let body: unknown = null;
-    try {
-      const text = await res.text();
-      if (text.length > 0) {
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
         try {
-          body = JSON.parse(text);
+          await res.body?.cancel();
         } catch {
-          body = text;
+          // best-effort cleanup
         }
+        return {
+          ok: false,
+          error: {
+            code: 'DOWNLOAD_FAILED',
+            message: `Download refused an unexpected HTTP ${res.status} redirect.`,
+            status: res.status,
+          },
+        };
       }
-    } catch {
-      // no readable error body — normalizeError falls back to status defaults
+      if (res.ok) {
+        keepAlive = true;
+        return { ok: true, res };
+      }
+      // Read and normalize the error body exactly as the JSON path does.
+      let body: unknown = null;
+      try {
+        const text = await res.text();
+        if (text.length > 0) {
+          try {
+            body = JSON.parse(text);
+          } catch {
+            body = text;
+          }
+        }
+      } catch {
+        // no readable error body — normalizeError falls back to status defaults
+      }
+      return { ok: false, error: normalizeError(res, body) };
+    } finally {
+      if (!keepAlive) dispose();
     }
-    return { ok: false, error: normalizeError(res, body) };
   }
 
   /** Maps a fetch or body-read rejection (cancel vs timeout vs network) to a structured error. */

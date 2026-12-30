@@ -1197,4 +1197,100 @@ describe('mutation-safe errors, getRaw redirects, and caller cancellation', () =
       expect(fetchFn).not.toHaveBeenCalled();
     },
   );
+
+  it('composes caller cancellation and timeout even when AbortSignal.any is unavailable (Node 20.0-20.2)', async () => {
+    const originalAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, 'any', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const hangingFetch = ((_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        })) as unknown as typeof fetch;
+
+      const c1 = new AbortController();
+      const base = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: hangingFetch,
+        version: VERSION,
+        timeoutMs: 30_000,
+      });
+      const cancelPromise = base.withSignal(c1.signal).get('/me');
+      c1.abort(new DOMException('cancelled', 'AbortError'));
+      const cancelResult = await cancelPromise;
+      expect('error' in cancelResult && cancelResult.error.code).toBe('CANCELLED');
+
+      const c2 = new AbortController();
+      const fastTimeout = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: hangingFetch,
+        version: VERSION,
+        timeoutMs: 20,
+      });
+      const timeoutResult = await fastTimeout.withSignal(c2.signal).get('/me');
+      expect('error' in timeoutResult && timeoutResult.error.code).toBe('TIMEOUT');
+    } finally {
+      Object.defineProperty(AbortSignal, 'any', {
+        value: originalAny,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('detaches fallback abort listeners after completed scopes that never cancel (Node 20.0-20.2)', async () => {
+    const originalAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, 'any', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const defaultController = new AbortController();
+      const defaultAdd = vi.spyOn(defaultController.signal, 'addEventListener');
+      const defaultRemove = vi.spyOn(defaultController.signal, 'removeEventListener');
+
+      const fetchFn = vi.fn(async () => jsonResponse(200, { ok: true }));
+      const client = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: fetchFn as unknown as typeof fetch,
+        version: VERSION,
+        timeoutMs: 30_000,
+        signal: defaultController.signal,
+      });
+
+      // Creating scoped views without sending requests attaches no listeners.
+      const unusedScope = new AbortController();
+      const unusedAdd = vi.spyOn(unusedScope.signal, 'addEventListener');
+      client.withSignal(unusedScope.signal);
+      expect(defaultAdd).not.toHaveBeenCalled();
+      expect(unusedAdd).not.toHaveBeenCalled();
+
+      // Repeated completed scopes that never abort remove every listener on completion.
+      for (let i = 0; i < 3; i += 1) {
+        const scopeController = new AbortController();
+        const scopeAdd = vi.spyOn(scopeController.signal, 'addEventListener');
+        const scopeRemove = vi.spyOn(scopeController.signal, 'removeEventListener');
+        const result = await client.withSignal(scopeController.signal).get('/me');
+        expect(isOk(result)).toBe(true);
+        expect(scopeAdd).toHaveBeenCalledTimes(1);
+        expect(scopeRemove).toHaveBeenCalledTimes(1);
+      }
+
+      expect(defaultAdd).toHaveBeenCalledTimes(3);
+      expect(defaultRemove).toHaveBeenCalledTimes(3);
+    } finally {
+      Object.defineProperty(AbortSignal, 'any', {
+        value: originalAny,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

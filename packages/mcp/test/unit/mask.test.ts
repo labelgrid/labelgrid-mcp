@@ -1,7 +1,7 @@
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { describe, expect, it, vi } from 'vitest';
-import { logMeta, maskOutgoing } from '../../src/mask.js';
+import { MAX_SDK_ERROR_TEXT, boundOutgoing, logMeta, maskOutgoing } from '../../src/mask.js';
 
 const secret = 'tok_secret_value_9f3a';
 
@@ -134,5 +134,45 @@ describe('logMeta', () => {
     const text = JSON.stringify(logMeta({ [`x${secret2}`]: 'plain-value-1', n: 5 }, [secret2]));
     expect(text).not.toContain(secret2);
     expect(text).not.toContain('plain-value-1');
+  });
+});
+
+describe('boundOutgoing', () => {
+  it('truncates oversized plain-text SDK error results to MAX_SDK_ERROR_TEXT', async () => {
+    const { transport, sent } = fakeTransport();
+    boundOutgoing(transport);
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        content: [{ type: 'text', text: `MCP error -32602: ${'x'.repeat(25_000)}` }],
+        isError: true,
+      },
+    } as JSONRPCMessage);
+    const recorded = sent.mock.calls[0][0] as {
+      result: { content: Array<{ text: string }> };
+    };
+    expect(recorded.result.content[0].text.length).toBeLessThanOrEqual(MAX_SDK_ERROR_TEXT);
+    expect(recorded.result.content[0].text.endsWith(' [truncated]')).toBe(true);
+  });
+
+  it('replaces an oversized structured JSON error with valid bounded JSON instead of slicing it', async () => {
+    const { transport, sent } = fakeTransport();
+    boundOutgoing(transport);
+    maskOutgoing(transport, ['e']);
+    // Masking a short token like 'e' expands a near-400K JSON error past MAX_TOOL_TEXT.
+    const nearLimitJson = JSON.stringify({ error: { code: 'ERR', message: 'e'.repeat(100_000) } });
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 2,
+      result: { content: [{ type: 'text', text: nearLimitJson }], isError: true },
+    } as JSONRPCMessage);
+    const recorded = sent.mock.calls[0][0] as {
+      result: { content: Array<{ text: string }> };
+    };
+    const text = recorded.result.content[0].text;
+    expect(text.length).toBeLessThanOrEqual(400_000);
+    const parsed = JSON.parse(text) as { error: { code: string } };
+    expect(parsed.error.code).toBe('RESULT_TOO_LARGE');
   });
 });

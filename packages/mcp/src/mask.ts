@@ -24,6 +24,17 @@ const MASK = '[redacted]';
  */
 export const MAX_SDK_ERROR_TEXT = 16_000;
 const TRUNCATED_SUFFIX = ' [truncated]';
+const BOUNDED_JSON_OVERFLOW = JSON.stringify(
+  {
+    error: {
+      code: 'RESULT_TOO_LARGE',
+      message: 'Error response exceeded the 400,000-character limit; details were omitted.',
+      status: 0,
+    },
+  },
+  null,
+  2,
+);
 
 /**
  * The spellings of each token that text built here can hold: the value, its
@@ -188,10 +199,14 @@ function boundMessage(message: JSONRPCMessage): JSONRPCMessage {
     const content = result.content.map((item: unknown) => {
       const i = item as { type?: unknown; text?: unknown };
       if (i === null || i.type !== 'text' || typeof i.text !== 'string') return item;
-      const limit = i.text.startsWith('{') ? MAX_TOOL_TEXT : MAX_SDK_ERROR_TEXT;
+      const isStructuredJson = i.text.startsWith('{');
+      const limit = isStructuredJson ? MAX_TOOL_TEXT : MAX_SDK_ERROR_TEXT;
       if (i.text.length <= limit) return item;
       changed = true;
-      return { ...i, text: capText(i.text, limit) };
+      return {
+        ...i,
+        text: isStructuredJson ? BOUNDED_JSON_OVERFLOW : capText(i.text, limit),
+      };
     });
     if (changed) {
       return { ...m, result: { ...result, content } } as unknown as JSONRPCMessage;
