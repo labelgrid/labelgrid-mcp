@@ -265,7 +265,7 @@ const manageArtistExpense: ToolDef = {
   gate: 'safe_write',
   title: 'Manage an artist expense',
   description:
-    'Create an artist expense; edit or delete one until committed. ' +
+    'Create an artist expense; edit or delete only an uncommitted one. ' +
     '`create`: `idempotency_key` (your own; reuse it only to retry this create), `date`, `category`, `amount`, and `account_id` or `release_id`. ' +
     '`update`: `expense_id`, `etag` (from view `expense`) and only the fields to change; to move one from an account to a release, send `release_id` with `account_id: null`; `null` clears `artist_split_percentage` or `description`. ' +
     '`delete`: `expense_id` and `etag`. ' +

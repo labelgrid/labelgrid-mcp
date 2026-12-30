@@ -1679,6 +1679,7 @@ describe('artist-royalties commit-expense', () => {
       };
       const readLine = vi.fn(async () => 'y');
       let patches = 0;
+      let ifMatch: string | null = null;
       const start = () =>
         runReal(ar('commit-expense', String(EXPENSE_ID)), {
           env: ENV,
@@ -1687,7 +1688,7 @@ describe('artist-royalties commit-expense', () => {
           fetch: (_url, init) => {
             if (init.method !== 'PATCH') return json(EXPENSE, 200, ETAG);
             patches++;
-            expect(header(init, 'If-Match')).toBe(ETAG);
+            ifMatch = header(init, 'If-Match');
             return json({ ...EXPENSE, committed: true });
           },
         });
@@ -1718,6 +1719,7 @@ describe('artist-royalties commit-expense', () => {
       if (outcome === 'released') {
         expect(r.code).toBe(0);
         expect(patches).toBe(1);
+        expect(ifMatch).toBe(ETAG);
       } else {
         expect(r.code).toBe(1);
         expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
