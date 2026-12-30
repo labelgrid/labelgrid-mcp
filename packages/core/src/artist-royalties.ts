@@ -170,6 +170,13 @@ function outcomeUnknown(error: ApiError): boolean {
   return error.status === 0 || error.status >= 500 || (error.status >= 200 && error.status < 400);
 }
 
+/** What came back instead of a usable answer. A redirect is not followed, and usually means a wrong API URL. */
+function noAnswer(error: ApiError): string {
+  return error.status >= 300 && error.status < 400
+    ? `a redirect (HTTP ${error.status}) that was not followed; check the API URL. There is no usable answer`
+    : `no usable answer (${error.code})`;
+}
+
 /** The sent expense fields only, with undefined values left out. */
 function pickExpenseFields(body: ExpenseBody): ExpenseBody {
   const picked: ExpenseBody = {};
@@ -355,11 +362,7 @@ export async function createArtistExpense(
       };
     }
     if (outcomeUnknown(error) || error.status === 409) {
-      return unknownOutcome(
-        `The create got no usable answer (${error.code}), ${lost}`,
-        error.status,
-        error.code,
-      );
+      return unknownOutcome(`The create got ${noAnswer(error)}, ${lost}`, error.status, error.code);
     }
     return result;
   }
@@ -576,7 +579,7 @@ export async function updateArtistExpense(
     if (stale !== undefined) return { error: stale };
     if (outcomeUnknown(error)) {
       return unknownOutcome(
-        `The edit got no usable answer (${error.code}), so it may have been applied. ${readFirst}`,
+        `The edit got ${noAnswer(error)}, so it may have been applied. ${readFirst}`,
         error.status,
         error.code,
       );
@@ -634,7 +637,7 @@ export async function commitArtistExpense(
     artistRoyaltyPaths.expense(expenseId),
     { body: { commit: true }, ...ifMatchHeader(held) },
   );
-  const check = `Read it with ${readBack.one(expenseId)}: committed true means it is committed, by this or another request; check its terms.`;
+  const check = `Read it with ${readBack.one(expenseId)}: committed true means it is committed, by this or another request; check its terms. An approval of the earlier terms does not cover changed ones.`;
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
@@ -642,7 +645,7 @@ export async function commitArtistExpense(
     if (stale !== undefined) return { error: stale };
     if (outcomeUnknown(error)) {
       return unknownOutcome(
-        `The commit got no usable answer (${error.code}), so it may have been applied. ${check}`,
+        `The commit got ${noAnswer(error)}, so it may have been applied. ${check}`,
         error.status,
         error.code,
       );
@@ -690,7 +693,7 @@ export async function deleteArtistExpense(
     if (stale !== undefined) return { error: stale };
     if (outcomeUnknown(error)) {
       return unknownOutcome(
-        `The delete got no usable answer (${error.code}), so it may have been applied. ${check}`,
+        `The delete got ${noAnswer(error)}, so it may have been applied. ${check}`,
         error.status,
         error.code,
       );

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool returns `PRECONDITION_FAILED`, saying to read the expense and decide
   again. The check covers the expense's own record, not the artists or royalty
   splits of its release.
+- An expense write no longer follows a redirect: a 3xx answer is
+  `UNKNOWN_OUTCOME`. A commit is done only on a 200.
 
 ### Fixed
 

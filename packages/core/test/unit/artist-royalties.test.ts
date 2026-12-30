@@ -1400,8 +1400,15 @@ describe('conditional expense writes', () => {
           const error = errorOf(await send(client, { ifMatch: TAG }));
           expect(error.code, `${verb} ${status}`).toBe('UNKNOWN_OUTCOME');
           expect(error.status).toBe(status);
+          expect(error.message).toContain(`a redirect (HTTP ${status})`);
+          expect(error.message).toContain('check the API URL');
           expect(seen).toHaveLength(1);
         }
+        seen.length = 0;
+        const create = errorOf(await createArtistExpense(client, { amount: 1 }, KEY, READ_BACK));
+        expect(create.code).toBe('UNKNOWN_OUTCOME');
+        expect(create.message).toContain(`a redirect (HTTP ${status})`);
+        expect(seen).toHaveLength(1);
       }
     } finally {
       server.closeAllConnections();
@@ -1429,6 +1436,7 @@ describe('conditional expense writes', () => {
         const { client, calls } = clientWith(answer);
         const error = errorOf(await send(client, { ifMatch: TAG }));
         expect(error.code, verb).toBe('UNKNOWN_OUTCOME');
+        expect(error.message.includes('An approval of the earlier terms')).toBe(verb === 'commit');
         expect(calls).toHaveLength(1);
       }
     }

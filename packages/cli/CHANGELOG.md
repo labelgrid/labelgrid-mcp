@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cover the artists or royalty splits of the expense's release. When the API
   returns no usable `ETag`, the command stops with `PREVIEW_INCOMPLETE` before
   the prompt. With `--yes` and no `--if-match`, no such check is made.
+- An expense write no longer follows a redirect: a 3xx answer is
+  `UNKNOWN_OUTCOME`. A commit is done only on a 200.
 
 ## [0.6.0] - 2026-12-23
 
