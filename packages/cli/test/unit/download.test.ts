@@ -395,11 +395,11 @@ const ZIP_END = ZIP.subarray(ZIP.length - 22);
 const LINK = 'https://files.example.test/export.zip?signature=signed-value';
 const PENDING_MESSAGE = 'The statement export is not ready yet; nothing was written.';
 const PENDING_SUGGESTION =
-  'An export can take more than 15 minutes. Run the same command again every few minutes. If it is still pending 30 minutes after the first run, or after the last reported failure, stop and contact support.';
+  'An export can take more than 15 minutes. Run the same command again every few minutes. If it is still pending 30 minutes after the first run, or after the last reported failure, stop polling: it is still queued or running. The same command later checks that export, or can queue a new one if it has not started within six hours.';
 const FAILED_MESSAGE =
   'The previous statement export failed and produced no file. A new export is queued; nothing was written.';
 const FAILED_SUGGESTION =
-  'If an earlier run already reported a failure for this export, stop and contact support. Otherwise run the same command again every few minutes, and if it reports a failure again or is still pending 30 minutes from now, stop and contact support.';
+  'If an earlier run already reported a failure for this export, stop and contact support. Otherwise run the same command again every few minutes. If it reports a failure again, stop and contact support. If it is still pending 30 minutes from now, stop polling: it is still queued or running. The same command later checks that export, or can queue a new one if it has not started within six hours.';
 
 /** The API's answer once an export is finished. */
 function ready(uri: string = LINK): Response {

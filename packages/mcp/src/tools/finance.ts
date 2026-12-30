@@ -719,7 +719,7 @@ async function downloadStatementExport(
           export_status: 'pending',
           previous_export_failed: true,
           message:
-            'The previous export failed and produced no file. A new export is queued; nothing was written. Tell the user. If an earlier call already reported a failure for this export, stop and tell the user to contact support. Otherwise make the same call again every few minutes, and if it reports a failure again or is still pending 30 minutes from now, stop and tell the user to contact support.',
+            'The previous export failed and produced no file. A new export is queued; nothing was written. Tell the user. If an earlier call already reported a failure for this export, stop and tell the user to contact support. Otherwise make the same call again every few minutes. If it reports a failure again, stop and tell the user to contact support. If it is still pending 30 minutes from now, stop polling and tell the user it is still queued or running: the same call later checks that export, or can queue a new one if it has not started within six hours.',
         },
       };
     }
@@ -727,7 +727,7 @@ async function downloadStatementExport(
       data: {
         export_status: 'pending',
         message:
-          'The export is not ready yet; nothing was written. An export can take more than 15 minutes. Make the same call again every few minutes. If it is still pending 30 minutes after the first call, or after the last reported failure, stop and tell the user.',
+          'The export is not ready yet; nothing was written. An export can take more than 15 minutes. Make the same call again every few minutes. If it is still pending 30 minutes after the first call, or after the last reported failure, stop polling and tell the user it is still queued or running: the same call later checks that export, or can queue a new one if it has not started within six hours.',
       },
     };
   }
@@ -877,7 +877,7 @@ const downloadStatement: ToolDef = {
   gate: 'read',
   title: 'Download a statement file',
   description:
-    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'`: statement line items as a ZIP of one or more CSV files, or a no-data note; save_to_path (ending in .zip) REQUIRED, with invoice_number (exports that statement's whole calendar month) OR start_date and end_date (whole months). `export_status: 'pending'`: the export is still being built and no file was written; repeat the same call every few minutes; if still pending after 30 minutes, stop and tell the user. `previous_export_failed: true`: the last export failed and a new one is queued; if it comes back again, stop and tell the user to contact support. 'ready': saved. `format: 'invoice_pdf'`: the invoice PDF; invoice_number and save_to_path REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
+    "Download statement files. `format: 'artist_statement_pdf'`: an artist statement PDF; account_id (account_number UUID), period and save_to_path REQUIRED. `format: 'csv'`: statement line items as a ZIP of one or more CSV files, or a no-data note; save_to_path (ending in .zip) REQUIRED, with invoice_number (exports that statement's whole calendar month) OR start_date and end_date (whole months). `export_status: 'pending'`: no file was written; repeat the same call every few minutes. Still pending after 30 minutes: stop polling and tell the user it is still queued or running; the same call later checks it, or can queue a new export if it has not started within six hours. `previous_export_failed: true`: the last export failed and a new one is queued; if it comes back again, stop and tell the user to contact support. 'ready': saved. `format: 'invoice_pdf'`: the invoice PDF; invoice_number and save_to_path REQUIRED. An existing file is never overwritten (returns FILE_EXISTS).",
   inputShape: {
     format: z.enum(['csv', 'invoice_pdf', 'artist_statement_pdf']),
     account_id: z.string().uuid(ACCOUNT_ID_MESSAGE).optional(),

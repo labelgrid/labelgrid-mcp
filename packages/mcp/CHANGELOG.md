@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `get_release_review` keeps `accepted_document_types` next to
+  `accepts_document` in its concise view, and its description names both.
+
+### Changed
+
+- `upload_review_document` says where to find an issue's id and accepted
+  document types, also during a Preflight QC hold. It and `confirm_review` say
+  that a document does not by itself clear a blocker.
+- `download_statement` no longer treats an export that is still pending after
+  30 minutes as a problem: it is still queued or running, and the same call
+  later checks it or can queue a new one. A repeated reported failure still
+  means: contact support.
+
 ## [0.12.0] - 2026-12-30
 
 ### Added
