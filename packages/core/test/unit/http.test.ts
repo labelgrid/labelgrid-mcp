@@ -1197,4 +1197,49 @@ describe('mutation-safe errors, getRaw redirects, and caller cancellation', () =
       expect(fetchFn).not.toHaveBeenCalled();
     },
   );
+
+  it('composes caller cancellation and timeout even when AbortSignal.any is unavailable (Node 20.0-20.2)', async () => {
+    const originalAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, 'any', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const hangingFetch = ((_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        })) as unknown as typeof fetch;
+
+      const c1 = new AbortController();
+      const base = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: hangingFetch,
+        version: VERSION,
+        timeoutMs: 30_000,
+      });
+      const cancelPromise = base.withSignal(c1.signal).get('/me');
+      c1.abort(new DOMException('cancelled', 'AbortError'));
+      const cancelResult = await cancelPromise;
+      expect('error' in cancelResult && cancelResult.error.code).toBe('CANCELLED');
+
+      const c2 = new AbortController();
+      const fastTimeout = new LabelGridClient({
+        baseUrl: BASE,
+        token: 'tok',
+        fetchFn: hangingFetch,
+        version: VERSION,
+        timeoutMs: 20,
+      });
+      const timeoutResult = await fastTimeout.withSignal(c2.signal).get('/me');
+      expect('error' in timeoutResult && timeoutResult.error.code).toBe('TIMEOUT');
+    } finally {
+      Object.defineProperty(AbortSignal, 'any', {
+        value: originalAny,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

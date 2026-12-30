@@ -60,6 +60,37 @@ function responseTooLargeMessage(method: string, status: number, declaredLength?
   return `${head} The ${method.toUpperCase()} request may already have completed (status ${status}); check state before retrying.`;
 }
 
+/**
+ * Combines multiple AbortSignals into one. Uses native `AbortSignal.any()`
+ * when available (Node 20.3+), falling back to an `AbortController` that
+ * removes listeners on first abort for Node 20.0–20.2 compatibility.
+ */
+function combineSignals(signals: readonly AbortSignal[]): AbortSignal {
+  if (signals.length === 1) return signals[0];
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([...signals]);
+  }
+  const controller = new AbortController();
+  for (const s of signals) {
+    if (s.aborted) {
+      controller.abort(s.reason);
+      return controller.signal;
+    }
+  }
+  const cleanups: Array<() => void> = [];
+  const onAbort = (source: AbortSignal): void => {
+    for (const cleanup of cleanups) cleanup();
+    cleanups.length = 0;
+    controller.abort(source.reason);
+  };
+  for (const s of signals) {
+    const listener = (): void => onAbort(s);
+    s.addEventListener('abort', listener, { once: true });
+    cleanups.push(() => s.removeEventListener('abort', listener));
+  }
+  return controller.signal;
+}
+
 export type ApiError = {
   code: string;
   message: string;
@@ -470,7 +501,7 @@ export class LabelGridClient {
    */
   withSignal(signal?: AbortSignal): LabelGridClient {
     if (signal === undefined) return this;
-    const composed = this.signal !== undefined ? AbortSignal.any([this.signal, signal]) : signal;
+    const composed = this.signal !== undefined ? combineSignals([this.signal, signal]) : signal;
     return new LabelGridClient({
       baseUrl: this.baseUrl,
       token: this.token,
@@ -494,7 +525,7 @@ export class LabelGridClient {
     const signal =
       callerSignals.length === 0
         ? timeoutSignal
-        : AbortSignal.any([timeoutSignal, ...callerSignals]);
+        : combineSignals([timeoutSignal, ...callerSignals]);
     return { signal, timeoutSignal, callerSignals };
   }
 
