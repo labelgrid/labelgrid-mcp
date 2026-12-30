@@ -16,7 +16,7 @@ import { applyProjection } from '../projection.js';
 import type { ToolDef } from './types.js';
 
 const releaseId = z.number().int().positive().describe('The release id.');
-const releaseRef = z
+export const releaseRef = z
   .union([releaseId, z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$/)])
   .describe('The release public_id (ULID) or numeric id.');
 
