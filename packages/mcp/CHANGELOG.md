@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file, reports a failure or can queue a new one. Still pending 6 to 24 hours
   after the first call, or a repeated reported failure: contact support.
 
+## [0.12.1] - 2026-12-30
+
 ### Fixed
 
 - `get_catalog_item` now accepts a release's `public_id` (ULID) from `search_catalog`
