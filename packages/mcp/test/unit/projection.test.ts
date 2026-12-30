@@ -211,9 +211,14 @@ describe('per-tool allowlists', () => {
       'name',
       'artist_name',
       'full_name',
+      'first_name',
+      'last_name',
+      'display_credits',
       'status',
       'review_status',
       'preflight_hold',
+      'locked',
+      'locked_reason',
       'is_live',
       'barcode_number',
       'cat',
@@ -251,6 +256,21 @@ describe('per-tool allowlists', () => {
       'awaiting_explanation',
       'customer_reason',
       'allow_user_note',
+      'is_blocking',
+      'accepts_document',
+      'answer_only',
+      'fix_submitted_awaiting_reverify',
+      'author_role',
+      'text',
+      'submitted_at',
+      'generated_at',
+      'checks_in_progress',
+      'stale',
+      'hold',
+      'review_status',
+      'release_status',
+      'name',
+      'version',
     ]);
     expect([...CONCISE_ALLOWLISTS.get_delivery_queue]).toEqual([
       'state',
@@ -271,10 +291,19 @@ describe('per-tool allowlists', () => {
       'quantity',
       'period',
       'date',
+      'date_reported',
+      'activity_date',
       'status',
       'severity',
       'isrc',
       'upc',
+      'total_amount',
+      'amount',
+      'currency',
+      'track_name',
+      'artist_name',
+      'album_name',
+      'penalty_fee_suspended',
     ]);
     expect([...CONCISE_ALLOWLISTS.query_financials]).toEqual([
       'period',
@@ -295,6 +324,12 @@ describe('per-tool allowlists', () => {
       'scope',
       'date_paid',
       'created_at',
+      'dsp',
+      'dsp_name',
+      'territory',
+      'isrc',
+      'report_type',
+      'adjustment',
     ]);
   });
 });
@@ -913,6 +948,253 @@ describe('applyCatalogProjection', () => {
         _projection: 'concise',
       });
       expect('data' in absent && absent.data).not.toHaveProperty('dsp_configs');
+    });
+  });
+});
+
+describe('concise projection OpenAPI-shaped views', () => {
+  it('keeps writer identity and release lock fields in concise catalog reads', () => {
+    const writer = applyCatalogProjection(
+      {
+        data: {
+          id: 3,
+          first_name: 'Ada',
+          last_name: 'Lovelace',
+          display_credits: 'A. Lovelace',
+          email: 'ada@example.test',
+          ipi: '00000000000',
+          pro: 'ASCAP',
+          state: 'CA',
+          city: 'Los Angeles',
+        },
+      },
+      'get_catalog_item',
+      'writer',
+      undefined,
+    );
+    expect('data' in writer && writer.data).toEqual({
+      id: 3,
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      display_credits: 'A. Lovelace',
+      email: 'ada@example.test',
+      ipi: '00000000000',
+      pro: 'ASCAP',
+      _projection: 'concise',
+    });
+
+    const release = applyCatalogProjection(
+      {
+        data: {
+          id: 7,
+          title: 'Night Drive',
+          locked: true,
+          locked_reason: 'in_review',
+          internal_notes: 'drop',
+        },
+      },
+      'get_catalog_item',
+      'release',
+      undefined,
+    );
+    expect('data' in release && release.data).toEqual({
+      id: 7,
+      title: 'Night Drive',
+      locked: true,
+      locked_reason: 'in_review',
+      _projection: 'concise',
+    });
+  });
+
+  it('keeps quality_report status, hold, and profile fields on get_release_review', () => {
+    const r = applyProjection(
+      {
+        data: {
+          data: {
+            release_id: 42,
+            report: {
+              generated_at: '2026-12-29T00:00:00Z',
+              checks_in_progress: false,
+              stale: false,
+              hold: true,
+              review_status: 'to_review',
+              release_status: 'submitted',
+              profile: { name: 'default', version: '2026.1', internal_weight: 99 },
+              raw_payload: 'drop',
+            },
+          },
+        },
+      },
+      'get_release_review',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      data: {
+        release_id: 42,
+        report: {
+          generated_at: '2026-12-29T00:00:00Z',
+          checks_in_progress: false,
+          stale: false,
+          hold: true,
+          review_status: 'to_review',
+          release_status: 'submitted',
+          profile: { name: 'default', version: '2026.1' },
+        },
+      },
+      _projection: 'concise',
+    });
+  });
+
+  it('keeps blocking flags, answer flags, and note fields on get_release_review issues', () => {
+    const r = applyProjection(
+      {
+        data: {
+          data: [
+            {
+              id: '9007199254740993',
+              code: 'rights.proof-required',
+              severity: 'error',
+              level: 'blocking',
+              is_blocking: true,
+              allow_user_note: true,
+              accepts_document: true,
+              answer_only: false,
+              fix_submitted_awaiting_reverify: false,
+              notes: [
+                {
+                  id: 11,
+                  author_role: 'customer',
+                  text: 'Uploaded license agreement',
+                  verdict: 'pending',
+                  submitted_at: '2026-12-29T01:00:00Z',
+                  internal_audit_blob: 'drop',
+                },
+              ],
+            },
+          ],
+        },
+      },
+      'get_release_review',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      data: [
+        {
+          id: '9007199254740993',
+          code: 'rights.proof-required',
+          severity: 'error',
+          level: 'blocking',
+          is_blocking: true,
+          allow_user_note: true,
+          accepts_document: true,
+          answer_only: false,
+          fix_submitted_awaiting_reverify: false,
+          notes: [
+            {
+              id: 11,
+              author_role: 'customer',
+              text: 'Uploaded license agreement',
+              verdict: 'pending',
+              submitted_at: '2026-12-29T01:00:00Z',
+            },
+          ],
+        },
+      ],
+      _projection: 'concise',
+    });
+  });
+
+  it('keeps grouping dimensions on query_financials royalty_breakdown', () => {
+    const r = applyProjection(
+      {
+        data: {
+          data: [
+            {
+              release_id: 42,
+              period: '2026-11',
+              currency: 'USD',
+              gross_usd: 150.25,
+              dsp: 'spotify',
+              dsp_name: 'Spotify',
+              territory: 'US',
+              isrc: 'USRC17607839',
+              report_type: 'streaming',
+              adjustment: false,
+              internal_batch_hash: 'drop',
+            },
+          ],
+        },
+      },
+      'query_financials',
+      undefined,
+    );
+    expect('data' in r && r.data).toEqual({
+      data: [
+        {
+          release_id: 42,
+          period: '2026-11',
+          currency: 'USD',
+          gross_usd: 150.25,
+          dsp: 'spotify',
+          dsp_name: 'Spotify',
+          territory: 'US',
+          isrc: 'USRC17607839',
+          report_type: 'streaming',
+          adjustment: false,
+        },
+      ],
+      _projection: 'concise',
+    });
+  });
+
+  it('keeps amounts, names, and dates on query_artificial_streaming fee_breakdown and records', () => {
+    const breakdown = applyProjection(
+      {
+        data: {
+          account_id: 9,
+          period: '2026-11',
+          total_amount: 45.0,
+          currency: 'USD',
+          penalty_fee_suspended: false,
+          lines: [
+            {
+              release_id: 42,
+              isrc: 'USRC17607839',
+              upc: '012345678905',
+              amount: 45.0,
+              track_name: 'Midnight',
+              artist_name: 'Nova',
+              album_name: 'Night Drive',
+              date_reported: '2026-12-01',
+              activity_date: '2026-11-15',
+              internal_trace: 'drop',
+            },
+          ],
+        },
+      },
+      'query_artificial_streaming',
+      undefined,
+    );
+    expect('data' in breakdown && breakdown.data).toEqual({
+      account_id: 9,
+      period: '2026-11',
+      total_amount: 45.0,
+      currency: 'USD',
+      penalty_fee_suspended: false,
+      lines: [
+        {
+          release_id: 42,
+          isrc: 'USRC17607839',
+          upc: '012345678905',
+          amount: 45.0,
+          track_name: 'Midnight',
+          artist_name: 'Nova',
+          album_name: 'Night Drive',
+          date_reported: '2026-12-01',
+          activity_date: '2026-11-15',
+        },
+      ],
+      _projection: 'concise',
     });
   });
 });
