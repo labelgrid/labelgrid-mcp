@@ -113,6 +113,7 @@ describe('release skill: answering review requests', () => {
     expect(skill).toMatch(
       /They do not say that an upload is accepted now, and an issue whose `level` is `answered` is not answered again/,
     );
+    expect(skill).toMatch(/do not upload a file that is already listed for that issue/);
     expect(skill).toMatch(
       /or upload a document when `view: 'documents'` lists the issue in `answerable_issues`/,
     );

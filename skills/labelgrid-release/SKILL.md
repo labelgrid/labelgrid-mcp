@@ -290,7 +290,9 @@ cannot change.
   issues view, or from `view: 'quality_report'` while the release is on hold). Each issue
   also carries `accepts_document` and `accepted_document_types`: whether an issue of this
   kind takes a document, and of which types. They do not say that an upload is accepted
-  now, and an issue whose `level` is `answered` is not answered again.
+  now, and an issue whose `level` is `answered` is not answered again. Both stay the same
+  after an upload: before uploading, read `view: 'documents'` and do not upload a file
+  that is already listed for that issue.
 - CLI: `labelgrid review issues --release <release-id>` and
   `labelgrid review note --issue <issue-id> --text "<note>"`.
 - Route on `level`: `blocking` (fix it, or answer it when it asks for an answer),

@@ -382,7 +382,7 @@ describe('download_statement format=csv', () => {
   const plainPending = {
     export_status: 'pending',
     message:
-      'The export is not ready yet; nothing was written. An export can take more than 15 minutes. Make the same call again every few minutes. If it is still pending 30 minutes after the first call, or after the last reported failure, stop polling and tell the user it is still queued or running: the same call later checks that export, or can queue a new one if it has not started within six hours.',
+      'The export is not ready yet; nothing was written. An export can take more than 15 minutes. Make the same call again every few minutes. If it is still pending 30 minutes after the first call, or after the last reported failure, stop polling and tell the user the export has not finished: it is waiting or running, or it stopped without reporting a failure. The same call later returns the file, reports a failure or is pending again; if the export has not started within six hours, that call can queue a new one. If a call made 6 to 24 hours after the first is still pending, stop and tell the user to contact support.',
   };
 
   it.each<[string, () => Response, Record<string, unknown>]>([
@@ -422,7 +422,7 @@ describe('download_statement format=csv', () => {
       export_status: 'pending',
       previous_export_failed: true,
       message:
-        'The previous export failed and produced no file. A new export is queued; nothing was written. Tell the user. If an earlier call already reported a failure for this export, stop and tell the user to contact support. Otherwise make the same call again every few minutes. If it reports a failure again, stop and tell the user to contact support. If it is still pending 30 minutes from now, stop polling and tell the user it is still queued or running: the same call later checks that export, or can queue a new one if it has not started within six hours.',
+        'The previous export failed and produced no file. A new export is queued; nothing was written. Tell the user. If an earlier call already reported a failure for this export, stop and tell the user to contact support. Otherwise make the same call again every few minutes. If it reports a failure again, stop and tell the user to contact support. If it is still pending 30 minutes from now, stop polling and tell the user the new export has not finished: it is waiting or running, or it stopped without reporting a failure. The same call later returns the file, reports a failure or is pending again; if the export has not started within six hours, that call can queue a new one. If a call made 6 to 24 hours from now is still pending, stop and tell the user to contact support.',
     });
     expect(text).not.toContain('server text');
     expect(text).not.toContain('lock-value');
@@ -473,7 +473,7 @@ describe('download_statement format=csv', () => {
     const { description } = byName('download_statement');
     expect(description).toContain('`previous_export_failed: true`');
     expect(description).toContain(
-      "Still pending after 30 minutes: stop polling and tell the user it is still queued or running; the result's message says what a later call does.",
+      'Still pending after 30 minutes: stop polling and tell the user it has not finished; the message says what to do next.',
     );
     expect(description).toContain(
       'if it comes back again, stop and tell the user to contact support',

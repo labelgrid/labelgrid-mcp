@@ -281,7 +281,7 @@ async function downloadStatementExport(
           'The previous statement export failed and produced no file. A new export is queued; nothing was written.',
         status,
         suggestion:
-          'If an earlier run already reported a failure for this export, stop and contact support. Otherwise run the same command again every few minutes. If it reports a failure again, stop and contact support. If it is still pending 30 minutes from now, stop polling: it is still queued or running. The same command later checks that export, or can queue a new one if it has not started within six hours.',
+          'If an earlier run already reported a failure for this export, stop and contact support. Otherwise run the same command again every few minutes. If it reports a failure again, stop and contact support. If it is still pending 30 minutes from now, stop polling: the new export has not finished. It is waiting or running, or it stopped without reporting a failure. The same command later saves the file, reports a failure or is pending again; if the export has not started within six hours, that run can queue a new one. If a run made 6 to 24 hours from now is still pending, stop and contact support.',
         details: { previous_export_failed: true },
       });
     }
@@ -290,7 +290,7 @@ async function downloadStatementExport(
       message: 'The statement export is not ready yet; nothing was written.',
       status,
       suggestion:
-        'An export can take more than 15 minutes. Run the same command again every few minutes. If it is still pending 30 minutes after the first run, or after the last reported failure, stop polling: it is still queued or running. The same command later checks that export, or can queue a new one if it has not started within six hours.',
+        'An export can take more than 15 minutes. Run the same command again every few minutes. If it is still pending 30 minutes after the first run, or after the last reported failure, stop polling: the export has not finished. It is waiting or running, or it stopped without reporting a failure. The same command later saves the file, reports a failure or is pending again; if the export has not started within six hours, that run can queue a new one. If a run made 6 to 24 hours after the first is still pending, stop and contact support.',
     });
   }
   if ('error' in result) failWith(ctx, result.error);

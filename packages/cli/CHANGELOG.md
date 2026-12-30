@@ -16,9 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `labelgrid download --type csv` no longer sends you to support when an
-  export is still pending after 30 minutes: it is still queued or running, and
-  the same command later checks it or can queue a new one. A repeated reported
-  failure still means: contact support.
+  export is still pending after 30 minutes: it has not finished, and the same
+  command later saves the file, reports a failure or can queue a new one. Still
+  pending 6 to 24 hours after the first run, or a repeated reported failure:
+  contact support.
 - The `--issue` help of `labelgrid review upload-document` names
   `review quality-report` as the source of the id during a Preflight QC hold.
 
