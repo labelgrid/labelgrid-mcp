@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-30
+
 ### Fixed
 
 - `get_catalog_item` now accepts a release's `public_id` (ULID) from `search_catalog`
