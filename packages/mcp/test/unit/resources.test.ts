@@ -1,5 +1,5 @@
 import { LabelGridClient } from '@labelgrid/core';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { Config } from '../../src/config.js';
 import {

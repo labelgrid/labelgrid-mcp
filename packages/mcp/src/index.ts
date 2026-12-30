@@ -8,7 +8,7 @@
  */
 
 import { LabelGridClient, log } from '@labelgrid/core';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { type Config, ConfigError, loadConfig } from './config.js';
 import { isToolEnabled } from './gating.js';
 import { FULL_WRITES_NOTICE, LEGAL_SUMMARY } from './legal.js';

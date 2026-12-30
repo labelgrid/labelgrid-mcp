@@ -3,10 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { type ApiResult, LabelGridClient } from '@labelgrid/core';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport, LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { type Config, FULL_WRITES_ACK, loadConfig } from '../../src/config.js';
@@ -296,7 +295,7 @@ describe('buildServer tool invocation', () => {
         arguments: {
           start_date: '2026-01-01',
           end_date: '2026-01-31',
-          metrics: Array.from({ length: 200 }, () => 'bad_metric'),
+          metrics: Array.from({ length: 49 }, () => 'bad_metric'),
         },
       });
       expect(result.isError).toBe(true);
@@ -327,7 +326,6 @@ describe('buildServer tool invocation', () => {
     const controller = new AbortController();
     const callPromise = client.callTool(
       { name: 'get_account', arguments: { view: 'profile' } },
-      undefined,
       { signal: controller.signal },
     );
     await started;
@@ -399,7 +397,7 @@ describe('buildServer tool invocation', () => {
 
   it('the log line for a tool call does not hold the configured token in an argument key or value', async () => {
     const secret = 'tok_secret_value_9f3a';
-    const inputShape = { note: z.string(), filters: z.record(z.string()) };
+    const inputShape = { note: z.string(), filters: z.record(z.string(), z.string()) };
     const ok: ToolDef = {
       ...accountTools[0],
       name: 'note_ok',
@@ -543,12 +541,12 @@ describe('buildServer tool invocation', () => {
   it('errors when calling a gated-off tool and never invokes its handler', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, {}));
     const client = await connect(config({ writes: false }), fetchFn as unknown as typeof fetch);
-    // A tool that failed the gate is not registered: the SDK returns an
-    // isError result ("Tool not found"), and the handler (and thus fetch) never runs.
-    const result = await client.callTool({ name: 'revoke_api_token', arguments: {} });
-    expect(result.isError).toBe(true);
-    const content = result.content as Array<{ type: string; text: string }>;
-    expect(content[0].text).toContain('not found');
+    // A tool that failed the gate is not registered: SDK v2 rejects the call
+    // with a protocol error ("Tool ... not found"), and the handler (and thus
+    // fetch) never runs.
+    await expect(client.callTool({ name: 'revoke_api_token', arguments: {} })).rejects.toThrow(
+      /not found/,
+    );
     expect(fetchFn).not.toHaveBeenCalled();
   });
 });
@@ -668,16 +666,24 @@ describe('what the server sends has the token masked', () => {
       answering([200, {}]),
       allTools(),
     );
-    const calls: Array<{ name: string; arguments?: Record<string, unknown> }> = [
+    const validationCalls: Array<{ name: string; arguments?: Record<string, unknown> }> = [
       { name: 'manage_artist_expense', arguments: { action: 'create', [`k${secret}`]: 1 } },
       { name: 'get_account', arguments: { view: secret } },
-      { name: secret },
     ];
-    for (const call of calls) {
+    for (const call of validationCalls) {
       const result = await client.callTool(call);
       expect(result.isError, call.name).toBe(true);
       expect(texts(result), call.name).not.toContain(secret);
     }
+    let unknownErr: unknown;
+    try {
+      await client.callTool({ name: secret });
+    } catch (err) {
+      unknownErr = err;
+    }
+    expect(unknownErr).toBeInstanceOf(Error);
+    expect(String(unknownErr)).not.toContain(secret);
+    expect(String(unknownErr)).toContain('[redacted]');
   });
 
   it('a token with a quote and a backslash is absent from the decoded value', async () => {
@@ -790,14 +796,14 @@ describe('what the server sends has the token masked', () => {
       written
         .split('\n')
         .filter((line) => line.trim() !== '')
-        .map((line) => JSON.parse(line) as { id?: unknown; result?: { isError?: boolean } });
+        .map((line) => JSON.parse(line) as { id?: unknown; error?: { message?: string } });
     for (let i = 0; i < 200 && !replies().some((m) => m.id === 2); i++) {
       await new Promise<void>((resolve) => setTimeout(resolve, 5));
     }
     expect(written).not.toContain(secret);
     const reply = replies().find((m) => m.id === 2);
     expect(reply).toBeDefined();
-    expect(reply?.result?.isError).toBe(true);
+    expect(reply?.error?.message).toContain('[redacted]');
   });
 
   it('a call through the inner server is masked too', async () => {
@@ -812,8 +818,15 @@ describe('what the server sends has the token masked', () => {
     const client = new Client({ name: 'test-client', version: '1.0.0' });
     await Promise.all([server.server.connect(serverTransport), client.connect(clientTransport)]);
     openHarnesses.push(async () => await client.close());
-    const result = await client.callTool({ name: secret });
-    expect(texts(result)).not.toContain(secret);
+    let err: unknown;
+    try {
+      await client.callTool({ name: secret });
+    } catch (caught) {
+      err = caught;
+    }
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err)).not.toContain(secret);
+    expect(String(err)).toContain('[redacted]');
   });
 
   it('a token that is a word of a tool name leaves the listing as it is', async () => {
@@ -1509,11 +1522,12 @@ describe('artist royalty tools on the configured surface', () => {
     const names = (await client.listTools()).tools.map((t) => t.name);
     expect(names).toHaveLength(35);
     expect(names).not.toContain('commit_artist_expense');
-    const call = await client.callTool({
-      name: 'commit_artist_expense',
-      arguments: { expense_id: 7 },
-    });
-    expect(call.isError).toBe(true);
+    await expect(
+      client.callTool({
+        name: 'commit_artist_expense',
+        arguments: { expense_id: 7 },
+      }),
+    ).rejects.toThrow(/not found/);
     expect(fetchFn).not.toHaveBeenCalled();
     const every = await listed(env({ ...armed, LABELGRID_TOOLSETS: EVERY_TOOLSET }));
     expect(every).toHaveLength(37);
@@ -1661,7 +1675,7 @@ describe('artist royalty tools on the configured surface', () => {
     ) as {
       dependencies: Record<string, string>;
     };
-    expect(pkg.dependencies['@modelcontextprotocol/sdk']).toBe('^1.32.3');
-    expect(pkg.dependencies.zod).toBe('^3.25.76');
+    expect(pkg.dependencies['@modelcontextprotocol/server']).toBe('^2.6.0');
+    expect(pkg.dependencies.zod).toBe('^4.6.7');
   });
 });

@@ -11,8 +11,7 @@
  */
 
 import type { LabelGridClient } from '@labelgrid/core';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { ReadResourceResult } from '@modelcontextprotocol/sdk/types.js';
+import type { McpServer, ReadResourceResult } from '@modelcontextprotocol/server';
 import type { Config } from './config.js';
 import { maskResult, tokenSpellings } from './mask.js';
 import { MAX_TOOL_TEXT, toToolResult } from './tools/types.js';
@@ -140,7 +139,7 @@ export function registerReferenceResources(
         description: dataset.description,
         mimeType: 'application/json',
       },
-      async (_uri, extra): Promise<ReadResourceResult> => {
+      async (_uri, ctx): Promise<ReadResourceResult> => {
         if (config.setupMode) {
           return asJsonText(uri, {
             error: {
@@ -154,7 +153,7 @@ export function registerReferenceResources(
         }
         // The token is masked in the data or the error before the text is built.
         const result = maskResult(
-          await client.withSignal(extra?.signal).get(dataset.path),
+          await client.withSignal(ctx?.mcpReq?.signal).get(dataset.path),
           secrets,
         );
         if ('error' in result) {

@@ -1,5 +1,4 @@
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
 import { describe, expect, it, vi } from 'vitest';
 import { MAX_SDK_ERROR_TEXT, boundOutgoing, logMeta, maskOutgoing } from '../../src/mask.js';
 
