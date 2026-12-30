@@ -1206,6 +1206,10 @@ export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'search_catalog.entity': 'selects the catalog endpoint',
   'search_catalog.response_format': 'output projection',
   'get_catalog_item.entity': 'selects the catalog endpoint',
+  'get_catalog_item.id': {
+    reason: 'accepts a positive integer for every entity or a ULID for releases only',
+    reviewedTool: 'sha256:0496e4e742f5ea2b',
+  },
   'get_catalog_item.response_format': 'output projection',
   'create_catalog_item.entity': 'selects the catalog endpoint',
   'update_catalog_item.entity': 'selects the catalog endpoint',

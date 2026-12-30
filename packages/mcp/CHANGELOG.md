@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. The check covers the expense's own record, not the artists or royalty
   splits of its release.
 
+### Fixed
+
+- `get_catalog_item` now accepts a release's `public_id` (ULID) from `search_catalog`
+  as well as its numeric `id`. Other catalog entities, updates and deletes still require numeric IDs.
+
 ## [0.12.0] - 2026-12-30
 
 ### Added
