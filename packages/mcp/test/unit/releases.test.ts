@@ -187,9 +187,33 @@ describe('get_release_review', () => {
         requires_feedback: true,
         custom_description: null,
         notes: [
-          { id: 1, verdict: 'rejected', awaiting_explanation: false, customer_reason: reason },
-          { id: 2, verdict: null, awaiting_explanation: true, customer_reason: reason },
-          { id: 3, verdict: null, awaiting_explanation: false, customer_reason: null },
+          {
+            id: 1,
+            author_role: 'customer',
+            text: 'See the attached licence.',
+            submitted_at: '2026-12-05T09:00:00+00:00',
+            verdict: 'rejected',
+            awaiting_explanation: false,
+            customer_reason: reason,
+          },
+          {
+            id: 2,
+            author_role: 'customer',
+            text: 'See the attached licence.',
+            submitted_at: '2026-12-05T09:00:00+00:00',
+            verdict: null,
+            awaiting_explanation: true,
+            customer_reason: reason,
+          },
+          {
+            id: 3,
+            author_role: 'customer',
+            text: 'See the attached licence.',
+            submitted_at: '2026-12-05T09:00:00+00:00',
+            verdict: null,
+            awaiting_explanation: false,
+            customer_reason: null,
+          },
         ],
       },
     ]);
@@ -251,11 +275,16 @@ describe('get_release_review', () => {
     expect('data' in r && r.data).toEqual(payload);
   });
 
-  it('the detailed quality report keeps checks_in_progress, stale and hold; the concise one does not', async () => {
+  it('keeps checks_in_progress, stale and hold in both detailed and concise quality reports', async () => {
     const body = () => ({
       data: {
         issues: [{ id: '4', code: 'artwork.low-resolution', level: 'blocking' }],
-        report: { checks_in_progress: false, stale: false, hold: true },
+        report: {
+          checks_in_progress: false,
+          stale: false,
+          hold: true,
+          internal_blob: 'drop',
+        },
       },
     });
     const detailed = await byName('get_release_review').handler(
@@ -284,9 +313,11 @@ describe('get_release_review', () => {
       code: 'artwork.low-resolution',
       level: 'blocking',
     });
-    for (const key of ['checks_in_progress', 'stale', 'hold']) {
-      expect(short.data.report ?? {}).not.toHaveProperty(key);
-    }
+    expect(short.data.report).toEqual({
+      checks_in_progress: false,
+      stale: false,
+      hold: true,
+    });
   });
 });
 
