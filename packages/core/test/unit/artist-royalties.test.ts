@@ -1328,6 +1328,7 @@ describe('conditional expense writes', () => {
         expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
         expect(error.message).toContain(`decide again whether to ${verb} it`);
         expect(error.message).toContain('that try may be the change');
+        expect(error.message).toContain('the refusal has another cause');
         expect(error.message).not.toContain('retry with the current ETag');
         expect(calls, verb).toHaveLength(1);
       }

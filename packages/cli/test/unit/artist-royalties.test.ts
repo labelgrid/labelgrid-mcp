@@ -361,6 +361,10 @@ describe('artist-royalties reads', () => {
       });
       expect(JSON.parse(r.stdout)).toEqual({ ...EXPENSE, etag: etag ?? null });
     }
+    const plain = await run(ar('expense', String(EXPENSE_ID)), {
+      clientCfg: { result: { data: EXPENSE }, etagFor: () => ETAG },
+    });
+    expect(plain.stdout).toContain(ETAG);
   });
 
   it('expense prints API text escaped, and --json prints it as sent', async () => {
