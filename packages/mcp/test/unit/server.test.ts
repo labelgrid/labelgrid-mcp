@@ -1610,7 +1610,7 @@ describe('artist royalty tools on the configured surface', () => {
     ) as {
       dependencies: Record<string, string>;
     };
-    expect(pkg.dependencies['@modelcontextprotocol/sdk']).toBe('^1.29.0');
+    expect(pkg.dependencies['@modelcontextprotocol/sdk']).toBe('^1.32.3');
     expect(pkg.dependencies.zod).toBe('^3.25.76');
   });
 });

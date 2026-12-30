@@ -283,7 +283,7 @@ Version 0.3.0 is a **breaking release**: the 83 per-endpoint tools were consolid
 The server has three gates. Each is fail-closed: a tool is only registered — and only callable — when its gate is armed.
 
 1. **Reads** — always on. Listing and fetching your catalog, analytics, statements, and so on.
-2. **Safe writes** (`LABELGRID_ENABLE_WRITES`, on by default) — reversible, draft-stage changes: creating and editing draft releases and tracks, labels, artists, writers, publishers, webhooks, landing pages, notes, and uncommitted artist expenses. Set `LABELGRID_ENABLE_WRITES=false` to turn these off; for reads only, set `LABELGRID_READ_ONLY=true`, which also turns off full writes.
+2. **Safe writes** (`LABELGRID_ENABLE_WRITES`, on by default) — day-to-day catalog and account changes: creating and editing draft releases and tracks, labels, artists, writers, publishers, webhooks, landing pages, notes, and uncommitted artist expenses. This tier also includes three irreversible actions: revoking an API token (`revoke_api_token`), deleting catalog items (`delete_catalog_item`), and deleting webhooks or rotating webhook signing secrets (`manage_webhook`, only when the `webhooks` toolset is explicitly enabled). Set `LABELGRID_ENABLE_WRITES=false` to turn these off; for reads only, set `LABELGRID_READ_ONLY=true`, which also turns off full writes.
 3. **Full writes** (`LABELGRID_ENABLE_FULL_WRITES`, off by default) — consequential, hard-to-reverse actions. To arm them you must set **both**:
 
    ```bash
