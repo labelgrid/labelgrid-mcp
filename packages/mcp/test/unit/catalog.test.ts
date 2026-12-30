@@ -1,11 +1,17 @@
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 import { LabelGridClient } from '@labelgrid/core';
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../../src/config.js';
+import { buildServer } from '../../src/server.js';
 import { catalogTools } from '../../src/tools/catalog.js';
 import { toToolResult } from '../../src/tools/types.js';
 import type { ToolContext, ToolDef } from '../../src/tools/types.js';
@@ -155,6 +161,68 @@ describe('search_catalog', () => {
     expect(schema.safeParse({ entity: 'release', response_format: 'verbose' }).success).toBe(false);
     expect(schema.safeParse({ entity: 'release', response_format: 'concise' }).success).toBe(true);
     expect(schema.safeParse({ entity: 'release', response_format: 'detailed' }).success).toBe(true);
+  });
+});
+
+describe('catalog item selectors over stdio', () => {
+  it.each([
+    ['get_catalog_item', 'GET'],
+    ['update_catalog_item', 'PATCH'],
+    ['delete_catalog_item', 'DELETE'],
+  ])('%s rejects a separate public_id before HTTP', async (name, method) => {
+    const { fetchFn, ctx } = harness();
+    const server = buildServer(ctx.config, ctx.client, catalogTools);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const lines = createInterface({ input: output });
+    let requestId = 0;
+    async function request(method: string, params: object) {
+      const id = ++requestId;
+      const reply = once(lines, 'line');
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      const [line] = await reply;
+      const frame = JSON.parse(line);
+      expect(frame.id).toBe(id);
+      expect(frame.error).toBeUndefined();
+      return frame.result;
+    }
+
+    await server.connect(new StdioServerTransport(input, output));
+    try {
+      await request('initialize', {
+        protocolVersion: LATEST_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'test-client', version: '1.0.0' },
+      });
+      input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+      const mixed = '01aBcDeFgHjKmNpQrStVwXyZ23';
+      const fields = { public_id: '00000000000000000000000317', track_num: 7 };
+      const args = { entity: 'track', id: 317, ...(method === 'PATCH' && { fields }) };
+      const call = (extra: object) =>
+        request('tools/call', { name, arguments: { ...args, ...extra } });
+      for (const public_id of [mixed, fields.public_id, 'bad', '', null, 0, false, {}, []]) {
+        const result = await call({ public_id });
+        expect(fetchFn).not.toHaveBeenCalled();
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('public_id');
+      }
+      const release = { entity: 'release', id: method === 'GET' ? mixed : 42 };
+      expect((await call({ ...release, public_id: fields.public_id })).isError).toBe(true);
+      for (const id of [mixed, fields.public_id, '317']) {
+        expect((await call({ id })).isError).toBe(true);
+      }
+      expect(fetchFn).not.toHaveBeenCalled();
+
+      expect((await call({ metadata: { public_id: 'not a selector' } })).isError).toBeFalsy();
+      expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+        `${ctx.config.baseUrl}/tracks/317`,
+        expect.objectContaining({ method }),
+      );
+      expect(lastBody(fetchFn)).toEqual(method === 'PATCH' ? fields : undefined);
+    } finally {
+      lines.close();
+      await server.close();
+    }
   });
 });
 

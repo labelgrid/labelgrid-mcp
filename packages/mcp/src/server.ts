@@ -117,15 +117,15 @@ export function buildServer(config: Config, client: LabelGridClient, tools: Tool
       : isToolEnabled(tool, config);
     if (!isSetupHelper && !listable) continue;
 
+    const schema = tool.strictInput
+      ? z.object(tool.inputShape).strict()
+      : z.object(tool.inputShape);
     server.registerTool(
       tool.name,
       {
         title: tool.title,
         description: tool.description,
-        // A strict tool refuses an unknown key instead of dropping it.
-        inputSchema: tool.strictInput
-          ? z.object(tool.inputShape).strict()
-          : z.object(tool.inputShape),
+        inputSchema: tool.preprocessInput ? z.preprocess(tool.preprocessInput, schema) : schema,
         annotations: { title: tool.title, ...tool.annotations },
       },
       async (args, ctx): Promise<CallToolResult> => {
