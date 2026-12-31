@@ -39,7 +39,7 @@ export type EntitySpec = {
 export const ENTITIES: Record<EntityName, EntitySpec> = {
   label: {
     path: '/labels',
-    filtersDoc: 'label: no documented filters.',
+    filtersDoc: 'label: search (case-insensitive name or slug).',
     fieldsDoc:
       'label — required: name, default_email; optional: support email, website/platform URLs, default copyright lines, isrc_base.',
     deleteNote:
@@ -73,7 +73,8 @@ export const ENTITIES: Record<EntityName, EntitySpec> = {
   },
   release: {
     path: '/releases',
-    filtersDoc: 'release: label_id, is_live (1 = live only), barcode_number (UPC/EAN), cat.',
+    filtersDoc:
+      'release: search (title, catalog number, barcode/UPC, public_id, artist, or label), label_id, is_live (1 = live only), barcode_number (UPC/EAN), cat.',
     fieldsDoc:
       'release — required on create: content_type, label_id, artists, titles, cat (catalog number), artwork_ai_usage, primary_genre_id; many optional fields (dates, copyright lines, genres, per-outlet URLs).',
     deleteNote: 'release: only a never-submitted draft can be deleted.',
