@@ -134,6 +134,24 @@ describe('search_catalog', () => {
     expect(url).toContain('filter[barcode_number]=00602');
   });
 
+  it('forwards filter[search] for releases and labels and documents it in the tool description', async () => {
+    const desc = byName('search_catalog').description;
+    expect(desc).toContain('label: search');
+    expect(desc).toContain('release: search');
+    expect(desc).not.toContain('no documented filters');
+
+    for (const [entity, path, query] of [
+      ['release', '/releases', 'Night Drive'],
+      ['label', '/labels', 'midnight-records'],
+    ] as const) {
+      const { fetchFn, ctx } = harness();
+      await byName('search_catalog').handler({ entity, filters: { search: query } }, ctx);
+      const url = new URL(String(fetchFn.mock.calls[0][0]));
+      expect(url.pathname).toContain(path);
+      expect(url.searchParams.get('filter[search]')).toBe(query);
+    }
+  });
+
   it('projects concise by default: allowlisted fields + ids survive, the rest is dropped', async () => {
     const payload = {
       data: [{ id: 9, label_id: 3, title: 'Night Drive', bio_full: 'huge text blob' }],
