@@ -162,15 +162,20 @@ quality report before confirming the release.
   `checks_in_progress`; `view: 'issues'` is empty during a hold) and find each blocker by
   `id`; if one is not there, stop and report it. When its `requires_feedback` and
   `allow_user_note` are both true and its `status` is `confirmed`, answer it with a note;
-  otherwise fix it on the release. After a fix, re-run the checks: until then the report
-  shows the findings from before the fix or none (`stale` is true) and confirmation is
-  refused. Call `run_release_checks` (`check: 'refresh_quality_report'`); if it is
+  otherwise fix it on the release. A blocker with `accepts_document: true` also takes a
+  document: `upload_review_document` with the blocker's `id` as `review_issue_id`, a
+  `type` from its `accepted_document_types`, and `track_ids` for the tracks the file
+  covers, taken from its `affected_tracks`. Upload it once. During a hold an upload starts
+  no new check and does not by itself clear the blocker: the blocker still needs its note
+  or its fix, and confirmation is refused until then. After a fix, re-run the checks:
+  until then the report shows the findings from before the fix or none (`stale` is true)
+  and confirmation is refused. Call `run_release_checks` (`check: 'refresh_quality_report'`); if it is
   refused, stop and report its `error.code`. Then read the report again with
   `response_format: 'detailed'` until `checks_in_progress` and `stale` are both false.
   The re-run can give an issue a new `id`, so find the blocker by its `code`; if no issue
   with that `code` is listed, the fix cleared it. Read its `level` again before retrying
   confirmation; if it is still `blocking`, stop and tell the user: never add another note
-  to retry.
+  or upload another document to retry.
 
 ### Step 7 — Distribute (final, consequential)
 
@@ -282,7 +287,12 @@ cannot change.
   `list_reference_data` `type: 'issue_definitions'`), severity, a `level` and
   `allow_user_note`. Explain a fix or add context with `add_review_issue_note` on an
   issue whose `allow_user_note` is true (`review_issue_id` is the issue's `id` from the
-  issues view, or from `view: 'quality_report'` while the release is on hold).
+  issues view, or from `view: 'quality_report'` while the release is on hold). Each issue
+  also carries `accepts_document` and `accepted_document_types`: whether an issue of this
+  kind takes a document, and of which types. They do not say that an upload is accepted
+  now, and an issue whose `level` is `answered` is not answered again. Both stay the same
+  after an upload: before uploading, read `view: 'documents'` and do not upload a file
+  that is already listed for that issue.
 - CLI: `labelgrid review issues --release <release-id>` and
   `labelgrid review note --issue <issue-id> --text "<note>"`.
 - Route on `level`: `blocking` (fix it, or answer it when it asks for an answer),

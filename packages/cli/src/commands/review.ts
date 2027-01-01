@@ -584,7 +584,7 @@ export function registerReview(program: Command, resolved: Resolved): void {
     .requiredOption('--type <type>', `the document type: ${REVIEW_DOCUMENT_TYPES.join('|')}`)
     .option(
       '--issue <id>',
-      'the review issue id this answers: the id from review issues or review documents, not the issue code in the refusal (omit for a general upload)',
+      'the review issue id this answers: the id from review issues, review documents or, during a Preflight QC hold, review quality-report, not the issue code in the refusal (omit for a general upload)',
     )
     .option(
       '--tracks <ids>',

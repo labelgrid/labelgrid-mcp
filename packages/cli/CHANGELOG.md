@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as well as its numeric `id`. The CLI sends ULIDs as strings even when they
   contain only digits.
 
+### Changed
+
+- `labelgrid download --type csv` no longer sends you to support when an
+  export is still pending after 30 minutes: it has not finished, and the same
+  command later saves the file, reports a failure or can queue a new one. Still
+  pending 6 to 24 hours after the first run, or a repeated reported failure:
+  contact support.
+- The `--issue` help of `labelgrid review upload-document` names
+  `review quality-report` as the source of the id during a Preflight QC hold.
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

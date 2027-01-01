@@ -92,12 +92,31 @@ describe('release skill: answering review requests', () => {
       /When its `requires_feedback` and `allow_user_note` are both true and its `status` is `confirmed`, answer it with a note; otherwise fix it on the release/,
     );
     expect(skill).toMatch(
-      /if it is still `blocking`, stop and tell the user: never add another note to retry/,
+      /if it is still `blocking`, stop and tell the user: never add another note or upload another document to retry/,
     );
     expect(skill).toMatch(
       /Explain a fix or add context with `add_review_issue_note` on an issue whose `allow_user_note` is true/,
     );
     expect(skill).not.toMatch(/or add the requested customer note/);
+  });
+
+  it('uploads a document for a confirmation blocker once and does not treat it as cleared', () => {
+    expect(skill).toMatch(
+      /A blocker with `accepts_document: true` also takes a document: `upload_review_document` with the blocker's `id` as `review_issue_id`, a `type` from its `accepted_document_types`, and `track_ids` for the tracks the file covers, taken from its `affected_tracks`\. Upload it once\./,
+    );
+    expect(skill).toMatch(
+      /an upload starts no new check and does not by itself clear the blocker: the blocker still needs its note or its fix, and confirmation is refused until then/,
+    );
+  });
+
+  it('does not read accepts_document as an upload being accepted now', () => {
+    expect(skill).toMatch(
+      /They do not say that an upload is accepted now, and an issue whose `level` is `answered` is not answered again/,
+    );
+    expect(skill).toMatch(/do not upload a file that is already listed for that issue/);
+    expect(skill).toMatch(
+      /or upload a document when `view: 'documents'` lists the issue in `answerable_issues`/,
+    );
   });
 
   it('re-runs the checks after a fix on a held release and finds the blocker again by code', () => {
