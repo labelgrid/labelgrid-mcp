@@ -1711,6 +1711,12 @@ describe('check-api-coverage exit status (built catalog)', () => {
             responses: { '200': json(TX_PAGE) },
           },
         },
+        '/artist-royalties/accounts/{account}/statements/periods': {
+          get: {
+            parameters: [path('account')],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
         '/artist-royalties/accounts/{account}/transactions': {
           get: {
             parameters: [
@@ -2062,10 +2068,10 @@ describe('check-api-coverage exit status (built catalog)', () => {
 
     const check = (doc: Doc, m: Manifest = manifest) => cli(doc, fixtureTree(source(m)));
 
-    it('exits 0 and reports 12 endpoints', () => {
+    it('exits 0 and reports 13 endpoints', () => {
       const r = check(arDoc());
       expect(r.stderr).not.toContain('not covered by a tool');
-      expect(r.stderr).toContain('check-api-coverage: clean — 12 endpoints');
+      expect(r.stderr).toContain('check-api-coverage: clean — 13 endpoints');
       expect(r.status).toBe(0);
     });
 
