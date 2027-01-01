@@ -23,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An expense write no longer follows a redirect: a 3xx answer is
   `UNKNOWN_OUTCOME`. A commit is done only on a 200.
 
+## [0.12.2] - 2026-12-30
+
+### Fixed
+
+- `get_catalog_item`, `update_catalog_item` and `delete_catalog_item` now reject
+  a separate `public_id` argument before sending a request. Previously, these
+  tools silently ignored it and used `id`. Pass only `id` to select an item.
+  For release lookups, `id` can still be a ULID string. Track lookups, updates
+  and deletes still require numeric IDs.
+
 ## [0.12.1] - 2026-12-30
 
 ### Fixed

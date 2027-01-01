@@ -31,6 +31,7 @@ export type ToolDef = {
   annotations: ToolAnnotations;
   /** Register the input as a strict object: an unknown key is refused before the handler. */
   strictInput?: boolean;
+  preprocessInput?: (input: unknown, ctx: z.RefinementCtx) => unknown;
   /** The arguments written to the call log; the default logs them all (redacted). */
   logArgs?: (args: Record<string, unknown>) => Record<string, unknown>;
   handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<ApiResult<unknown>>;

@@ -1,8 +1,17 @@
-# LabelGrid MCP Server
+# LabelGrid MCP Server (Deprecated)
 
 [![npm version](https://img.shields.io/npm/v/%40labelgrid%2Fmcp)](https://www.npmjs.com/package/@labelgrid/mcp) [![CI](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml) [![LabelGrid MCP server](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp/badges/score.svg)](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp)
 
-`@labelgrid/mcp` — the official [Model Context Protocol](https://modelcontextprotocol.io) server for [LabelGrid](https://labelgrid.com), the music distribution platform. Point Claude Desktop, Claude Code, Cursor, or any MCP client at your own LabelGrid account and manage your music catalog, releases, files, analytics, royalty accounting, artist royalties, webhooks, and distribution in natural language — 38 consolidated tools forming a thin, typed wrapper over the LabelGrid public API, so every rule and validation stays on the server.
+> **Deprecated (sunsets March 1, 2027):** This standalone local `@labelgrid/mcp` package is deprecated and will sunset on **March 1, 2027**. Use the **Hosted LabelGrid MCP server** at `https://api.labelgrid.com/mcp` instead. It connects directly from ChatGPT, Claude, and Codex over Streamable HTTP with OAuth 2.1 (no Node.js installation or static API token required).
+>
+> **How to migrate before March 1, 2027:**
+> 1. Remove the local `npx -y @labelgrid/mcp` entry (or `labelgrid.mcpb` extension) from your AI client configuration.
+> 2. Revoke any static API token created solely for `@labelgrid/mcp` in your LabelGrid dashboard under **API tokens**.
+> 3. Connect your client to `https://api.labelgrid.com/mcp` and sign in with OAuth 2.1. Full guide: [Connect Your AI Assistant to LabelGrid (MCP)](https://help.labelgrid.com/en/developers/mcp-server/).
+>
+> For scripted terminal automation or binary audio and artwork uploads, continue using the [LabelGrid Public API](https://help.labelgrid.com/en/developers/api-overview/) or [`@labelgrid/cli`](../cli/README.md).
+
+`@labelgrid/mcp` — the legacy standalone [Model Context Protocol](https://modelcontextprotocol.io) server for [LabelGrid](https://labelgrid.com), the music distribution platform. Point Claude Desktop, Claude Code, Cursor, or any MCP client at your own LabelGrid account and manage your music catalog, releases, files, analytics, royalty accounting, artist royalties, webhooks, and distribution in natural language — 38 consolidated tools forming a thin, typed wrapper over the LabelGrid public API, so every rule and validation stays on the server.
 
 ## Quickstart
 
@@ -126,7 +135,7 @@ tool definitions by `npm run gen-docs` — do not edit it by hand._
 
 | Tool | Gate | Description |
 | --- | --- | --- |
-| `search_catalog` | read | List catalog entities of one kind, paginated. `filters` takes the endpoint’s own filter names, passed through verbatim — label: no documented filters. artist: artist_name. writer: name, ipi. publisher: name, ipi. release: label_id, is_live (1 = live only), barcode_number (UPC/EAN), cat. track: release_id, isrc. Use get_catalog_item for full detail. |
+| `search_catalog` | read | List catalog entities of one kind, paginated. `filters` takes the endpoint’s own filter names, passed through verbatim — label: search (case-insensitive name or slug). artist: artist_name. writer: name, ipi. publisher: name, ipi. release: search (title, catalog number, barcode/UPC, public_id, artist, or label), label_id, is_live (1 = live only), barcode_number (UPC/EAN), cat. track: release_id, isrc. Use get_catalog_item for full detail. |
 | `get_catalog_item` | read | Get a catalog item by numeric ID. For a release, you can also pass its `public_id` (ULID) from `search_catalog` as `id`. Use `response_format: detailed` for the full record. |
 | `create_catalog_item` | write | Create a catalog entity: pass its attributes in `fields` — the API owns all validation. Required and common fields per entity: label — required: name, default_email; optional: support email, website/platform URLs, default copyright lines, isrc_base. artist — required: artist_name; optional: full_name, email, location, bios, isni, default_language, platform profile URLs. writer — required: first_name, last_name; optional: middle_name, display_credits, email, country, pro, ipi (required when pro is new or changed), isni, publisher_id (or publisher_name/publisher_pro/publisher_ipi). A name already in your catalog is refused with a 422 — find that writer with search_catalog (name filter) and reuse it. publisher — required: name; optional: ipi, pro, isni, controlled_publisher. release — required on create: content_type, label_id, artists, titles, cat (catalog number), artwork_ai_usage, primary_genre_id; many optional fields (dates, copyright lines, genres, per-outlet URLs). track — required on create: release_id, disc, track_num, composition_type, artists, audio_ai_usage, composition_ai_usage, commercial_samples, audio_language, contributors, and recording_country (ISO 3166-1 alpha-2, e.g. "US"); optional: titles, isrc, iswc, writers, publishers, splits, and more. A release is created in DRAFT state — add tracks, then run the release checks before distributing. |
 | `update_catalog_item` | write | Update a catalog entity: supply only the fields to change in `fields` (same field sets as create_catalog_item). Once a release is submitted or distributed, some release and track fields are locked — changing one returns a 403 with code RELEASE_LOCKED_FIELDS naming them. |

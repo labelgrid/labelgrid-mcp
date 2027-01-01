@@ -41,6 +41,9 @@ describe('entity registry', () => {
     // which is assembled into the create description every client holds.
     expect(ENTITIES.release.fieldsDoc).not.toContain('RELEASE_LOCKED_FIELDS');
     // The documented list filters survive.
+    expect(ENTITIES.label.filtersDoc).toContain('search');
+    expect(ENTITIES.label.filtersDoc).not.toContain('no documented filters');
+    expect(ENTITIES.release.filtersDoc).toContain('search');
     expect(ENTITIES.release.filtersDoc).toContain('label_id');
     expect(ENTITIES.release.filtersDoc).toContain('is_live');
     expect(ENTITIES.release.filtersDoc).toContain('barcode_number');
@@ -50,6 +53,24 @@ describe('entity registry', () => {
     expect(ENTITIES.artist.filtersDoc).toContain('artist_name');
     expect(ENTITIES.writer.filtersDoc).toContain('ipi');
     expect(ENTITIES.publisher.filtersDoc).toContain('ipi');
+  });
+
+  it('documents search filter fields for labels and releases', () => {
+    expect(ENTITIES.label.filtersDoc).toContain('search');
+    expect(ENTITIES.label.filtersDoc).toContain('name');
+    expect(ENTITIES.label.filtersDoc).toContain('slug');
+    expect(ENTITIES.label.filtersDoc).not.toContain('no documented filters');
+
+    expect(ENTITIES.release.filtersDoc).toContain('search');
+    expect(ENTITIES.release.filtersDoc).toContain('title');
+    expect(ENTITIES.release.filtersDoc).toContain('catalog number');
+    expect(ENTITIES.release.filtersDoc).toContain('barcode/UPC');
+    expect(ENTITIES.release.filtersDoc).toContain('public_id');
+    expect(ENTITIES.release.filtersDoc).toContain('artist');
+    expect(ENTITIES.release.filtersDoc).toContain('label');
+  });
+
+  it('keeps the reviewed delete refusals from the per-entity tool descriptions', () => {
     // The delete refusals survive. (What the writer and publisher refusals name
     // is pinned in its own test below — this one only checks they survived.)
     expect(ENTITIES.label.deleteNote).toContain('releases');

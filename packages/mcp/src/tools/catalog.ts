@@ -36,6 +36,17 @@ const entityArg = z.enum(ENTITY_NAMES).describe('The catalog entity kind.');
 
 const idArg = z.number().int().positive().describe('The entity id.');
 
+function rejectSeparatePublicId(input: unknown, ctx: z.RefinementCtx) {
+  if (input !== null && typeof input === 'object' && Object.hasOwn(input, 'public_id')) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['public_id'],
+      message: 'Use id to select the item. Do not pass public_id as a separate argument.',
+    });
+  }
+  return input;
+}
+
 const responseFormat = z
   .enum(['concise', 'detailed'])
   .optional()
@@ -106,6 +117,7 @@ const getCatalogItem: ToolDef = {
   toolset: 'catalog',
   gate: 'read',
   title: 'Get a catalog item',
+  preprocessInput: rejectSeparatePublicId,
   description:
     'Get a catalog item by numeric ID. For a release, you can also pass its `public_id` (ULID) from `search_catalog` as `id`. Use `response_format: detailed` for the full record.',
   inputShape: {
@@ -167,6 +179,7 @@ const updateCatalogItem: ToolDef = {
   toolset: 'catalog',
   gate: 'safe_write',
   title: 'Update a catalog item',
+  preprocessInput: rejectSeparatePublicId,
   description:
     'Update a catalog entity: supply only the fields to change in `fields` (same field sets as create_catalog_item). ' +
     'Once a release is submitted or distributed, some release and track fields are locked — changing one returns a 403 with code RELEASE_LOCKED_FIELDS naming them.',
@@ -190,6 +203,7 @@ const deleteCatalogItem: ToolDef = {
   toolset: 'catalog',
   gate: 'safe_write',
   title: 'Delete a catalog item',
+  preprocessInput: rejectSeparatePublicId,
   description:
     `Delete a catalog entity. The API refuses deletes that would orphan data — ${entityDoc(
       (s) => s.deleteNote,
