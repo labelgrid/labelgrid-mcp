@@ -66,6 +66,10 @@ const RELEASE_EXPENSE: Record<string, unknown> = {
   release: { id: 9, public_id: RELEASE, title: 'Night Drive' },
 };
 
+/** The ETag every stubbed read of an expense carries unless a test says otherwise. */
+const ETAG = `"${'0a'.repeat(32)}"`;
+const OTHER_ETAG = `"${'0b'.repeat(32)}"`;
+
 let dir: string;
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'lg-cli-artist-royalties-'));
@@ -79,10 +83,10 @@ function ar(...args: string[]): string[] {
   return ['artist-royalties', ...args];
 }
 
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, etag?: string): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(etag ? { ETag: etag } : {}) },
   });
 }
 
@@ -102,30 +106,44 @@ function expectUsage(r: RunResult, mention?: string): void {
   if (mention !== undefined) expect(r.stderr).toContain(mention);
 }
 
-/** The opts object of the n-th exchange call. */
+/** The exchanges that write: every verb but GET. */
+function writeCalls(r: RunResult) {
+  return r.calls.filter((c) => c.method === 'exchange' && c.args[0] !== 'GET');
+}
+
+/** The verb of each exchange, or the client method of any other call. */
+function verbs(r: RunResult): unknown[] {
+  return r.calls.map((c) => (c.method === 'exchange' ? c.args[0] : c.method));
+}
+
+/** The opts object of the n-th write. */
 function exchangeOpts(
   r: RunResult,
   n = 0,
 ): { body?: Record<string, unknown> } & Record<string, unknown> {
-  const calls = r.calls.filter((c) => c.method === 'exchange');
-  return calls[n].args[2] as { body?: Record<string, unknown> } & Record<string, unknown>;
+  return writeCalls(r)[n].args[2] as { body?: Record<string, unknown> } & Record<string, unknown>;
 }
 
 function writes(r: RunResult): number {
-  return r.calls.filter((c) => c.method === 'exchange').length;
+  return writeCalls(r).length;
 }
 
 /**
  * A stub whose GETs of the expense return `preview` (a list answers each read
- * in turn, its last entry repeated) and whose PATCH returns `committed`.
+ * in turn, its last entry repeated) and whose PATCH returns `committed`. Each
+ * read carries the tag at its place in `etags`, the last one repeated.
  */
 function commitStub(
   preview: ApiResult<unknown> | Array<ApiResult<unknown>>,
   committed?: ApiResult<unknown>,
+  etags: Array<string | undefined> = [ETAG],
 ) {
   const reads = Array.isArray(preview) ? preview : [preview];
   let n = 0;
+  let tagged = 0;
   return makeStubClient({
+    etagFor: (method) =>
+      method === 'GET' ? etags[Math.min(tagged++, etags.length - 1)] : undefined,
     resultFor: (method, path) => {
       if (path !== EXPENSE_PATH) return undefined;
       if (method === 'get') return reads[Math.min(n++, reads.length - 1)];
@@ -332,9 +350,21 @@ describe('artist-royalties reads', () => {
     });
     expect(r.code).toBe(0);
     expect(r.calls).toHaveLength(1);
-    expect(r.calls[0].method).toBe('get');
-    expect(r.calls[0].args[0]).toBe(EXPENSE_PATH);
+    expect(r.calls[0].args.slice(0, 2)).toEqual(['GET', EXPENSE_PATH]);
     expect(r.stdout).toContain('E0041');
+  });
+
+  it('expense prints the etag of its read, null when it has none', async () => {
+    for (const etag of [ETAG, undefined]) {
+      const r = await run(['--json', ...ar('expense', String(EXPENSE_ID))], {
+        clientCfg: { result: { data: EXPENSE }, etagFor: () => etag },
+      });
+      expect(JSON.parse(r.stdout)).toEqual({ ...EXPENSE, etag: etag ?? null });
+    }
+    const plain = await run(ar('expense', String(EXPENSE_ID)), {
+      clientCfg: { result: { data: EXPENSE }, etagFor: () => ETAG },
+    });
+    expect(plain.stdout).toContain(ETAG);
   });
 
   it('expense prints API text escaped, and --json prints it as sent', async () => {
@@ -1297,8 +1327,7 @@ describe('artist-royalties commit-expense', () => {
     });
     expect(declined.code).toBe(1);
     expect(declined.calls).toHaveLength(1);
-    expect(declined.calls[0].method).toBe('get');
-    expect(declined.calls[0].args[0]).toBe(EXPENSE_PATH);
+    expect(declined.calls[0].args.slice(0, 2)).toEqual(['GET', EXPENSE_PATH]);
 
     const confirmed = await run(ar('commit-expense', String(EXPENSE_ID)), {
       answer: 'y',
@@ -1306,12 +1335,12 @@ describe('artist-royalties commit-expense', () => {
     });
     expect(confirmed.code).toBe(0);
     // Read, confirm, read again to compare, then commit.
-    expect(confirmed.calls.map((c) => c.method)).toEqual(['get', 'get', 'exchange']);
-    expect(confirmed.calls[1].args[0]).toBe(EXPENSE_PATH);
+    expect(verbs(confirmed)).toEqual(['GET', 'GET', 'PATCH']);
+    expect(confirmed.calls[1].args[1]).toBe(EXPENSE_PATH);
     expect(confirmed.calls[2].args).toStrictEqual([
       'PATCH',
       EXPENSE_PATH,
-      { body: { commit: true } },
+      { body: { commit: true }, headers: { 'If-Match': ETAG }, redirect: 'manual' },
     ]);
 
     const yes = await run(ar('commit-expense', String(EXPENSE_ID), '--yes'), {
@@ -1320,7 +1349,111 @@ describe('artist-royalties commit-expense', () => {
     expect(yes.code).toBe(0);
     expect(yes.calls).toHaveLength(1);
     expect(yes.calls[0].method).toBe('exchange');
-    expect(yes.calls[0].args).toStrictEqual(['PATCH', EXPENSE_PATH, { body: { commit: true } }]);
+    expect(yes.calls[0].args).toStrictEqual([
+      'PATCH',
+      EXPENSE_PATH,
+      { body: { commit: true }, redirect: 'manual' },
+    ]);
+  });
+
+  it('commit-expense is tied to the first read: another tag on the second stops it', async () => {
+    const changed = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, COMMITTED, [ETAG, OTHER_ETAG]),
+    });
+    expect(verbs(changed)).toEqual(['GET', 'GET']);
+    expect(changed.code).toBe(1);
+    expect(changed.stderr).toContain('PREVIEW_STALE');
+
+    // A weakened or missing second tag is no sign of a change; the first is sent.
+    for (const second of [`W/${ETAG}`, undefined]) {
+      const same = await run(ar('commit-expense', String(EXPENSE_ID)), {
+        answer: 'y',
+        stub: commitStub({ data: EXPENSE }, COMMITTED, [ETAG, second]),
+      });
+      expect(same.code).toBe(0);
+      expect(exchangeOpts(same).headers).toEqual({ 'If-Match': ETAG });
+    }
+  });
+
+  it('commit-expense without an etag on its first read stops before the prompt', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub({ data: EXPENSE }, COMMITTED, [undefined]),
+    });
+    expect(verbs(r)).toEqual(['GET']);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
+    expect(r.stderr).not.toContain('Type y to confirm');
+  });
+
+  it('commit-expense refused with a 412 ends with exit 1 after one write', async () => {
+    const r = await run(ar('commit-expense', String(EXPENSE_ID)), {
+      answer: 'y',
+      stub: commitStub(
+        { data: EXPENSE },
+        { error: { code: 'PRECONDITION_FAILED', message: 'Changed.', status: 412 } },
+      ),
+    });
+    expect(verbs(r)).toEqual(['GET', 'GET', 'PATCH']);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('PRECONDITION_FAILED');
+    expect(r.stderr).toContain('this request wrote nothing');
+  });
+
+  it('--if-match is sent as given, and a malformed one or one on a prompted commit is a usage error', async () => {
+    const id = String(EXPENSE_ID);
+    const commands = [
+      ar('update-expense', id, '--amount', '250.5'),
+      ar('delete-expense', id, '--yes'),
+      ar('commit-expense', id, '--yes'),
+    ];
+    for (const argv of commands) {
+      const sent = await run([...argv, '--if-match', ETAG], {
+        clientCfg: {
+          exchange: () => ({
+            result: { error: { code: 'PRECONDITION_FAILED', message: 'Changed.', status: 412 } },
+            status: 412,
+          }),
+        },
+      });
+      expect(sent.code).toBe(1);
+      expect(sent.calls).toHaveLength(1);
+      expect(exchangeOpts(sent).headers).toEqual({ 'If-Match': ETAG });
+      for (const bad of ['', '*', ETAG.slice(1, -1), ETAG.replaceAll('"', '\\"')]) {
+        expectUsage(await run([...argv, '--if-match', bad]), '--if-match');
+      }
+    }
+    expectUsage(await run(ar('commit-expense', id, '--if-match', ETAG)), '--yes');
+  });
+
+  it('an --if-match that another option took, or that is given twice, never sends the write unchecked', async () => {
+    const id = String(EXPENSE_ID);
+    for (const argv of [
+      ar('update-expense', id, '--amount', '250.5'),
+      ar('delete-expense', id, '--yes'),
+      ar('commit-expense', id, '--yes'),
+    ]) {
+      // As typed with an empty, unquoted variable: --token $EMPTY --if-match=...
+      const taken = await run([...argv, '--token', `--if-match=${ETAG}`]);
+      expectUsage(taken, 'Pass --if-match once');
+      const twice = await run([...argv, `--if-match=${ETAG}`, `--if-match=${ETAG}`]);
+      expectUsage(twice, 'Pass --if-match once');
+    }
+  });
+
+  it.each([
+    ['update-expense', ['--amount', '250.5'], 'PATCH', () => json({ ...EXPENSE, amount: 250.5 })],
+    ['delete-expense', ['--yes'], 'DELETE', () => new Response(null, { status: 204 })],
+  ] as const)('%s --if-match reaches the request itself', async (command, flags, verb, done) => {
+    const r = await runReal(ar(command, String(EXPENSE_ID), ...flags, '--if-match', ETAG), {
+      env: ENV,
+      fetch: () => done(),
+    });
+    expect(r.code).toBe(0);
+    expect(r.fetches).toHaveLength(1);
+    expect(r.fetches[0].init.method).toBe(verb);
+    expect(header(r.fetches[0].init, 'If-Match')).toBe(ETAG);
   });
 
   it('commit-expense names the terms and the recipient', async () => {
@@ -1388,7 +1521,7 @@ describe('artist-royalties commit-expense', () => {
         answer: 'y',
         stub: commitStub(preview, COMMITTED),
       });
-      expect(r.calls[0]?.method, name).toBe('get');
+      expect(verbs(r)[0], name).toBe('GET');
       expect(writes(r), name).toBe(0);
       expect(r.code, name).toBe(1);
     }
@@ -1417,7 +1550,7 @@ describe('artist-royalties commit-expense', () => {
         answer: 'y',
         stub: commitStub({ data: record }, done(record)),
       });
-      expect(r.calls.map((c) => c.method)).toEqual(['get']);
+      expect(verbs(r)).toEqual(['GET']);
       expect(writes(r)).toBe(0);
       expect(r.code).toBe(1);
       expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
@@ -1438,7 +1571,7 @@ describe('artist-royalties commit-expense', () => {
         done(RELEASE_EXPENSE),
       ),
     });
-    expect(second.calls.map((c) => c.method)).toEqual(['get', 'get']);
+    expect(verbs(second)).toEqual(['GET', 'GET']);
     expect(writes(second)).toBe(0);
     expect(second.code).toBe(1);
     expect(second.stderr).toContain('PREVIEW_INCOMPLETE');
@@ -1550,7 +1683,7 @@ describe('artist-royalties commit-expense', () => {
       expect(r.stderr).not.toContain('Type y to confirm');
       expect(r.stderr).not.toContain(token);
       expect(writes(r)).toBe(0);
-      expect(r.calls.map((c) => c.method)).toEqual(['get']);
+      expect(verbs(r)).toEqual(['GET']);
     },
   );
 
@@ -1583,14 +1716,16 @@ describe('artist-royalties commit-expense', () => {
       };
       const readLine = vi.fn(async () => 'y');
       let patches = 0;
+      let ifMatch: string | null = null;
       const start = () =>
         runReal(ar('commit-expense', String(EXPENSE_ID)), {
           env: ENV,
           stderr,
           readLine,
           fetch: (_url, init) => {
-            if (init.method !== 'PATCH') return json(EXPENSE);
+            if (init.method !== 'PATCH') return json(EXPENSE, 200, ETAG);
             patches++;
+            ifMatch = header(init, 'If-Match');
             return json({ ...EXPENSE, committed: true });
           },
         });
@@ -1621,6 +1756,7 @@ describe('artist-royalties commit-expense', () => {
       if (outcome === 'released') {
         expect(r.code).toBe(0);
         expect(patches).toBe(1);
+        expect(ifMatch).toBe(ETAG);
       } else {
         expect(r.code).toBe(1);
         expect(r.stderr).toContain('PREVIEW_INCOMPLETE');
@@ -1809,7 +1945,7 @@ describe('artist-royalties commit-expense', () => {
     });
     expect(r.code).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual(COMMITTED.data);
-    expect(r.calls.map((c) => c.method)).toEqual(['get', 'get', 'exchange']);
+    expect(verbs(r)).toEqual(['GET', 'GET', 'PATCH']);
   });
 
   it('commit-expense commits a release expense whose record matches the preview', async () => {
@@ -1847,7 +1983,7 @@ describe('artist-royalties commit-expense', () => {
         stdout = io.stdout;
         return init.method === 'PATCH'
           ? json({ ...EXPENSE, committed: true, amount: 500 })
-          : json(EXPENSE);
+          : json(EXPENSE, 200, ETAG);
       },
     });
     expect(r.code).toBe(1);
@@ -2026,7 +2162,7 @@ describe('artist-royalties commit-expense', () => {
       fetch: (_url, init) =>
         init.method === 'PATCH'
           ? json({ ...EXPENSE, committed: true, amount: 500 })
-          : json(EXPENSE),
+          : json(EXPENSE, 200, ETAG),
     });
     expect(r.code).toBe(1);
     const out = JSON.parse(r.stdout);

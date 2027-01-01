@@ -12,6 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `labelgrid release short-url <id>` accepts a release's `public_id` (ULID)
   as well as its numeric `id`. The CLI sends ULIDs as strings even when they
   contain only digits.
+- `labelgrid artist-royalties expense <id>` prints the expense's `etag`.
+  `update-expense`, `delete-expense`, and `commit-expense` with `--yes`, take it
+  as `--if-match`: the write is refused with `PRECONDITION_FAILED`, and nothing
+  is written, when the expense changed since that read. An `--if-match` given
+  twice, or taken as the value of the option before it, is a usage error.
+
+### Changed
+
+- A prompted `commit-expense` now sends the `ETag` of the expense it showed, so
+  the API refuses the commit when the expense changed at any point after that
+  read. This closes the window that the second read only narrowed. It does not
+  cover the artists or royalty splits of the expense's release. When the API
+  returns no usable `ETag`, the command stops with `PREVIEW_INCOMPLETE` before
+  the prompt. With `--yes` and no `--if-match`, no such check is made.
+- An expense write no longer follows a redirect: a 3xx answer is
+  `UNKNOWN_OUTCOME`. A commit is done only on a 200.
 
 ## [0.6.0] - 2026-12-23
 

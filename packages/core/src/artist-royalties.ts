@@ -7,6 +7,11 @@
  * A write is done only when its response shows it. Anything else is an
  * `UNKNOWN_OUTCOME` that says what to read before acting again: an unanswered
  * write may have been applied.
+ *
+ * An edit, a commit and a delete can be made conditional on the `ETag` of an
+ * earlier read of the expense. The API then refuses the write with a 412, and
+ * writes nothing, when the expense no longer matches that tag. The tag covers
+ * the expense's own record, not the artists or royalty splits of its release.
  */
 
 import type { ApiError, ApiResult, Exchange } from './api/http.js';
@@ -119,14 +124,33 @@ export function hasAtMostTwoDecimals(value: number): boolean {
   return Math.round(value * 100) / 100 === value;
 }
 
-/** The one client method the writes use. */
+/** The one client method the single-expense read and the writes use. */
 export type ExchangeClient = {
-  exchange<T>(
-    method: string,
-    path: string,
-    opts?: { body?: unknown; idempotency?: boolean; idempotencyKey?: string },
-  ): Promise<Exchange<T>>;
+  exchange<T>(method: string, path: string, opts?: ExchangeOpts): Promise<Exchange<T>>;
 };
+
+type ExchangeOpts = {
+  body?: unknown;
+  headers?: Record<string, string>;
+  idempotency?: boolean;
+  idempotencyKey?: string;
+  redirect?: 'manual';
+};
+
+/** An expense ETag as the API makes it: a quoted hash of 64 hex digits, with `W/` when an intermediary weakened it. */
+export const EXPENSE_ETAG_PATTERN = /^(?:W\/)?"[0-9a-f]{64}"$/;
+
+/** Whether a value is one expense ETag, with its quotes. */
+export function isExpenseEtag(value: unknown): value is string {
+  return typeof value === 'string' && EXPENSE_ETAG_PATTERN.test(value);
+}
+
+/**
+ * Makes a write conditional. A write given this object is refused, not sent
+ * unconditionally, when `ifMatch` is not an expense ETag, so the `etag` of a
+ * read that had none can be passed as it is.
+ */
+export type ExpensePrecondition = { ifMatch: string | undefined };
 
 type ExpenseBody = Partial<Record<ArtistExpenseField, unknown>>;
 
@@ -141,9 +165,16 @@ function expenseIdOf(value: unknown): number | undefined {
   return isExpenseId(id) ? id : undefined;
 }
 
-/** True when a response could not show what happened: nothing came back, a 5xx, or a 2xx. */
+/** True when a response could not show what happened: nothing came back, a 5xx, a 3xx or a 2xx. */
 function outcomeUnknown(error: ApiError): boolean {
-  return error.status === 0 || error.status >= 500 || (error.status >= 200 && error.status < 300);
+  return error.status === 0 || error.status >= 500 || (error.status >= 200 && error.status < 400);
+}
+
+/** What came back instead of a usable answer. A redirect is not followed, and usually means a wrong API URL. */
+function noAnswer(error: ApiError): string {
+  return error.status >= 300 && error.status < 400
+    ? `a redirect (HTTP ${error.status}) that was not followed; check the API URL. There is no usable answer`
+    : `no usable answer (${error.code})`;
 }
 
 /** The sent expense fields only, with undefined values left out. */
@@ -174,10 +205,13 @@ async function safeExchange(
   client: ExchangeClient,
   method: string,
   path: string,
-  opts?: { body?: unknown; idempotency?: boolean; idempotencyKey?: string },
+  opts?: ExchangeOpts,
 ): Promise<Exchange<unknown>> {
+  // A followed redirect could send a write twice, or answer it with the status
+  // of another request, such as a 412 after the write was applied.
+  const sent: ExchangeOpts | undefined = method === 'GET' ? opts : { ...opts, redirect: 'manual' };
   try {
-    return await client.exchange<unknown>(method, path, opts);
+    return await client.exchange<unknown>(method, path, sent);
   } catch (err) {
     return {
       result: {
@@ -191,6 +225,86 @@ async function safeExchange(
       replayed: false,
     };
   }
+}
+
+/** One expense as read, with the ETag of that same response when it has a usable one. */
+export type ArtistExpenseRead = { result: ApiResult<unknown>; etag?: string };
+
+/**
+ * Reads one expense. `etag` is set only on a 200 that shows the requested
+ * expense and carries one well-formed tag, so the tag always names the record
+ * returned with it.
+ */
+export async function readArtistExpense(
+  client: ExchangeClient,
+  expenseId: number,
+): Promise<ArtistExpenseRead> {
+  if (!isExpenseId(expenseId)) return { result: invalidSelector(BAD_EXPENSE_ID) };
+  const read = await safeExchange(client, 'GET', artistRoyaltyPaths.expense(expenseId));
+  const result = withAccessHint(read.result);
+  if (
+    'error' in result ||
+    read.status !== 200 ||
+    expenseIdOf(result.data) !== expenseId ||
+    !isExpenseEtag(read.etag)
+  ) {
+    return { result };
+  }
+  return { result, etag: read.etag };
+}
+
+/** An expense read as a caller sees it: the record with `etag` beside its fields, null when it has none. */
+export function withExpenseEtag({ result, etag }: ArtistExpenseRead): ApiResult<unknown> {
+  if ('error' in result) return result;
+  const expense = record(result.data);
+  return expense === undefined ? result : { data: { ...expense, etag: etag ?? null } };
+}
+
+/** A copy, so that the tag checked, the tag sent and the tag named in a refusal are one value. */
+function holdPrecondition(
+  precondition: ExpensePrecondition | undefined,
+): ExpensePrecondition | undefined {
+  return precondition === undefined ? undefined : { ifMatch: precondition?.ifMatch };
+}
+
+/** The refusal of a malformed precondition, or undefined when the write may be sent. */
+function badPrecondition(
+  precondition: ExpensePrecondition | undefined,
+  expenseId: number,
+  readBack: ExpenseReadBack,
+): ApiResult<never> | undefined {
+  if (precondition === undefined || isExpenseEtag(precondition.ifMatch)) return undefined;
+  return invalidSelector(
+    `The ETag must be the one from ${readBack.one(expenseId)}, unchanged and with its double quotes. Nothing was sent.`,
+  );
+}
+
+function ifMatchHeader(precondition: ExpensePrecondition | undefined): ExchangeOpts {
+  return precondition?.ifMatch === undefined
+    ? {}
+    : { headers: { 'If-Match': precondition.ifMatch } };
+}
+
+/**
+ * The API's refusal of a conditional write, in words that do not invite a
+ * resend with a fresh ETag: the caller has to look at the record again first.
+ */
+function staleError(
+  status: number,
+  precondition: ExpensePrecondition | undefined,
+  expenseId: number,
+  readBack: ExpenseReadBack,
+  verb: 'edit' | 'commit' | 'delete',
+): ApiError | undefined {
+  // The response's status decides, not the error: a 412 without the API's own
+  // code, or whose body could not be read, still refused the write, and its
+  // text may invite a resend.
+  if (precondition === undefined || status !== 412) return undefined;
+  return {
+    code: 'PRECONDITION_FAILED',
+    message: `The ETag sent was not accepted for the expense as it is now, so this request wrote nothing. Read it with ${readBack.one(expenseId)}, then decide again whether to ${verb} it.${verb === 'commit' ? ' An approval of the earlier terms does not cover changed ones.' : ''} Do not resend this with a new ETag before checking the record. If that read returns the ETag that was sent, ${precondition.ifMatch} (ignore a leading W/), stop: the refusal has another cause. If an earlier try got no clear answer, that try may be the change.`,
+    status,
+  };
 }
 
 function unknownOutcome(message: string, status: number, cause?: string): ApiResult<never> {
@@ -248,11 +362,7 @@ export async function createArtistExpense(
       };
     }
     if (outcomeUnknown(error) || error.status === 409) {
-      return unknownOutcome(
-        `The create got no usable answer (${error.code}), ${lost}`,
-        error.status,
-        error.code,
-      );
+      return unknownOutcome(`The create got ${noAnswer(error)}, ${lost}`, error.status, error.code);
     }
     return result;
   }
@@ -442,8 +552,12 @@ export async function updateArtistExpense(
   expenseId: number,
   input: ExpenseBody,
   readBack: ExpenseReadBack,
+  precondition?: ExpensePrecondition,
 ): Promise<ApiResult<unknown>> {
   if (!isExpenseId(expenseId)) return invalidSelector(BAD_EXPENSE_ID);
+  const held = holdPrecondition(precondition);
+  const refused = badPrecondition(held, expenseId, readBack);
+  if (refused !== undefined) return refused;
   const body = pickExpenseFields(input);
   if (Object.keys(body).length === 0) {
     return invalidSelector(
@@ -455,15 +569,17 @@ export async function updateArtistExpense(
     client,
     'PATCH',
     artistRoyaltyPaths.expense(expenseId),
-    { body },
+    { body, ...ifMatchHeader(held) },
   );
   const readFirst = `Read it with ${readBack.one(expenseId)} before editing it again.`;
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
+    const stale = staleError(status, held, expenseId, readBack, 'edit');
+    if (stale !== undefined) return { error: stale };
     if (outcomeUnknown(error)) {
       return unknownOutcome(
-        `The edit got no usable answer (${error.code}), so it may have been applied. ${readFirst}`,
+        `The edit got ${noAnswer(error)}, so it may have been applied. ${readFirst}`,
         error.status,
         error.code,
       );
@@ -502,28 +618,34 @@ export async function updateArtistExpense(
 }
 
 /**
- * Commits an expense: sends exactly `{"commit": true}`. Done only when the
- * response has the same id and `committed: true`.
+ * Commits an expense: sends exactly `{"commit": true}`. Done only on a 200
+ * whose record has the same id and `committed: true`.
  */
 export async function commitArtistExpense(
   client: ExchangeClient,
   expenseId: number,
   readBack: ExpenseReadBack,
+  precondition?: ExpensePrecondition,
 ): Promise<ApiResult<unknown>> {
   if (!isExpenseId(expenseId)) return invalidSelector(BAD_EXPENSE_ID);
+  const held = holdPrecondition(precondition);
+  const refused = badPrecondition(held, expenseId, readBack);
+  if (refused !== undefined) return refused;
   const { result, status } = await safeExchange(
     client,
     'PATCH',
     artistRoyaltyPaths.expense(expenseId),
-    { body: { commit: true } },
+    { body: { commit: true }, ...ifMatchHeader(held) },
   );
-  const check = `Read it with ${readBack.one(expenseId)}: committed true means the commit is done.`;
+  const check = `Read it with ${readBack.one(expenseId)}: committed true means it is committed, by this or another request; check its terms. An approval of the earlier terms does not cover changed ones.`;
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
+    const stale = staleError(status, held, expenseId, readBack, 'commit');
+    if (stale !== undefined) return { error: stale };
     if (outcomeUnknown(error)) {
       return unknownOutcome(
-        `The commit got no usable answer (${error.code}), so it may have been applied. ${check}`,
+        `The commit got ${noAnswer(error)}, so it may have been applied. ${check}`,
         error.status,
         error.code,
       );
@@ -537,6 +659,12 @@ export async function commitArtistExpense(
       status,
     );
   }
+  if (status !== 200) {
+    return unknownOutcome(
+      `The commit answered ${status}, not 200, so its outcome is unknown. ${check}`,
+      status,
+    );
+  }
   return result;
 }
 
@@ -545,20 +673,27 @@ export async function deleteArtistExpense(
   client: ExchangeClient,
   expenseId: number,
   readBack: ExpenseReadBack,
+  precondition?: ExpensePrecondition,
 ): Promise<ApiResult<unknown>> {
   if (!isExpenseId(expenseId)) return invalidSelector(BAD_EXPENSE_ID);
+  const held = holdPrecondition(precondition);
+  const refused = badPrecondition(held, expenseId, readBack);
+  if (refused !== undefined) return refused;
   const { result, status } = await safeExchange(
     client,
     'DELETE',
     artistRoyaltyPaths.expense(expenseId),
+    ifMatchHeader(held),
   );
-  const check = `Read it with ${readBack.one(expenseId)}: NOT_FOUND means it was deleted.`;
+  const check = `Read it with ${readBack.one(expenseId)}: NOT_FOUND means it is no longer there for this token.`;
   if ('error' in result) {
     const error = result.error;
     if (error.status === 401) return { error: accessHintError(error) };
+    const stale = staleError(status, held, expenseId, readBack, 'delete');
+    if (stale !== undefined) return { error: stale };
     if (outcomeUnknown(error)) {
       return unknownOutcome(
-        `The delete got no usable answer (${error.code}), so it may have been applied. ${check}`,
+        `The delete got ${noAnswer(error)}, so it may have been applied. ${check}`,
         error.status,
         error.code,
       );

@@ -1671,9 +1671,18 @@ describe('artist royalty tools on the configured surface', () => {
     expect(every).toHaveLength(38);
     expect(every).toContain('commit_artist_expense');
 
-    const call = await client.callTool({
+    const untagged = await client.callTool({
       name: 'commit_artist_expense',
       arguments: { expense_id: 7 },
+    });
+    expect(untagged.isError).toBe(true);
+    expect((untagged.content as Array<{ text: string }>)[0].text).toContain('view expense');
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    const etag = `"${'0a'.repeat(32)}"`;
+    const call = await client.callTool({
+      name: 'commit_artist_expense',
+      arguments: { expense_id: 7, etag },
     });
     expect(call.isError).toBeFalsy();
     expect(fetchFn).toHaveBeenCalledTimes(1);
@@ -1681,6 +1690,7 @@ describe('artist royalty tools on the configured surface', () => {
     expect(init.method).toBe('PATCH');
     expect(new URL(url).pathname).toBe('/api/public/artist-royalties/expenses/7');
     expect(init.body).toBe('{"commit":true}');
+    expect(new Headers(init.headers).get('If-Match')).toBe(etag);
     const text = (call.content as Array<{ text: string }>)[0].text;
     expect(JSON.parse(text)).toEqual(committed);
   });
@@ -1730,7 +1740,11 @@ describe('artist royalty tools on the configured surface', () => {
       ],
       ['query_artist_royalties', { view: 'accounts', account_id: ACCOUNT }, 'account_id'],
       ['query_artist_royalties', { view: 'account', account_id: '42' }, 'account_number'],
-      ['commit_artist_expense', { expense_id: Number.MAX_SAFE_INTEGER + 2 }, undefined],
+      [
+        'commit_artist_expense',
+        { expense_id: Number.MAX_SAFE_INTEGER + 2, etag: `"${'0a'.repeat(32)}"` },
+        'expense_id',
+      ],
     ];
     for (const [name, args, named] of cases) {
       const result = await client.callTool({ name, arguments: args });

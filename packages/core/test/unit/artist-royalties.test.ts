@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { type ApiResult, type Exchange, LabelGridClient } from '../../src/api/http.js';
 import {
@@ -15,9 +17,11 @@ import {
   hasAtMostTwoDecimals,
   isArtistAccountId,
   isExpenseId,
+  readArtistExpense,
   statementPeriodType,
   updateArtistExpense,
   withAccessHint,
+  withExpenseEtag,
 } from '../../src/artist-royalties.js';
 import * as entry from '../../src/index.js';
 
@@ -1173,7 +1177,7 @@ describe('commitArtistExpense', () => {
       const error = errorOf(await commitArtistExpense(client, EXPENSE_ID, READ_BACK));
       expect(error.code).toBe('UNKNOWN_OUTCOME');
       expect(error.message.toLowerCase()).not.toContain('try again');
-      expect(error.message).toContain('committed true means the commit is done');
+      expect(error.message).toContain('committed true means it is committed');
       const read = await client.get(artistRoyaltyPaths.expense(EXPENSE_ID));
       expect(dataOf(read).committed).toBe(true);
     }
@@ -1212,7 +1216,7 @@ describe('deleteArtistExpense', () => {
       const error = errorOf(await deleteArtistExpense(client, EXPENSE_ID, READ_BACK));
       expect(error.code).toBe('UNKNOWN_OUTCOME');
       expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
-      expect(error.message).toContain('NOT_FOUND means it was deleted');
+      expect(error.message).toContain('NOT_FOUND means it is no longer there');
     }
 
     const refused = clientWith(() =>
@@ -1221,6 +1225,221 @@ describe('deleteArtistExpense', () => {
     expect(errorOf(await deleteArtistExpense(refused.client, EXPENSE_ID, READ_BACK)).code).toBe(
       'VALIDATION_FAILED',
     );
+  });
+});
+
+describe('conditional expense writes', () => {
+  const TAG = `"${'0a'.repeat(32)}"`;
+  type Send = (
+    c: LabelGridClient,
+    precondition?: { ifMatch: string | undefined },
+  ) => Promise<ApiResult<unknown>>;
+  const writes: Array<[string, Send, () => Response]> = [
+    [
+      'edit',
+      (c, p) => updateArtistExpense(c, EXPENSE_ID, { amount: 250.5 }, READ_BACK, p),
+      () => raw(200, expenseText('').replace(/"amount":[^,]+/, '"amount":250.5')),
+    ],
+    [
+      'commit',
+      (c, p) => commitArtistExpense(c, EXPENSE_ID, READ_BACK, p),
+      () => raw(200, expenseText('').replace('"committed":false', '"committed":true')),
+    ],
+    [
+      'delete',
+      (c, p) => deleteArtistExpense(c, EXPENSE_ID, READ_BACK, p),
+      () => new Response(null, { status: 204 }),
+    ],
+  ];
+
+  it('the tag of a read, strong or weak, goes back byte for byte as If-Match', async () => {
+    for (const tag of [TAG, `W/${TAG}`]) {
+      for (const [verb, send, done] of writes) {
+        const { client, calls } = clientWith(({ init }) =>
+          init.method === 'GET' ? raw(200, expenseText(''), { ETag: tag }) : done(),
+        );
+        const read = await readArtistExpense(client, EXPENSE_ID);
+        expect(read.etag).toBe(tag);
+        dataOf(await send(client, { ifMatch: read.etag }));
+        expect(calls, verb).toHaveLength(2);
+        expect(new Headers(calls[1].init.headers).get('If-Match'), verb).toBe(tag);
+      }
+    }
+  });
+
+  it('a write without a precondition sends no If-Match', async () => {
+    for (const [verb, send, done] of writes) {
+      const { client, calls } = clientWith(done);
+      dataOf(await send(client));
+      expect(new Headers(calls[0].init.headers).has('If-Match'), verb).toBe(false);
+    }
+  });
+
+  it('a read gives a tag only with the record asked for and one well-formed tag', async () => {
+    const text = expenseText('');
+    const answers = [
+      raw(200, text),
+      raw(200, text, { ETag: 'abc' }),
+      raw(200, text, { ETag: `${TAG}, ${TAG}` }),
+      raw(202, text, { ETag: TAG }),
+      raw(200, text.replace(`"id":${EXPENSE_ID}`, '"id":99'), { ETag: TAG }),
+    ];
+    for (const answer of answers) {
+      const { client } = clientWith(() => answer);
+      const read = await readArtistExpense(client, EXPENSE_ID);
+      expect(read.etag).toBeUndefined();
+      expect(dataOf(withExpenseEtag(read)).etag).toBeNull();
+    }
+  });
+
+  it('a precondition that is not one expense tag is refused, never dropped', async () => {
+    const bad = [
+      undefined,
+      '',
+      '*',
+      '"*"',
+      TAG.slice(1, -1),
+      `${TAG}, *`,
+      `${TAG}\n`,
+      `"${'\u2192'.repeat(64)}"`,
+    ];
+    for (const [verb, send, done] of writes) {
+      const { client, calls } = clientWith(done);
+      const error = errorOf(await send(client, null as never));
+      expect(error.code, `${verb} null`).toBe('INVALID_SELECTOR');
+      expect(calls).toHaveLength(0);
+    }
+    for (const ifMatch of bad) {
+      for (const [verb, send, done] of writes) {
+        const { client, calls } = clientWith(done);
+        const error = errorOf(await send(client, { ifMatch }));
+        expect(error.code, `${verb} ${ifMatch}`).toBe('INVALID_SELECTOR');
+        expect(calls).toHaveLength(0);
+      }
+    }
+  });
+
+  it('a 412 says nothing was written and to read and decide again, after one request', async () => {
+    const message = 'It changed. Re-fetch it and retry with the current ETag.';
+    const bodies = [
+      JSON.stringify({ message, error_code: 'PRECONDITION_FAILED' }),
+      JSON.stringify({ message }),
+      `<html><body>${message}</body></html>`,
+    ];
+    const answers = [
+      ...bodies.map((body) => () => raw(412, body)),
+      () =>
+        new Response(new ReadableStream({ start: (c) => c.error(new Error('reset')) }), {
+          status: 412,
+        }),
+    ];
+    for (const [i, answer] of answers.entries()) {
+      const tag = i === 0 ? `W/${TAG}` : TAG;
+      for (const [verb, send] of writes) {
+        const { client, calls } = clientWith(answer);
+        const error = errorOf(await send(client, { ifMatch: tag }));
+        expect(error.code).toBe('PRECONDITION_FAILED');
+        expect(error.status).toBe(412);
+        expect(error.message).toContain('this request wrote nothing');
+        expect(error.message).toContain(READ_BACK.one(EXPENSE_ID));
+        expect(error.message).toContain(`decide again whether to ${verb} it`);
+        expect(error.message.includes('An approval of the earlier terms')).toBe(verb === 'commit');
+        expect(error.message).toContain('that try may be the change');
+        expect(error.message).toContain(
+          `returns the ETag that was sent, ${tag} (ignore a leading W/), stop: the refusal has another cause`,
+        );
+        expect(error.message).not.toContain('retry with the current ETag');
+        expect(calls, verb).toHaveLength(1);
+      }
+    }
+  });
+
+  it('the tag that was checked is the one sent and named, whatever happens to the object', async () => {
+    for (const [verb, send] of writes) {
+      let reads = 0;
+      const once = {
+        get ifMatch() {
+          reads += 1;
+          return reads === 1 ? TAG : undefined;
+        },
+      };
+      const first = clientWith(() => raw(412, null));
+      await send(first.client, once);
+      expect(new Headers(first.calls[0].init.headers).get('If-Match'), verb).toBe(TAG);
+
+      const changed = { ifMatch: TAG };
+      const second = clientWith(() => {
+        changed.ifMatch = `"${'0b'.repeat(32)}"`;
+        return raw(412, null);
+      });
+      const error = errorOf(await send(second.client, changed));
+      expect(error.message, verb).toContain(`the ETag that was sent, ${TAG} `);
+    }
+  });
+
+  it('a redirect is not followed: one request, and an unknown outcome', async () => {
+    const seen: string[] = [];
+    let status = 0;
+    const server = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      // The request a followed redirect would send is refused with a 412.
+      const first = seen.length === 1;
+      res.writeHead(first ? status : 412, first ? { Location: '/elsewhere' } : {});
+      req.resume().on('end', () => res.end());
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const client = new LabelGridClient({
+        baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        token: 'tok-abc',
+        version: '1.0.0',
+      });
+      for (status of [303, 307]) {
+        for (const [verb, send] of writes) {
+          seen.length = 0;
+          const error = errorOf(await send(client, { ifMatch: TAG }));
+          expect(error.code, `${verb} ${status}`).toBe('UNKNOWN_OUTCOME');
+          expect(error.status).toBe(status);
+          expect(error.message).toContain(`a redirect (HTTP ${status})`);
+          expect(error.message).toContain('check the API URL');
+          expect(seen).toHaveLength(1);
+        }
+        seen.length = 0;
+        const create = errorOf(await createArtistExpense(client, { amount: 1 }, KEY, READ_BACK));
+        expect(create.code).toBe('UNKNOWN_OUTCOME');
+        expect(create.message).toContain(`a redirect (HTTP ${status})`);
+        expect(seen).toHaveLength(1);
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('a commit answered with another 2xx is not done', async () => {
+    const committed = expenseText('').replace('"committed":false', '"committed":true');
+    const { client } = clientWith(() => raw(202, committed));
+    const error = errorOf(
+      await commitArtistExpense(client, EXPENSE_ID, READ_BACK, { ifMatch: TAG }),
+    );
+    expect(error.code).toBe('UNKNOWN_OUTCOME');
+    expect(error.status).toBe(202);
+  });
+
+  it('a precondition does not weaken the proof of a write', async () => {
+    const doubtful = [
+      () => raw(500, '{"message":"Server Error"}'),
+      () => raw(200, expenseText('').replace(`"id":${EXPENSE_ID}`, '"id":99')),
+    ];
+    for (const answer of doubtful) {
+      for (const [verb, send] of writes) {
+        const { client, calls } = clientWith(answer);
+        const error = errorOf(await send(client, { ifMatch: TAG }));
+        expect(error.code, verb).toBe('UNKNOWN_OUTCOME');
+        expect(error.message.includes('An approval of the earlier terms')).toBe(verb === 'commit');
+        expect(calls).toHaveLength(1);
+      }
+    }
   });
 });
 
@@ -1234,6 +1453,7 @@ describe('access hint', () => {
         (c: LabelGridClient) => commitArtistExpense(c, EXPENSE_ID, READ_BACK),
         (c: LabelGridClient) => deleteArtistExpense(c, EXPENSE_ID, READ_BACK),
         (c: LabelGridClient) => c.get(artistRoyaltyPaths.accounts()).then(withAccessHint),
+        (c: LabelGridClient) => readArtistExpense(c, EXPENSE_ID).then(withExpenseEtag),
       ];
       for (const call of calls) {
         const { client } = clientWith(() => raw(401, text));

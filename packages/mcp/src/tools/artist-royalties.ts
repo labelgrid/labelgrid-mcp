@@ -24,10 +24,13 @@ import {
   deleteArtistExpense,
   hasAtMostTwoDecimals,
   isArtistAccountId,
+  isExpenseEtag,
   isExpenseId,
+  readArtistExpense,
   statementPeriodType,
   updateArtistExpense,
   withAccessHint,
+  withExpenseEtag,
 } from '@labelgrid/core';
 import { z } from 'zod';
 import { MAX_TOOL_TEXT, type ToolDef } from './types.js';
@@ -37,6 +40,12 @@ const ACCOUNT_ID_MESSAGE =
 
 const accountId = z.string().uuid(ACCOUNT_ID_MESSAGE);
 const expenseId = z.number().int().positive();
+
+const ETAG_MESSAGE =
+  '`etag` must be the one from query_artist_royalties (view expense) for this expense, unchanged and with its double quotes, so the write is refused if the expense changed since that read. Read the expense and check it first. When that read shows `etag: null`, this tool cannot make the write: stop and report it.';
+
+/** The ETag of the caller's own read; the tools never read one for themselves. */
+const etag = z.string(ETAG_MESSAGE);
 
 const READ_BACK: ExpenseReadBack = {
   one: (id) => `query_artist_royalties (view expense, expense_id ${id})`,
@@ -222,9 +231,7 @@ const queryArtistRoyalties: ToolDef = {
       default: {
         const missing = needs('expense_id');
         if (missing) return missing;
-        return withAccessHint(
-          await client.get(artistRoyaltyPaths.expense(args.expense_id as number)),
-        );
+        return withExpenseEtag(await readArtistExpense(client, args.expense_id as number));
       }
     }
   },
@@ -232,8 +239,8 @@ const queryArtistRoyalties: ToolDef = {
 
 const ACTION_FIELDS: Record<string, readonly string[]> = {
   create: [...ARTIST_EXPENSE_FIELDS, 'idempotency_key'],
-  update: ['expense_id', ...ARTIST_EXPENSE_FIELDS],
-  delete: ['expense_id'],
+  update: ['expense_id', 'etag', ...ARTIST_EXPENSE_FIELDS],
+  delete: ['expense_id', 'etag'],
 };
 
 /** The request body: the editable fields given, a null kept only on update. */
@@ -258,13 +265,13 @@ const manageArtistExpense: ToolDef = {
   gate: 'safe_write',
   title: 'Manage an artist expense',
   description:
-    'Create, edit or delete an artist expense that is not committed. ' +
-    '`create`: `idempotency_key` (your own; reuse it only to retry this same create), `date`, `category`, `amount`, and `account_id` or `release_id`. ' +
-    '`update`: `expense_id` and only the fields to change; to move an expense from an account to a release, send `release_id` with `account_id: null`; `null` clears `artist_split_percentage` or `description`. ' +
-    '`delete`: `expense_id` only. ' +
-    '`amount`: not zero, at most 2 decimals, negative only for Adjustment. ' +
+    'Create an artist expense; edit or delete only an uncommitted one. ' +
+    '`create`: `idempotency_key` (your own; reuse it only to retry this create), `date`, `category`, `amount`, and `account_id` or `release_id`. ' +
+    '`update`: `expense_id`, `etag` (from view `expense`) and only the fields to change; to move one from an account to a release, send `release_id` with `account_id: null`; `null` clears `artist_split_percentage` or `description`. ' +
+    '`delete`: `expense_id` and `etag`. ' +
+    '`amount`: nonzero, at most 2 decimals, negative only for Adjustment. ' +
     'On UNKNOWN_OUTCOME, do what it says before any retry. ' +
-    'A committed expense cannot be edited or deleted. Committing is commit_artist_expense.',
+    'Committing is commit_artist_expense.',
   inputShape: {
     action: z.enum(['create', 'update', 'delete']),
     expense_id: expenseId.optional(),
@@ -276,6 +283,7 @@ const manageArtistExpense: ToolDef = {
     artist_split_percentage: z.number().min(0).max(100).nullable().optional(),
     description: z.string().nullable().optional(),
     idempotency_key: z.string().regex(IDEMPOTENCY_KEY_PATTERN).optional(),
+    etag: etag.optional(),
   },
   annotations: { destructiveHint: true },
   strictInput: true,
@@ -335,9 +343,13 @@ const manageArtistExpense: ToolDef = {
           'action update needs at least one field to change. Committing is commit_artist_expense.',
         );
       }
-      return updateArtistExpense(client, args.expense_id, body, READ_BACK);
+      if (!isExpenseEtag(args.etag)) return refuse(ETAG_MESSAGE);
+      return updateArtistExpense(client, args.expense_id, body, READ_BACK, {
+        ifMatch: args.etag,
+      });
     }
-    return deleteArtistExpense(client, args.expense_id, READ_BACK);
+    if (!isExpenseEtag(args.etag)) return refuse(ETAG_MESSAGE);
+    return deleteArtistExpense(client, args.expense_id, READ_BACK, { ifMatch: args.etag });
   },
 };
 
@@ -347,24 +359,28 @@ const commitArtistExpenseTool: ToolDef = {
   gate: 'expense_commit',
   title: 'Commit an artist expense',
   description:
-    "Commit an artist expense as it is stored now: applies it to the artist's balance. FINAL: a committed expense cannot be edited, committed again or deleted. " +
-    'Read it first (query_artist_royalties view expense): its `account` receives it; with no `account`, the artists on its `release` when it is committed do, whatever list it appeared in. ' +
-    'If the outcome is unknown, read it again before retrying.',
+    "Commit an artist expense, as stored now, to the artist's balance. FINAL: it cannot then be edited, recommitted or deleted. " +
+    'Read it first (query_artist_royalties view expense), send its `etag`. Its `account` receives it; with no `account`, the artists on its `release` at commit do, whatever list showed it. ' +
+    'On an unknown outcome, read it again before a retry.',
   inputShape: {
     expense_id: expenseId,
+    etag,
   },
   annotations: { destructiveHint: true },
   strictInput: true,
   logArgs: (args) => ({ expense_id: args.expense_id }),
   handler: async (args, { client }) => {
-    const extra = foreignKey(args, ['expense_id']);
+    const extra = foreignKey(args, ['expense_id', 'etag']);
     if (extra !== undefined) {
-      return refuse(`commit_artist_expense takes only \`expense_id\`, not \`${extra}\`.`);
+      return refuse(
+        `commit_artist_expense takes only \`expense_id\` and \`etag\`, not \`${extra}\`.`,
+      );
     }
     if (!isExpenseId(args.expense_id)) {
       return refuse('commit_artist_expense requires `expense_id`: a positive integer.');
     }
-    return commitArtistExpense(client, args.expense_id, READ_BACK);
+    if (!isExpenseEtag(args.etag)) return refuse(ETAG_MESSAGE);
+    return commitArtistExpense(client, args.expense_id, READ_BACK, { ifMatch: args.etag });
   },
 };
 

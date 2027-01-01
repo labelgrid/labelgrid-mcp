@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `query_artist_royalties` (view `expense`) returns the expense's `etag`, or
+  null when the API sent no usable one.
+
+### Changed
+
+- **Breaking input change:** `commit_artist_expense`, and
+  `manage_artist_expense` for `update` and `delete`, require `etag` from that
+  read. If the expense changed since the read, the API writes nothing and the
+  tool returns `PRECONDITION_FAILED`, saying to read the expense and decide
+  again. The check covers the expense's own record, not the artists or royalty
+  splits of its release.
+- An expense write no longer follows a redirect: a 3xx answer is
+  `UNKNOWN_OUTCOME`. A commit is done only on a 200.
+
 ## [0.12.2] - 2026-12-30
 
 ### Fixed

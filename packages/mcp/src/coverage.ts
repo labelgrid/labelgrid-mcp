@@ -1242,6 +1242,8 @@ export const TOOL_LOCAL_FIELDS: Record<string, ToolLocalEntry> = {
   'query_financials.response_format': 'output projection',
   'query_artist_royalties.view': 'selects the endpoint',
   'manage_artist_expense.action': 'selects the request method',
+  'manage_artist_expense.etag': 'sent as the If-Match header',
+  'commit_artist_expense.etag': 'sent as the If-Match header',
   'download_statement.format': 'selects the download endpoint',
   'list_webhooks.view': 'selects which webhook read to run',
   'manage_webhook.action': 'selects the request method',
