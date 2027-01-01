@@ -2,18 +2,21 @@
 
 [![npm version](https://img.shields.io/npm/v/%40labelgrid%2Fmcp)](https://www.npmjs.com/package/@labelgrid/mcp) [![CI](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml) [![LabelGrid MCP server](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp/badges/score.svg)](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp)
 
+> **Deprecation notice (`@labelgrid/mcp`):** The standalone `@labelgrid/mcp` Node.js server is deprecated and will sunset on **March 1, 2027**. Use the **Hosted LabelGrid MCP server** at `https://api.labelgrid.com/mcp` instead (OAuth 2.1, no local Node.js runtime or static API token required). See the [Hosted LabelGrid MCP guide](https://help.labelgrid.com/en/developers/mcp-server/) for setup and migration steps. `@labelgrid/cli` and `@labelgrid/core` remain available for scripted terminal workflows and binary audio or artwork uploads.
+
 The official [LabelGrid](https://labelgrid.com) tooling for the LabelGrid public API, organised
 as an npm workspace.
 
-**Looking for the MCP server docs?** They live in
-[`packages/mcp/README.md`](./packages/mcp/README.md) — installation for Claude Desktop / Cursor /
-any MCP client, the full tool reference, safety gating, and configuration.
+**Looking for the MCP server docs?** For new AI client connections, use the hosted server at
+`https://api.labelgrid.com/mcp` ([setup guide](https://help.labelgrid.com/en/developers/mcp-server/)).
+Legacy `@labelgrid/mcp` docs (deprecated, sunsetting March 1, 2027) live in
+[`packages/mcp/README.md`](./packages/mcp/README.md).
 
 ## Packages
 
 | Package | What it is |
 | --- | --- |
-| [`@labelgrid/mcp`](./packages/mcp) | The MCP server — 38 consolidated tools over the LabelGrid public API. Published to npm; also ships as the `labelgrid.mcpb` one-click bundle for Claude Desktop. |
+| [`@labelgrid/mcp`](./packages/mcp) | **Deprecated (sunsets March 1, 2027).** Legacy local MCP server over the LabelGrid public API. Migrate to the hosted server at `https://api.labelgrid.com/mcp`. |
 | [`@labelgrid/cli`](./packages/cli) | The `labelgrid` command-line tool — the same API surface for terminals and scripts: catalog, releases, files, analytics, royalties, webhooks, and distribution, with `--json` output for pipelines. |
 | [`@labelgrid/core`](./packages/core) | The shared API client: HTTP transport with structured errors, presigned-URL uploads, content-type allowlists, the catalog-entity registry, and redacting logging. Used by every LabelGrid tool built on the public API. |
 
