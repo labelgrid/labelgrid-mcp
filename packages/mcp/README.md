@@ -1,8 +1,17 @@
-# LabelGrid MCP Server
+# LabelGrid MCP Server (Deprecated)
 
 [![npm version](https://img.shields.io/npm/v/%40labelgrid%2Fmcp)](https://www.npmjs.com/package/@labelgrid/mcp) [![CI](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/labelgrid/labelgrid-mcp/actions/workflows/ci.yml) [![LabelGrid MCP server](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp/badges/score.svg)](https://glama.ai/mcp/servers/@labelgrid/labelgrid-mcp)
 
-`@labelgrid/mcp` — the official [Model Context Protocol](https://modelcontextprotocol.io) server for [LabelGrid](https://labelgrid.com), the music distribution platform. Point Claude Desktop, Claude Code, Cursor, or any MCP client at your own LabelGrid account and manage your music catalog, releases, files, analytics, royalty accounting, artist royalties, webhooks, and distribution in natural language — 38 consolidated tools forming a thin, typed wrapper over the LabelGrid public API, so every rule and validation stays on the server.
+> **Deprecated (sunsets March 1, 2027):** This standalone local `@labelgrid/mcp` package is deprecated and will sunset on **March 1, 2027**. Use the **Hosted LabelGrid MCP server** at `https://api.labelgrid.com/mcp` instead. It connects directly from ChatGPT, Claude, and Codex over Streamable HTTP with OAuth 2.1 (no Node.js installation or static API token required).
+>
+> **How to migrate before March 1, 2027:**
+> 1. Remove the local `npx -y @labelgrid/mcp` entry (or `labelgrid.mcpb` extension) from your AI client configuration.
+> 2. Revoke any static API token created solely for `@labelgrid/mcp` in your LabelGrid dashboard under **API tokens**.
+> 3. Connect your client to `https://api.labelgrid.com/mcp` and sign in with OAuth 2.1. Full guide: [Connect Your AI Assistant to LabelGrid (MCP)](https://help.labelgrid.com/en/developers/mcp-server/).
+>
+> For scripted terminal automation or binary audio and artwork uploads, continue using the [LabelGrid Public API](https://help.labelgrid.com/en/developers/api-overview/) or [`@labelgrid/cli`](../cli/README.md).
+
+`@labelgrid/mcp` — the legacy standalone [Model Context Protocol](https://modelcontextprotocol.io) server for [LabelGrid](https://labelgrid.com), the music distribution platform. Point Claude Desktop, Claude Code, Cursor, or any MCP client at your own LabelGrid account and manage your music catalog, releases, files, analytics, royalty accounting, artist royalties, webhooks, and distribution in natural language — 38 consolidated tools forming a thin, typed wrapper over the LabelGrid public API, so every rule and validation stays on the server.
 
 ## Quickstart
 
