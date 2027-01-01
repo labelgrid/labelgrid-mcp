@@ -512,7 +512,6 @@ describe('standalone distribution actions', () => {
       'else fix it, run refresh_quality_report (refused: stop), then read the report detailed (hold false: stop) until checks_in_progress and stale are false and match the blocker by code (its id can change; none with that code: cleared). Re-read before retrying; stop if still blocking.',
     );
     expect(desc).not.toContain('then run refresh_quality_report. Re-read');
-    expect(desc).toContain('A document does not by itself clear a blocker.');
   });
 
   it('a blocking_issues_open refusal reaches the result with each blocker as id and code only', async () => {

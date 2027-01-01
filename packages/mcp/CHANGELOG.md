@@ -7,18 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+## [0.12.2] - 2026-12-30
 
-- `get_release_review` describes `accepts_document` and
-  `accepted_document_types`. The concise view already returned both; the second
-  is now listed by name.
-- `upload_review_document` says where to find an issue's id and accepted
-  document types, also during a Preflight QC hold. It and `confirm_review` say
-  that a document does not by itself clear a blocker.
-- `download_statement` says what a long-pending export means. Still pending
-  after 30 minutes: it has not finished, and the same call later returns the
-  file, reports a failure or can queue a new one. Still pending 6 to 24 hours
-  after the first call, or a repeated reported failure: contact support.
+### Fixed
+
+- `get_catalog_item`, `update_catalog_item` and `delete_catalog_item` now reject
+  a separate `public_id` argument before sending a request. Previously, these
+  tools silently ignored it and used `id`. Pass only `id` to select an item.
+  For release lookups, `id` can still be a ULID string. Track lookups, updates
+  and deletes still require numeric IDs.
 
 ## [0.12.1] - 2026-12-30
 

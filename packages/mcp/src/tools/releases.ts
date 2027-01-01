@@ -88,8 +88,8 @@ const getReleaseReview: ToolDef = {
   title: 'Get release review results',
   description:
     'Read a release review by `public_id` (ULID) or numeric ID. Pick one `view`: ' +
-    '`issues`: code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (answer it; a note only when `allow_user_note` is true), informational. `accepts_document` true: unless answered, it takes a document of a type in `accepted_document_types` (upload_review_document); it stays true after an upload. ' +
-    '`quality_report`: check Preflight QC before distribution (optional add-on, 403 without it); its issues carry the same fields. ' +
+    '`issues`: code (see list_reference_data issue_definitions), severity and `level`: blocking (fix or answer it), answered (waiting on LabelGrid; do not answer again), requires_feedback (answer it; a note only when `allow_user_note` is true), informational. ' +
+    '`quality_report`: check Preflight QC before distribution (optional add-on, 403 without it). ' +
     '`documents`: files and requests an upload can answer. ' +
     '`document_download`: get a temporary link for `review_document_id`. Download the file without the LabelGrid token. ' +
     '`response_format`: issues and quality_report only.',
@@ -286,7 +286,7 @@ const uploadReviewDocument: ToolDef = {
   gate: 'full_write',
   title: 'Upload a review document',
   description:
-    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass its review_issue_id and a type in its accepted_document_types: get_release_review view issues (view quality_report during a hold) shows both; view documents lists answerable_issues (requests an upload can answer now, scope), and a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit. track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; a request with scope track is refused without them; otherwise omit only when the file covers the whole release. Never drop review_issue_id to get an upload through. Without it: a general upload. During a hold an upload starts no new check and does not by itself clear a blocker. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first. A changed file needs a new key.',
+    'Upload a PDF/JPG/PNG review document, max 20 MB. To answer a request, pass its review_issue_id: get_release_review view documents lists answerable_issues (accepted types, scope), and a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit. track_ids: the tracks the file covers, from the issue’s affected_tracks, never from another document’s track_ids; a request with scope track is refused without them; otherwise omit only when the file covers the whole release. Never drop review_issue_id to get an upload through. Without it: a general upload. Retry with the same token, key, file and arguments; on 409 idempotency_key_processing, wait and retry (can take 15+ min). After 30 min, check view documents first. A changed file needs a new key.',
   inputShape: {
     release_id: z.number().int().positive(),
     file_path: z.string(),

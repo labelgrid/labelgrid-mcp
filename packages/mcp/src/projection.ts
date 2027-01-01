@@ -82,7 +82,6 @@ export const CONCISE_ALLOWLISTS: Record<string, readonly string[]> = {
     'allow_user_note',
     'is_blocking',
     'accepts_document',
-    'accepted_document_types',
     'answer_only',
     'fix_submitted_awaiting_reverify',
     'author_role',

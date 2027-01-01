@@ -282,14 +282,6 @@ describe('get_release_review', () => {
     expect(desc).not.toContain('reply with a note');
   });
 
-  it('get_release_review names the document fields and excludes answered issues', () => {
-    const desc = byName('get_release_review').description;
-    expect(desc).toContain(
-      '`accepts_document` true: unless answered, it takes a document of a type in `accepted_document_types` (upload_review_document); it stays true after an upload.',
-    );
-    expect(desc).toContain('its issues carry the same fields');
-  });
-
   it("response_format='detailed' returns the verbatim response", async () => {
     const payload = { data: [{ id: 4, internal_blob: 'kept' }] };
     const { ctx } = harness(payload);
@@ -944,16 +936,6 @@ describe('upload_review_document', () => {
       /a proof_documents_required refusal lists issue_ids and document_types for requests that view may omit/,
     );
     expect(desc).toMatch(/Never drop review_issue_id to get an upload through/);
-    expect(desc).toContain(
-      'pass its review_issue_id and a type in its accepted_document_types: get_release_review view issues (view quality_report during a hold) shows both',
-    );
-    expect(desc).toContain('answerable_issues (requests an upload can answer now, scope)');
-  });
-
-  it('upload_review_document says an upload during a hold does not clear a blocker', () => {
-    expect(tool().description).toContain(
-      'During a hold an upload starts no new check and does not by itself clear a blocker.',
-    );
   });
 });
 
