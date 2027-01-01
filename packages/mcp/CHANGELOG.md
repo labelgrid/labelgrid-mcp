@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2027-01-01
+
+### Deprecated
+
+- Published the March 1, 2027 deprecation notice for `@labelgrid/mcp` to the
+  npm package README and metadata. Migrate to the hosted LabelGrid MCP server
+  at `https://api.labelgrid.com/mcp` (Streamable HTTP with OAuth 2.1, no local
+  Node.js installation or static API token required).
+- For scripted terminal workflows and binary audio or artwork uploads, continue
+  using the LabelGrid Public API or `@labelgrid/cli`.
+
+### Documentation
+
+- Documented `filter[search]` for releases and labels in catalog tool docs.
+
 ## [0.12.2] - 2026-12-30
 
 ### Fixed
